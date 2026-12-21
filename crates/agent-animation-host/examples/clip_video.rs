@@ -1,0 +1,196 @@
+//! Render a clip to a video file, one frame per clip time.
+//!
+//! ```text
+//! cargo run -p agent-animation-host --example clip_video -- [asset.usdc] [--out clip.mp4]
+//!     [--start 101] [--end 129] [--fps 24] [--step 1] [--width 960] [--height 720]
+//!     [--yaw 0.65] [--pitch 0.25]
+//! ```
+//!
+//! Each frame is the character at one clip time, rendered offscreen and piped to
+//! `ffmpeg`. The camera does not move and is framed on the whole motion, so a
+//! foot that slides shows. `--fps` is the rate the video plays at and defaults
+//! to the asset's own time-code rate; `--step` is the clip time between two
+//! frames and defaults to one time code, so the clip plays as fast as the asset
+//! says it does. Twice that plays it at double speed.
+//!
+//! Without `--start` / `--end` the clip's playback range is used, and without
+//! `--fps` the stage's own time-code rate.
+
+use std::path::Path;
+
+use agent_animation::Character;
+use agent_animation_host::VideoWriter;
+use agent_animation_render::SkinRenderer;
+use agent_renderer::{Resources, WgpuRenderer};
+use glam::{Mat4, Vec3};
+
+struct Options {
+    asset: String,
+    out: String,
+    range: Option<(f64, f64)>,
+    fps: Option<f64>,
+    step: Option<f64>,
+    width: u32,
+    height: u32,
+    yaw: f32,
+    pitch: f32,
+}
+
+const USAGE: &str = "usage: clip_video [asset.usdc] [--out clip.mp4] [--start 101] [--end 129] \
+    [--fps 24] [--step 1] [--width 960] [--height 720] [--yaw 0.65] [--pitch 0.25]";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = parse(std::env::args().skip(1))?;
+    let mut character = Character::open(&options.asset)?;
+    let (start, end) = match options.range {
+        Some(range) => range,
+        None => played_range(&character).ok_or("the asset has no clip to play")?,
+    };
+    if !(end >= start) {
+        return Err(format!("the clip range {start}..{end} is empty").into());
+    }
+    let rate = stage_rate(&options.asset);
+    let fps = options.fps.unwrap_or(rate);
+    let step = options.step.unwrap_or(fps / rate);
+    if !(step.is_finite() && step > 0.0) {
+        return Err(format!("{step} is not a step in clip time").into());
+    }
+    let frames = ((end - start) / step).round() as usize + 1;
+    let times = (0..frames)
+        .map(|index| start + index as f64 * step)
+        .collect::<Vec<_>>();
+
+    let mut skin = SkinRenderer::new();
+    let mut resources = Resources::default();
+    let mut renderer = pollster::block_on(WgpuRenderer::new())?;
+    skin.sync(
+        character.scene(),
+        (options.width, options.height),
+        &mut resources,
+    )?;
+
+    let view_projection = camera(&mut character, &times, &options);
+    let output = Path::new(&options.out);
+    if let Some(directory) = output
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(directory)?;
+    }
+    let mut video = VideoWriter::spawn(output, options.width, options.height, fps)?;
+    for time in &times {
+        character.set_time(*time);
+        let evaluation = character.evaluate();
+        skin.update_pose(&evaluation, view_projection, &mut resources)?;
+        let png = renderer.render_png(skin.graph(), &resources, options.width, options.height)?;
+        video.write_frame(&png)?;
+    }
+    let frames = video.frames();
+    video.finish()?;
+    println!(
+        "wrote {}: {frames} frames of {}x{} at {fps} fps, clip {start}..{end} every {step} time codes",
+        options.out, options.width, options.height,
+    );
+    Ok(())
+}
+
+fn parse(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Options, Box<dyn std::error::Error>> {
+    let mut options = Options {
+        asset: "examples/HumanFemale.walk.usdc".to_owned(),
+        out: ".dev/clip.mp4".to_owned(),
+        range: None,
+        fps: None,
+        step: None,
+        width: 960,
+        height: 720,
+        yaw: 0.65,
+        pitch: 0.25,
+    };
+    let mut start = None;
+    let mut end = None;
+    while let Some(argument) = arguments.next() {
+        let mut value = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+            arguments
+                .next()
+                .ok_or_else(|| format!("{name} wants a value").into())
+        };
+        match argument.as_str() {
+            "--out" => options.out = value("--out")?,
+            "--start" => start = Some(value("--start")?.parse::<f64>()?),
+            "--end" => end = Some(value("--end")?.parse::<f64>()?),
+            "--fps" => options.fps = Some(value("--fps")?.parse()?),
+            "--step" => options.step = Some(value("--step")?.parse()?),
+            "--width" => options.width = value("--width")?.parse()?,
+            "--height" => options.height = value("--height")?.parse()?,
+            "--yaw" => options.yaw = value("--yaw")?.parse()?,
+            "--pitch" => options.pitch = value("--pitch")?.parse()?,
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other}\n{USAGE}").into());
+            }
+            other => options.asset = other.to_owned(),
+        }
+    }
+    if start.is_some() != end.is_some() {
+        return Err(format!("--start and --end come together\n{USAGE}").into());
+    }
+    options.range = start.zip(end);
+    Ok(options)
+}
+
+/// The stretch of the selected clip that plays.
+fn played_range(character: &Character) -> Option<(f64, f64)> {
+    let selected = character.clip()?;
+    character
+        .clips()
+        .iter()
+        .find(|clip| clip.path == selected)?
+        .playback_range()
+}
+
+/// The rate the asset says its time codes run at, and 24 where it says nothing.
+fn stage_rate(asset: &str) -> f64 {
+    agent_usd::Stage::open(asset)
+        .ok()
+        .map(|stage| stage.inner().time_codes_per_second())
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(24.0)
+}
+
+/// A fixed camera that holds every joint of every sampled frame.
+fn camera(character: &mut Character, times: &[f64], options: &Options) -> Mat4 {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for time in times {
+        character.set_time(*time);
+        for pose in &character.evaluate().skeletons {
+            for matrix in &pose.world {
+                let point = matrix.w_axis.truncate();
+                min = min.min(point);
+                max = max.max(point);
+            }
+        }
+    }
+    let center = (min + max) * 0.5;
+    let radius = min.distance(max) * 0.5;
+    let distance = (radius / (std::f32::consts::FRAC_PI_4 * 0.5).tan() * 1.2).max(2.0);
+    let eye = center
+        + Vec3::new(
+            distance * options.yaw.sin() * options.pitch.cos(),
+            distance * options.yaw.cos() * options.pitch.cos(),
+            distance * options.pitch.sin(),
+        );
+    let view = Mat4::look_at_rh(eye, center, Vec3::Z);
+    let projection = Mat4::perspective_rh(
+        std::f32::consts::FRAC_PI_4,
+        options.width as f32 / options.height as f32,
+        0.05,
+        (distance * 4.0 + 100.0).max(100.0),
+    );
+    projection * view
+}

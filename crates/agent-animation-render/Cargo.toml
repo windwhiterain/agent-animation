@@ -1,0 +1,14 @@
+[package]
+name = "agent-animation-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Agent-renderer GPU linear-blend skinning pipeline"
+
+[dependencies]
+agent-animation.workspace = true
+agent-renderer-core.workspace = true
+agent-usd.workspace = true
+glam.workspace = true
+thiserror.workspace = true

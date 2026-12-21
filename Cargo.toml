@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agent-animation",
+    "crates/agent-animation-graph",
+    "crates/agent-animation-host",
+    "crates/agent-animation-render",
+    "crates/agent-animation-tool",
+    "crates/agent-usd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[workspace.dependencies]
+agent-animation = { path = "crates/agent-animation" }
+agent-animation-graph = { path = "crates/agent-animation-graph" }
+agent-animation-render = { path = "crates/agent-animation-render" }
+agent-usd = { path = "crates/agent-usd" }
+agent-editor = { path = "../agent-editor" }
+agent-renderer = { path = "../agent-renderer/crates/agent-renderer" }
+agent-renderer-core = { path = "../agent-renderer/crates/agent-renderer-core" }
+glam = "0.30"
+pollster = "0.4"
+openusd = "0.8"
+openusd-schemas = { version = "0.8", features = ["skel"] }
+thiserror = "2"
+winit = "0.30"
+
+[patch.crates-io]
+openusd = { path = "../Rusd/vendor/openusd" }

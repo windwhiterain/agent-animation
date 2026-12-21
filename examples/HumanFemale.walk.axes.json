@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "default": { "bone": "child" },
+  "joints": {
+    "Hips/Torso/Chest/UpChest/Neck/Head": { "bone": "parent" },
+    "Hips/Torso/Chest/UpChest/LShldr/LArm/LElbow": { "bone": "parent" },
+    "Hips/Torso/Chest/UpChest/RShldr/RArm/RElbow": { "bone": "parent" }
+  }
+}

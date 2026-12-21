@@ -1,0 +1,138 @@
+//! The rig as data an agent can read before it writes anything.
+
+use agent_animation::MainAxes;
+use agent_usd::{CharacterScene, JointPose, Stage};
+use glam::Mat4;
+use serde::Serialize;
+
+/// What an asset holds, in the words a graph is written in.
+#[derive(Clone, Debug, Serialize)]
+pub struct Description {
+    pub source: String,
+    /// How many time codes the stage says make a second.
+    pub time_codes_per_second: f64,
+    /// The stretch of the stage's animation.
+    pub time_range: (f64, f64),
+    pub skeletons: Vec<SkeletonDescription>,
+    pub clips: Vec<ClipDescription>,
+    pub meshes: usize,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SkeletonDescription {
+    pub path: String,
+    /// The clip the skeleton is bound to, if any.
+    pub clip: Option<String>,
+    pub joints: Vec<JointDescription>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JointDescription {
+    pub name: String,
+    pub parent: Option<String>,
+    /// Where the joint is in the world at its rest pose.
+    pub rest_world: [f32; 3],
+    /// Where the joint is in the world in the bind pose.
+    pub bind_world: [f32; 3],
+    /// How long the bone arriving at the joint is, in the bind pose.
+    pub bone_length: Option<f32>,
+    /// Which way the joint's stick points in the bind pose, in the world.
+    pub stick: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClipDescription {
+    pub path: String,
+    pub joints: usize,
+    /// Every time any component of any joint is keyed at, ascending.
+    pub key_times: Vec<f64>,
+    /// The stretch that plays: the stage's range cut down to the keys.
+    pub playback_range: Option<(f64, f64)>,
+    /// The range the stage itself names, if it names one.
+    pub stage_range: Option<(f64, f64)>,
+}
+
+/// Describe an imported stage: every skeleton's joints with where they sit and
+/// how long their bones are, every clip's keys and the stretch that plays, and
+/// the rate the time codes run at.
+pub fn describe(stage: &Stage, scene: &CharacterScene, axes: &MainAxes) -> Description {
+    let skeletons = scene
+        .skeletons
+        .iter()
+        .map(|definition| {
+            let count = definition.joints.len();
+            let rest = rest_world(definition);
+            let bind = (0..count)
+                .map(|joint| (definition.to_world * definition.bind[joint]).w_axis.truncate())
+                .collect::<Vec<_>>();
+            let joints = (0..count)
+                .map(|joint| {
+                    let parent = usize::try_from(definition.parents[joint])
+                        .ok()
+                        .filter(|parent| *parent < joint);
+                    JointDescription {
+                        name: definition.joints[joint].clone(),
+                        parent: parent.map(|parent| definition.joints[parent].clone()),
+                        rest_world: rest[joint].to_array(),
+                        bind_world: bind[joint].to_array(),
+                        bone_length: parent.map(|parent| bind[joint].distance(bind[parent])),
+                        stick: axes
+                            .axis(definition, joint)
+                            .map(|axis| axis.normalize_or_zero().to_array()),
+                    }
+                })
+                .collect();
+            SkeletonDescription {
+                path: definition.path.clone(),
+                clip: definition.clip.clone(),
+                joints,
+            }
+        })
+        .collect();
+    let clips = scene
+        .clips
+        .iter()
+        .map(|clip| ClipDescription {
+            path: clip.path.clone(),
+            joints: clip.joints.len(),
+            key_times: clip.sample_times(),
+            playback_range: clip.playback_range(),
+            stage_range: clip.stage_range,
+        })
+        .collect();
+    Description {
+        source: stage.source().to_owned(),
+        time_codes_per_second: stage.time_codes_per_second(),
+        time_range: stage.time_range(),
+        skeletons,
+        clips,
+        meshes: scene.meshes.len(),
+        diagnostics: scene
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect(),
+    }
+}
+
+/// Where every joint of a skeleton sits in the world at its rest pose.
+fn rest_world(definition: &agent_usd::SkeletonDef) -> Vec<glam::Vec3> {
+    let count = definition.joints.len();
+    let mut chain = vec![Mat4::IDENTITY; count];
+    for joint in 0..count {
+        let local = definition
+            .rest_local
+            .get(joint)
+            .map(|matrix| JointPose::from_matrix(*matrix).matrix())
+            .unwrap_or(Mat4::IDENTITY);
+        chain[joint] = match usize::try_from(definition.parents[joint]) {
+            Ok(parent) if parent < joint => chain[parent] * local,
+            _ => local,
+        };
+    }
+    chain
+        .iter()
+        .map(|matrix| (definition.to_world * *matrix).w_axis.truncate())
+        .collect()
+}

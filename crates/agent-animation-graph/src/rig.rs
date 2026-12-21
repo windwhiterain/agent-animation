@@ -1,0 +1,110 @@
+//! The rig a graph works on: one skeleton, its axis rules, and the controllers
+//! a joint has at a pose.
+
+use std::collections::HashMap;
+
+use agent_animation::{MainAxes, joint_controllers};
+use agent_editor::Controller;
+use agent_usd::{CharacterScene, JointPose, SkeletonDef};
+use glam::{Mat4, Vec3};
+
+/// The first skeleton the stage animates: the one a graph is written against.
+pub fn animated_skeleton(scene: &CharacterScene) -> Option<usize> {
+    scene
+        .skeletons
+        .iter()
+        .position(|skeleton| skeleton.clip.is_some())
+}
+
+/// A skeleton and the axis rules that say which way each joint's stick points.
+#[derive(Clone, Debug)]
+pub struct Rig {
+    skeleton: SkeletonDef,
+    axes: MainAxes,
+    paths: HashMap<String, usize>,
+    short: HashMap<String, usize>,
+}
+
+impl Rig {
+    pub fn new(skeleton: SkeletonDef, axes: MainAxes) -> Self {
+        let mut paths = HashMap::new();
+        let mut short = HashMap::new();
+        for (index, name) in skeleton.joints.iter().enumerate() {
+            paths.insert(name.clone(), index);
+            // The first joint whose last path component is this name, which is
+            // the one `SkeletonDef::joint_index` answers with.
+            short
+                .entry(name.rsplit('/').next().unwrap_or(name).to_owned())
+                .or_insert(index);
+        }
+        Self {
+            skeleton,
+            axes,
+            paths,
+            short,
+        }
+    }
+
+    pub fn skeleton(&self) -> &SkeletonDef {
+        &self.skeleton
+    }
+
+    pub fn axes(&self) -> &MainAxes {
+        &self.axes
+    }
+
+    /// The index of a joint named by its path, or by the last component of it.
+    pub fn joint(&self, name: &str) -> Option<usize> {
+        self.paths
+            .get(name)
+            .or_else(|| self.short.get(name))
+            .copied()
+    }
+
+    /// A joint's path.
+    pub fn name(&self, joint: usize) -> &str {
+        self.skeleton
+            .joints
+            .get(joint)
+            .map(String::as_str)
+            .unwrap_or("#?")
+    }
+
+    /// A joint's rest pose: where it falls when nothing drives it.
+    pub fn rest(&self, joint: usize) -> JointPose {
+        self.skeleton
+            .rest_local
+            .get(joint)
+            .map(|matrix| JointPose::from_matrix(*matrix))
+            .unwrap_or(JointPose::IDENTITY)
+    }
+
+    /// The turn a joint's pose is turned by from its rest pose, as the vector
+    /// of that turn in the joint's own frame: the quantity a joint's own
+    /// limits are measured in.
+    pub fn rest_turn(&self, joint: usize, rotation: [f64; 4]) -> Vec3 {
+        let rest = crate::solve::quat(self.rest(joint).rotation);
+        crate::solve::rotation_vector(rest.conjugate() * crate::solve::quat(rotation))
+    }
+
+    /// The axis a joint's swing-twist split is taken about, in the joint's own
+    /// frame: the joint's stick — the direction its bone follows.
+    pub fn twist_axis(&self, joint: usize, local: &[JointPose], world: &[Mat4]) -> Vec3 {
+        let parent_world = match usize::try_from(self.skeleton().parents[joint]) {
+            Ok(parent) if parent < joint => world[parent],
+            _ => self.skeleton().to_world,
+        };
+        crate::solve::stick(self, joint, local[joint], parent_world)
+    }
+
+    /// The joint's two controllers — R3, then SO3 — for a pose that has `local`
+    /// at `joint` under a parent sitting at `parent_world`.
+    pub fn controllers(
+        &self,
+        joint: usize,
+        local: JointPose,
+        parent_world: Mat4,
+    ) -> Vec<Controller> {
+        joint_controllers(&self.skeleton, joint, &self.axes, local, parent_world)
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "agent-animation-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Winit host for USD skeletal animation editing and GPU skinning"
+
+[dependencies]
+agent-animation.workspace = true
+agent-animation-render.workspace = true
+agent-editor.workspace = true
+agent-editor-host = { path = "../../../agent-editor/agent-editor-host" }
+agent-renderer.workspace = true
+agent-usd.workspace = true
+glam.workspace = true
+pollster.workspace = true
+winit.workspace = true
+wgpu = "30"

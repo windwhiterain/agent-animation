@@ -1,0 +1,760 @@
+//! A graph as data: what an agent writes, and what an example prints.
+//!
+//! ```json
+//! {
+//!   "times": { "start": 101, "end": 173, "step": 1 },
+//!   "nodes": [
+//!     { "type": "freeze", "at": 0 },
+//!     { "type": "ik_2bone", "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+//!       "target": { "controller": "foot.L" }, "pole": { "direction": [0, -1, 0] },
+//!       "weight": [[105, 0], [131, 1]] }
+//!   ]
+//! }
+//! ```
+//!
+//! A node that turns or pushes needs an axis or a direction, and a graph that
+//! reads a file needs the joints it names to be in the rig; both are settled
+//! when the configuration is built, not while it runs.
+
+use glam::{Mat3, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::anchor::{Anchor, Axis, Pole};
+use crate::animation::{Animation, TIME_EPSILON};
+use crate::graph::Graph;
+use crate::node::{GraphError, Node};
+use crate::nodes::{
+    Aim, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint, IkGeneral, IkLimit,
+    IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
+};
+use crate::rig::Rig;
+use crate::span::Spans;
+use crate::track::Track;
+
+/// A graph an agent can write.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GraphConfig {
+    #[serde(default)]
+    pub times: Times,
+    pub nodes: Vec<NodeConfig>,
+}
+
+/// The times a graph writes keys at.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Times {
+    /// The first time sampled. With `end`, the span the animation's own keys
+    /// are read inside; without `end`, there is no span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// The gap between two sampled times. A step needs a span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+}
+
+impl Times {
+    /// The times to sample: the animation's own key times inside the span,
+    /// and the uniform grid where one is asked for. Without a span every key
+    /// time of the animation is sampled, and without a step that is all.
+    pub fn resolve(&self, animation: &Animation) -> Result<Vec<f64>, GraphError> {
+        let span = match (self.start, self.end) {
+            (Some(start), Some(end)) => {
+                if !(start.is_finite() && end.is_finite() && end >= start) {
+                    return Err(GraphError::Config(format!(
+                        "{start}..{end} is not a span of time"
+                    )));
+                }
+                Some((start, end))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(GraphError::Config(
+                    "a span needs both a start and an end".to_owned(),
+                ));
+            }
+        };
+        let mut times = animation.key_times_in(span);
+        if let Some(step) = self.step {
+            if !(step.is_finite() && step > 0.0) {
+                return Err(GraphError::Config(
+                    "a step is a positive number of time codes".to_owned(),
+                ));
+            }
+            let (start, end) = span.ok_or_else(|| {
+                GraphError::Config("a step needs a span to step across".to_owned())
+            })?;
+            let count = ((end - start) / step).floor() as usize;
+            times.extend(
+                (0..=count)
+                    .map(|index| start + index as f64 * step)
+                    .filter(|time| *time <= end + TIME_EPSILON),
+            );
+            times.sort_by(f64::total_cmp);
+            times.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
+        }
+        Ok(times)
+    }
+}
+
+/// One node, by kind.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeConfig {
+    /// Hold the animation at the pose of one time.
+    Freeze { at: f64 },
+    /// Move a joint to a world position, plus an offset over time.
+    Move {
+        joint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<Track<[f32; 3]>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Turn a joint about an axis by an angle over time.
+    Turn {
+        joint: String,
+        axis: AxisConfig,
+        angle: Track<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Turn a joint's whole world transform about a point by an angle over
+    /// time.
+    Pivot {
+        joint: String,
+        about: AnchorConfig,
+        axis: [f32; 3],
+        angle: Track<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Hold a joint's world position, its world orientation, or both.
+    Pin {
+        joint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<AnchorConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<OrientationConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Swing a joint's stick toward a direction over time.
+    Aim {
+        joint: String,
+        direction: Track<[f32; 3]>,
+        #[serde(default = "full")]
+        weight: Track<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Solve a two-bone limb toward a target.
+    #[serde(rename = "ik_2bone")]
+    Ik2Bone {
+        root: String,
+        middle: String,
+        end: String,
+        target: AnchorConfig,
+        pole: PoleConfig,
+        #[serde(default = "full")]
+        weight: Track<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+    /// Optimize configured animation parameters against weighted world targets,
+    /// subject to constraints and limits.
+    #[serde(rename = "ik_general")]
+    IkGeneral {
+        parameters: Vec<IkParameterConfig>,
+        targets: Vec<IkTargetConfig>,
+        /// What the solve must meet exactly.
+        #[serde(default)]
+        constraints: Vec<IkConstraintConfig>,
+        /// What the solve must stay inside.
+        #[serde(default)]
+        limits: Vec<IkLimitConfig>,
+        #[serde(default = "default_iterations")]
+        iterations: usize,
+        #[serde(default = "default_tolerance")]
+        tolerance: f32,
+        #[serde(default = "default_damping")]
+        damping: f32,
+        /// The barrier parameter the solve starts with.
+        #[serde(default = "default_barrier")]
+        barrier: f32,
+        #[serde(default = "default_regularization")]
+        regularization: f32,
+        /// Whether each sampled time starts from the previous time's solution
+        /// delta applied to this time's animation.
+        #[serde(default = "default_warm_start")]
+        warm_start: bool,
+        /// Weight of the residual between this time's solved delta and the
+        /// previous time's solved delta.
+        #[serde(default = "default_warm_weight")]
+        warm_weight: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit: Option<String>,
+    },
+}
+
+/// A place in the world a node anchors on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorConfig {
+    /// A fixed world position.
+    Point([f32; 3]),
+    /// A world position over time: a `Track`, so the bare position or its
+    /// keys.
+    Path(Track<[f32; 3]>),
+    /// Where a joint of the animation the node reads is.
+    Joint(String),
+    /// A point in a joint's own frame, carried by that joint's world transform
+    /// at each time.
+    Frame { joint: String, offset: [f32; 3] },
+    /// Where a controller a previous node handed on is.
+    Controller(String),
+}
+
+/// The axis a node turns about.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxisConfig {
+    /// A world direction.
+    World([f32; 3]),
+    /// A direction in the joint's own frame.
+    Local([f32; 3]),
+}
+
+/// A parameter set: a single joint, or a chain of adjacent joints moved as one
+/// rigid unit. The string form optimizes translation and rotation; the object
+/// form names the components explicitly.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IkParameterConfig {
+    Joint(String),
+    Detailed {
+        joint: String,
+        #[serde(default = "default_components")]
+        components: Vec<IkComponentConfig>,
+    },
+    /// A chain of adjacent joints, listed from its root down. Only the
+    /// root's configured components are variables; the joints below it keep
+    /// their local poses, so the chain moves as one unit.
+    Chain {
+        chain: Vec<String>,
+        #[serde(default = "default_components")]
+        components: Vec<IkComponentConfig>,
+    },
+}
+
+/// One configurable joint-local component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IkComponentConfig {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+/// A world position or orientation a joint is constrained to have. A
+/// constraint has no weight: the solve meets it or fails. `active` is the
+/// stretches of time it is in force in; without it, the whole clip.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IkConstraintConfig {
+    Position {
+        joint: String,
+        position: AnchorConfig,
+        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
+        active: Spans,
+    },
+    Orientation {
+        joint: String,
+        orientation: OrientationConfig,
+        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
+        active: Spans,
+    },
+    /// The joint's own offset from its parent, as the animation gives it: the
+    /// bone it sits on. Declared last, so a constraint that names a position
+    /// or an orientation is read as one.
+    Bone {
+        joint: String,
+        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
+        active: Spans,
+    },
+}
+
+/// A bound the solve keeps on a configured joint.
+///
+/// The axis bounds are kept strictly: the solve meets them or fails and says
+/// which joint is off and by how much. The swing-twist bound is soft: the
+/// solve draws the joint back inside it, and breaks it only when a contact
+/// needs it to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IkLimitConfig {
+    /// Inclusive bounds on the three axes of a component of the joint's local
+    /// pose, in the units the component is kept in: scene units, factors, or
+    /// radians of rotation from the joint's rest pose, as the rotation vector
+    /// of the change, axis by axis in the joint's parent frame. `null` leaves
+    /// an axis unbounded.
+    Axes {
+        joint: String,
+        component: IkComponentConfig,
+        #[serde(default)]
+        min: [Option<f64>; 3],
+        #[serde(default)]
+        max: [Option<f64>; 3],
+    },
+    /// A soft bound on a joint's rotation, measured on its swing-twist split:
+    /// how far the joint may twist about an axis, and how far it may swing off
+    /// it.
+    ///
+    /// The measure is the joint's own rotation from its rest pose, split on
+    /// the axis: the twist about it and the swing off it. The bound is soft:
+    /// the solve draws the joint back inside it, and breaks it only when a
+    /// contact needs it to.
+    SwingTwist {
+        joint: String,
+        /// The axis the joint twists about, in the joint's own frame: the
+        /// joint's stick — the direction its bone follows — when it is not
+        /// given.
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
+        /// The cone the swing may open to, in radians.
+        #[serde(default)]
+        swing: Option<f64>,
+        /// The range the twist may take, in radians.
+        #[serde(default)]
+        twist: Option<(f64, f64)>,
+        /// How hard the bound is held.
+        #[serde(default)]
+        weight: Option<f64>,
+    },
+}
+
+/// A weighted world position or orientation target. Its weight is a `Track`,
+/// so a target can fade in and out over clip time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IkTargetConfig {
+    Position {
+        joint: String,
+        position: AnchorConfig,
+        #[serde(default = "full")]
+        weight: Track<f32>,
+    },
+    Orientation {
+        joint: String,
+        orientation: OrientationConfig,
+        #[serde(default = "full")]
+        weight: Track<f32>,
+    },
+}
+
+/// Which way the middle joint of a limb is pushed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoleConfig {
+    /// A world direction.
+    Direction([f32; 3]),
+    /// Toward a place in the world, from the limb's root.
+    Toward(AnchorConfig),
+}
+
+/// Which way a pinned joint faces.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationConfig {
+    /// The basis a controller a previous node handed on stands for.
+    Controller(String),
+    /// A joint's own world orientation at each time, in the animation the node
+    /// reads.
+    Joint(String),
+    /// The joint's own world orientation at the first sampled time.
+    Reference,
+    /// A world linear map as its three columns: the joint's world transform is
+    /// to have exactly this orientation. A reflection on a chain that mirrors a
+    /// side.
+    World([[f32; 3]; 3]),
+}
+
+fn full() -> Track<f32> {
+    Track::held(1.0)
+}
+
+fn default_iterations() -> usize {
+    24
+}
+
+fn default_tolerance() -> f32 {
+    1.0e-4
+}
+
+fn default_damping() -> f32 {
+    1.0e-3
+}
+
+fn default_barrier() -> f32 {
+    0.1
+}
+
+fn default_regularization() -> f32 {
+    1.0
+}
+
+fn default_warm_start() -> bool {
+    true
+}
+
+fn default_warm_weight() -> f32 {
+    0.0
+}
+
+fn default_components() -> Vec<IkComponentConfig> {
+    vec![IkComponentConfig::Translation, IkComponentConfig::Rotation]
+}
+
+fn component(component: IkComponentConfig) -> IkComponent {
+    match component {
+        IkComponentConfig::Translation => IkComponent::Translation,
+        IkComponentConfig::Rotation => IkComponent::Rotation,
+        IkComponentConfig::Scale => IkComponent::Scale,
+    }
+}
+
+impl IkParameterConfig {
+    fn resolve(&self, rig: &Rig) -> Result<IkParameter, GraphError> {
+        match self {
+            Self::Joint(name) => Ok(IkParameter {
+                chain: vec![joint(rig, name)?],
+                components: vec![IkComponent::Translation, IkComponent::Rotation],
+            }),
+            Self::Detailed {
+                joint: name,
+                components,
+            } => Ok(IkParameter {
+                chain: vec![joint(rig, name)?],
+                components: components.iter().map(|component| self::component(*component)).collect(),
+            }),
+            Self::Chain { chain, components } => Ok(IkParameter {
+                chain: chain
+                    .iter()
+                    .map(|name| joint(rig, name))
+                    .collect::<Result<_, _>>()?,
+                components: components.iter().map(|component| self::component(*component)).collect(),
+            }),
+        }
+    }
+}
+
+impl IkTargetConfig {
+    fn resolve(&self, rig: &Rig) -> Result<IkTarget, GraphError> {
+        Ok(match self {
+            Self::Position {
+                joint: name,
+                position,
+                weight,
+            } => IkTarget::Position {
+                joint: joint(rig, name)?,
+                anchor: position.resolve(rig)?,
+                weight: weight.clone(),
+            },
+            Self::Orientation {
+                joint: name,
+                orientation,
+                weight,
+            } => IkTarget::Orientation {
+                joint: joint(rig, name)?,
+                orientation: orientation.resolve(rig)?,
+                weight: weight.clone(),
+            },
+        })
+    }
+}
+
+impl AnchorConfig {
+    fn resolve(&self, rig: &Rig) -> Result<Anchor, GraphError> {
+        Ok(match self {
+            Self::Point(point) => Anchor::Point(Vec3::from_array(*point)),
+            Self::Path(path) => Anchor::Path(path.clone()),
+            Self::Joint(name) => Anchor::Joint(joint(rig, name)?),
+            Self::Frame {
+                joint: name,
+                offset,
+            } => Anchor::Frame {
+                joint: joint(rig, name)?,
+                offset: Vec3::from_array(*offset),
+            },
+            Self::Controller(name) => Anchor::Controller(name.clone()),
+        })
+    }
+}
+
+impl PoleConfig {
+    fn resolve(&self, rig: &Rig) -> Result<Pole, GraphError> {
+        Ok(match self {
+            Self::Direction(vector) => Pole::Direction(direction(*vector)?),
+            Self::Toward(anchor) => Pole::Toward(anchor.resolve(rig)?),
+        })
+    }
+}
+
+impl NodeConfig {
+    /// Build the node this configuration describes for `rig`.
+    pub fn build(&self, rig: &Rig) -> Result<Box<dyn Node>, GraphError> {
+        Ok(match self {
+            Self::Freeze { at } => Box::new(Freeze { at: *at }),
+            Self::Move {
+                joint: name,
+                to,
+                by,
+                emit,
+            } => Box::new(Move {
+                joint: joint(rig, name)?,
+                to: to.map(Vec3::from_array),
+                by: by.clone(),
+                emit: emit.clone(),
+            }),
+            Self::Turn {
+                joint: name,
+                axis: axis_config,
+                angle,
+                emit,
+            } => Box::new(Turn {
+                joint: joint(rig, name)?,
+                axis: match axis_config {
+                    AxisConfig::World(axis) => Axis::World(direction(*axis)?),
+                    AxisConfig::Local(axis) => Axis::Local(direction(*axis)?),
+                },
+                angle: angle.clone(),
+                emit: emit.clone(),
+            }),
+            Self::Pivot {
+                joint: name,
+                about,
+                axis,
+                angle,
+                emit,
+            } => Box::new(Pivot {
+                joint: joint(rig, name)?,
+                about: about.resolve(rig)?,
+                axis: direction(*axis)?,
+                angle: angle.clone(),
+                emit: emit.clone(),
+            }),
+            Self::Pin {
+                joint: name,
+                position,
+                orientation,
+                emit,
+            } => Box::new(Pin {
+                joint: joint(rig, name)?,
+                position: position
+                    .as_ref()
+                    .map(|anchor| anchor.resolve(rig))
+                    .transpose()?,
+                orientation: orientation
+                    .as_ref()
+                    .map(|orientation| orientation.resolve(rig))
+                    .transpose()?,
+                emit: emit.clone(),
+            }),
+            Self::Aim {
+                joint: name,
+                direction: aim,
+                weight,
+                emit,
+            } => Box::new(Aim {
+                joint: joint(rig, name)?,
+                direction: aim.clone(),
+                weight: weight.clone(),
+                emit: emit.clone(),
+            }),
+            Self::Ik2Bone {
+                root,
+                middle,
+                end,
+                target,
+                pole,
+                weight,
+                emit,
+            } => Box::new(Ik2Bone {
+                root: joint(rig, root)?,
+                middle: joint(rig, middle)?,
+                end: joint(rig, end)?,
+                target: target.resolve(rig)?,
+                pole: pole.resolve(rig)?,
+                weight: weight.clone(),
+                emit: emit.clone(),
+            }),
+            Self::IkGeneral {
+                parameters,
+                targets,
+                constraints,
+                limits,
+                iterations,
+                tolerance,
+                damping,
+                barrier,
+                regularization,
+                warm_start,
+                warm_weight,
+                emit,
+            } => Box::new(IkGeneral {
+                parameters: parameters
+                    .iter()
+                    .map(|parameter| parameter.resolve(rig))
+                    .collect::<Result<_, _>>()?,
+                targets: targets
+                    .iter()
+                    .map(|target| target.resolve(rig))
+                    .collect::<Result<_, _>>()?,
+                constraints: constraints
+                    .iter()
+                    .map(|constraint| constraint.resolve(rig))
+                    .collect::<Result<_, _>>()?,
+                limits: limits
+                    .iter()
+                    .map(|limit| limit.resolve(rig))
+                    .collect::<Result<_, _>>()?,
+                iterations: *iterations,
+                tolerance: *tolerance,
+                damping: *damping,
+                barrier: *barrier,
+                regularization: *regularization,
+                warm_start: *warm_start,
+                warm_weight: *warm_weight,
+                emit: emit.clone(),
+            }),
+        })
+    }
+}
+
+impl IkConstraintConfig {
+    fn resolve(&self, rig: &Rig) -> Result<IkConstraint, GraphError> {
+        Ok(match self {
+            Self::Position {
+                joint: name,
+                position,
+                active,
+            } => IkConstraint::Position {
+                joint: joint(rig, name)?,
+                anchor: position.resolve(rig)?,
+                active: active.clone(),
+            },
+            Self::Orientation {
+                joint: name,
+                orientation,
+                active,
+            } => IkConstraint::Orientation {
+                joint: joint(rig, name)?,
+                orientation: orientation.resolve(rig)?,
+                active: active.clone(),
+            },
+            Self::Bone {
+                joint: name,
+                active,
+            } => IkConstraint::Bone {
+                joint: joint(rig, name)?,
+                active: active.clone(),
+            },
+        })
+    }
+}
+
+impl IkLimitConfig {
+    fn resolve(&self, rig: &Rig) -> Result<IkLimit, GraphError> {
+        Ok(match self {
+            Self::Axes {
+                joint: name,
+                component: kind,
+                min,
+                max,
+            } => IkLimit::Axes {
+                joint: joint(rig, name)?,
+                component: component(*kind),
+                bounds: IkLimits {
+                    min: *min,
+                    max: *max,
+                },
+            },
+            Self::SwingTwist {
+                joint: name,
+                axis,
+                swing,
+                twist,
+                weight,
+            } => IkLimit::SwingTwist {
+                joint: joint(rig, name)?,
+                axis: axis.map(|axis| Vec3::from_array(axis.map(|value| value as f32))),
+                swing: *swing,
+                twist: *twist,
+                weight: weight.unwrap_or(DEFAULT_SOFT_LIMIT_WEIGHT),
+            },
+        })
+    }
+}
+
+impl OrientationConfig {
+    fn resolve(&self, rig: &Rig) -> Result<Orientation, GraphError> {
+        Ok(match self {
+            Self::Controller(name) => Orientation::Controller(name.clone()),
+            Self::Joint(name) => Orientation::Joint(joint(rig, name)?),
+            Self::Reference => Orientation::Reference,
+            Self::World(columns) => Orientation::World(Mat3::from_cols(
+                Vec3::from_array(columns[0]),
+                Vec3::from_array(columns[1]),
+                Vec3::from_array(columns[2]),
+            )),
+        })
+    }
+}
+
+impl GraphConfig {
+    /// Read a graph from JSON.
+    pub fn from_json(text: &str) -> Result<Self, GraphError> {
+        serde_json::from_str(text).map_err(|error| GraphError::Config(error.to_string()))
+    }
+
+    /// The graph as JSON.
+    pub fn to_json(&self) -> Result<String, GraphError> {
+        serde_json::to_string_pretty(self).map_err(|error| GraphError::Config(error.to_string()))
+    }
+
+    /// Build the graph for `rig`: every joint it names is looked up here.
+    pub fn build(&self, rig: &Rig) -> Result<Graph, GraphError> {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| node.build(rig))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Graph::new(self.times.clone(), nodes))
+    }
+}
+
+impl Graph {
+    /// Read a graph from JSON and build it for `rig`.
+    pub fn from_json(text: &str, rig: &Rig) -> Result<Self, GraphError> {
+        GraphConfig::from_json(text)?.build(rig)
+    }
+}
+
+/// The index of a joint the configuration names.
+fn joint(rig: &Rig, name: &str) -> Result<usize, GraphError> {
+    rig.joint(name)
+        .ok_or_else(|| GraphError::UnknownJoint(name.to_owned()))
+}
+
+/// A world direction a configuration gives: finite, and not zero.
+fn direction(vector: [f32; 3]) -> Result<Vec3, GraphError> {
+    let vector = Vec3::from_array(vector);
+    if !vector.is_finite() || vector.length_squared() <= 1.0e-12 {
+        return Err(GraphError::Config(
+            "an axis or a direction must be finite and not zero".to_owned(),
+        ));
+    }
+    Ok(vector.normalize())
+}
