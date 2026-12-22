@@ -160,6 +160,13 @@ pub const DEFAULT_SOFT_LIMIT_WEIGHT: f64 = 1.0e5;
 /// the ratio between the two to press the contact back inside the tolerance.
 /// A ceiling below that leaves the contact lost to a bound that is only a
 /// preference.
+/// The penalty the augmented Lagrangian starts its equality constraints at.
+/// The multipliers beside it press a contact home as they accumulate, so it
+/// stays moderate rather than climbing to infinity to hold a constraint by
+/// itself — which is what would take the conditioning of the whole system with
+/// it. It rises a decade at a time only when the sweeps stop paying.
+const CONSTRAINT_PENALTY: f64 = 10.0;
+
 const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 
 /// A numerical inverse-kinematics node, and a constraint solver.
@@ -822,100 +829,44 @@ impl IkGeneral {
         self.solve(&problem, time)
     }
 
-    /// The blocks the solve works through: one per parameter unit, holding
-    /// its root's variables and nothing else. Each carries its own weight on
-    /// the constraints it can move, and the limits that bound its own
-    /// variables.
-    fn blocks(&self, problem: &Problem<'_>) -> Vec<Block> {
-        let mut blocks: Vec<Block> = Vec::new();
-        for parameter in &self.parameters {
-            let root = parameter.root();
-            let variables = (0..problem.variables.len())
-                .filter(|&index| problem.variables[index].joint == root)
-                .collect::<Vec<_>>();
-            if variables.is_empty() {
-                continue;
-            }
-            // The limit rows this bone carries, in the order the rows are
-            // built: a limit's own bone is the one whose variables it bounds.
-            let mut limits = Vec::new();
-            let mut row = 0;
-            for limit in &problem.limits {
-                let (joint, min, max) = match *limit {
-                    ResolvedLimit::Axis { index, min, max, .. } => {
-                        (problem.variables[index].joint, min, max)
-                    }
-                    ResolvedLimit::Rotation { joint, min, max, .. } => (joint, min, max),
-                };
-                for bound in [min, max] {
-                    if bound.is_none() {
-                        continue;
-                    }
-                    if joint == root {
-                        limits.push(row);
-                    }
-                    row += 1;
-                }
-            }
-            // The soft limit rows this bone carries: a soft limit is bounded
-            // by its own bone's rotation, and by no other bone's.
-            let mut soft = Vec::new();
-            let mut soft_weight = vec![0.0; problem.soft.len() * ROWS_PER_SOFT_LIMIT];
-            for (index, limit) in problem.soft.iter().enumerate() {
-                if limit.joint != root {
-                    continue;
-                }
-                let start = index * ROWS_PER_SOFT_LIMIT;
-                for row in start..start + ROWS_PER_SOFT_LIMIT {
-                    soft.push(row);
-                    soft_weight[row] = limit.weight;
-                }
-            }
-            blocks.push(Block {
-                variables,
-                weight: 1.0,
-                violation: f64::INFINITY,
-                rows: Vec::new(),
-                limits,
-                soft,
-                soft_weight,
-            });
-        }
-        blocks
-    }
-
-    /// The solve: one block per parameter unit, each solved on its own.
+    /// The solve: every variable of the program in one coupled system.
     ///
-    /// A bone's block holds that bone's variables and nothing else. In turn,
-    /// each block takes a damped Gauss–Newton step on its own subproblem — the
-    /// loss, the barrier over the limits, and the constraints it can move at a
-    /// penalty whose weight the block carries itself — with a line search that
-    /// keeps every slack positive and the subproblem's merit falling. The
-    /// weight is the constraint's own dynamic one: it rises each time the
-    /// violation this bone can see stops falling, so a bone pressed against a
-    /// contact is pressed harder rather than settling. No step couples one
-    /// bone's variables to another's: a bone whose variables cannot move a
-    /// constraint has no column in it, sees no gradient from it, and stays
-    /// where the animation has it. The bones take turns, carrying their results
-    /// over, until the constraints are met — the chain enters only in
-    /// evaluating where a bone is, never in deciding what a bone solves.
+    /// Each sweep builds the global Gauss–Newton Hessian `H` of the loss, the
+    /// barrier over the limits and the soft limits, and the global constraint
+    /// Jacobian `J` — every constraint row's derivative over every variable,
+    /// all bones at once. The constraints are not penalized bone by bone: they
+    /// enter the augmented Lagrangian's KKT system through `J`, coupled across
+    /// every bone they touch, and are carried by multipliers beside a moderate
+    /// penalty `rho`. The constraint Jacobian enters the global Hessian
+    /// `H = J_rᵀ·J_r + ρ·J_cᵀ·J_c` — MuJoCo's Newton Hessian `M̂ + Jᵀ·D·J` —
+    /// symmetric positive definite and Cholesky factorized, no pivoting; the
+    /// step is `−H⁻¹·(g + J_cᵀ·(λ + ρ·c))`. The step is taken as far as the
+    /// fraction-to-boundary rule keeps every limit's slack positive, then
+    /// backtracked until the merit falls; the multipliers update on the point
+    /// the step landed on (`λ += ρ·c`), the method of multipliers, so a contact
+    /// is pressed home by its multiplier rather than by a penalty climbing to
+    /// infinity.
     ///
-    /// The barrier over the limits is what makes each block a small
-    /// constrained program: a limit's weight is `μ / slack²`, so it vanishes
-    /// away from the bound and dominates at it, and `μ` comes down as the
-    /// sweeps stop paying. The weight on a constraint rises when the violation
-    /// a block can see stops falling, which is the constraint's weight adjusted
-    /// dynamically — per bone, by itself.
+    /// The barrier over the limits is what keeps them strictly satisfied: a
+    /// limit's weight is `μ / slack²`, vanishing away from the bound and
+    /// dominant at it, and `μ` comes down a decade at a time as the sweeps stop
+    /// paying. The solve stops when the KKT residual — the gradient with the
+    /// multipliers taken out, the constraint rows, the limit violation and the
+    /// barrier gap `m·μ` — is within `tolerance`, when the iterations run out,
+    /// or when nothing moves; it fails, naming what is off, when a constraint
+    /// is not met.
     fn solve(&self, problem: &Problem<'_>, time: f64) -> Result<SolveAnswer, GraphError> {
         let tolerance = self.tolerance as f64;
         let mut x = problem.start();
         let mut evaluation = problem.evaluate(&x)?;
         let m = evaluation.inequality.len();
+        let p = evaluation.equality.len();
         // Without a constraint the program is a least-squares problem, and what
         // has to vanish is its residual; the barrier over the limits is still
         // there, so `μ` is lowered for the limits either way.
-        let constrained = !evaluation.equality.is_empty() || m > 0;
-        let mut blocks = self.blocks(problem);
+        let constrained = p > 0 || m > 0;
+        let n = problem.variables.len();
+        let all: Vec<usize> = (0..n).collect();
         // `m·μ` bounds the distance to the constrained optimum, so the barrier
         // parameter is lowered well past the tolerance before the solve stops.
         let floor = if m == 0 {
@@ -925,11 +876,21 @@ impl IkGeneral {
         };
         let mut mu = (self.barrier as f64).max(floor);
         let mut damping = self.damping as f64;
+        // The augmented Lagrangian: the equality constraints are carried by
+        // multipliers `lambda` beside a penalty `rho`. The multipliers press a
+        // contact home as they accumulate, so `rho` stays moderate instead of
+        // climbing to infinity and taking the conditioning of the whole system
+        // with it — the method of multipliers, MuJoCo's NoSlip primal loop.
+        let mut rho = CONSTRAINT_PENALTY;
+        let mut lambda = vec![0.0; p];
+        // The constraint violation when the penalty last rose: the penalty
+        // climbs again whenever the violation has not fallen to a quarter of
+        // it, so a contact the multipliers press slowly is pressed home.
+        let mut eq_at_rho = constraint_error(&evaluation.equality);
         let mut solved = solved_of(&evaluation);
         let mut previous = f64::INFINITY;
         let mut stalled = 0;
         let mut inside = 0;
-        let mut moved;
 
         for sweep in 0..self.iterations {
             // A decade less of barrier every third sweep: the weights of the
@@ -937,161 +898,178 @@ impl IkGeneral {
             if m > 0 && sweep > 0 && sweep % 3 == 0 && mu > floor {
                 mu = (mu / 10.0).max(floor);
             }
-            moved = false;
-            for block in blocks.iter_mut() {
-                // This bone's own columns, at the pose the bones before it
-                // left it: nothing here reads another bone's variables, and
-                // nothing here steps them.
-                let columns = problem.columns(&x, &block.variables)?;
-                if columns.is_zero() {
-                    // The bone cannot move anything that is being asked
-                    // for: it stays where the animation has it.
-                    continue;
-                }
-                let count = block.variables.len();
-                // The equality rows this bone's variables can move, and the
-                // limits that bound them: its own subproblem, out of the
-                // whole program's rows. A row it cannot move is another
-                // bone's.
-                block.rows = (0..evaluation.equality.len())
-                    .filter(|&k| (0..count).any(|i| columns.equality[i][k] != 0.0))
-                    .collect();
-                // The weight the block's constraints are held at: a violation
-                // that stops falling asks for a heavier one. It is raised
-                // before the step as well as after it: a soft limit's penalty
-                // can hold the merit still, the step that would press the
-                // contact is refused for raising it, and a block whose weight
-                // never rises never presses the contact at all — a contact
-                // then lost to a bound that is only a preference.
-                let violation = block
-                    .rows
-                    .iter()
-                    .fold(0.0_f64, |worst, &k| worst.max(evaluation.equality[k].abs()));
-                if violation > 0.25 * block.violation {
-                    block.weight = (block.weight * 10.0).min(CONTACT_WEIGHT_CEILING);
-                }
-                block.violation = violation;
-                let slack: Vec<f64> =
-                    evaluation.inequality.iter().map(|&row| -row).collect();
-                let z: Vec<f64> = slack
-                    .iter()
-                    .map(|&slack| mu / slack.max(SLACK))
-                    .collect();
-                // The block's own subproblem, linearized here: the loss's
-                // Gauss–Newton block, the barrier's rows, and the
-                // constraints at the block's own weight.
-                let mut matrix = vec![vec![0.0; count]; count];
-                let mut right = vec![0.0; count];
-                let mut scale = 0.0_f64;
-                for i in 0..count {
-                    let curve = dot(&columns.loss[i], &columns.loss[i]);
-                    scale = scale.max(curve);
-                    for j in 0..=i {
-                        let mut entry = dot(&columns.loss[i], &columns.loss[j]);
-                        for &k in &block.rows {
-                            entry += block.weight
-                                * columns.equality[i][k]
-                                * columns.equality[j][k];
-                        }
-                        for &k in &block.limits {
-                            let weight = z[k] / slack[k].max(SLACK);
-                            entry += weight
-                                * columns.inequality[i][k]
-                                * columns.inequality[j][k];
-                        }
-                        for &k in &block.soft {
-                            entry += block.soft_weight[k] * columns.soft[i][k] * columns.soft[j][k];
-                        }
-                        matrix[i][j] = entry;
-                        matrix[j][i] = entry;
+            // The global Jacobian: every variable's column of every row, all
+            // bones at once. The constraint rows have their own Jacobian
+            // `columns.equality`, and it enters the global system below — the
+            // constraints are coupled through it, not penalized bone by bone.
+            let columns = problem.columns(&x, &all)?;
+            let soft_weight: Vec<f64> = problem
+                .soft
+                .iter()
+                .flat_map(|limit| std::iter::repeat_n(limit.weight, ROWS_PER_SOFT_LIMIT))
+                .collect();
+            let slack: Vec<f64> = evaluation.inequality.iter().map(|&row| -row).collect();
+            let z: Vec<f64> = slack.iter().map(|&s| mu / s.max(SLACK)).collect();
+            // The Gauss–Newton Hessian `H` of the loss, the barrier and the
+            // soft limits, and its gradient `g`. This is the metric the
+            // constraints are projected through, MuJoCo's `M`.
+            let mut normal = vec![vec![0.0; n]; n];
+            let mut gradient = vec![0.0; n];
+            let mut scale = 0.0_f64;
+            for i in 0..n {
+                scale = scale.max(dot(&columns.loss[i], &columns.loss[i]));
+            }
+            for i in 0..n {
+                for j in 0..=i {
+                    let mut entry = dot(&columns.loss[i], &columns.loss[j]);
+                    for k in 0..m {
+                        entry += (z[k] / slack[k].max(SLACK))
+                            * columns.inequality[i][k]
+                            * columns.inequality[j][k];
                     }
-                    matrix[i][i] += damping * curve + scale * 1.0e-9;
-                    let mut row = dot(&columns.loss[i], &evaluation.loss);
-                    for &k in &block.rows {
-                        row += block.weight * evaluation.equality[k] * columns.equality[i][k];
+                    for (k, &weight) in soft_weight.iter().enumerate() {
+                        entry += weight * columns.soft[i][k] * columns.soft[j][k];
                     }
-                    for &k in &block.limits {
-                        row += z[k] * columns.inequality[i][k];
-                    }
-                    for &k in &block.soft {
-                        row += block.soft_weight[k] * evaluation.soft[k] * columns.soft[i][k];
-                    }
-                    right[i] = -row;
+                    normal[i][j] = entry;
+                    normal[j][i] = entry;
                 }
-                let Some(step) = solve_linear(&matrix, &right) else {
-                    continue;
-                };
-                if !step.iter().all(|value| value.is_finite()) {
-                    continue;
+                let mut row = dot(&columns.loss[i], &evaluation.loss);
+                for k in 0..m {
+                    row += z[k] * columns.inequality[i][k];
                 }
-                // As far as the slacks stay positive, then backtracked
-                // until the block's own merit falls.
-                let mut alpha = 1.0_f64;
-                for &k in &block.limits {
-                    let change = (0..count)
-                        .map(|i| columns.inequality[i][k] * step[i])
-                        .sum::<f64>();
-                    if change > 0.0 {
-                        // A limit that is already broken is never broken
-                        // further: such a step may only take it back
-                        // inside.
-                        alpha = alpha.min(TO_BOUNDARY * slack[k].max(0.0) / change);
+                for (k, &weight) in soft_weight.iter().enumerate() {
+                    row += weight * evaluation.soft[k] * columns.soft[i][k];
+                }
+                gradient[i] = row;
+            }
+            // The constraint Jacobian enters the global Hessian and gradient:
+            // `H = J_rᵀ·J_r + ρ·J_cᵀ·J_c`, `g = J_rᵀ·r + J_cᵀ·(λ + ρ·c)`. This
+            // is MuJoCo's Newton Hessian `M̂ + Jᵀ·D·J` with the constraint weight
+            // `D = ρ`: the constraints couple across every bone they touch
+            // through `J_c`, not penalized bone by bone. The `ρ·J_cᵀ·J_c` term
+            // gives a constraint direction curvature even where the loss has
+            // none — a redundant chain, or no regularizer — so `H` is positive
+            // definite and Cholesky-factorized: no pivoting, no singular saddle
+            // system. `gradient` stays the loss gradient, for the KKT check.
+            let mut g_total = gradient.clone();
+            for i in 0..n {
+                for j in 0..=i {
+                    let mut entry = normal[i][j];
+                    for k in 0..p {
+                        entry += rho * columns.equality[i][k] * columns.equality[j][k];
                     }
+                    normal[i][j] = entry;
+                    normal[j][i] = entry;
                 }
-                if alpha <= 0.0 {
-                    continue;
+                for k in 0..p {
+                    g_total[i] +=
+                        columns.equality[i][k] * (lambda[k] + rho * evaluation.equality[k]);
                 }
-                let before = block_merit(&evaluation, mu, block);
-                let mut accepted = None;
-                for _ in 0..16 {
-                    let mut trial_x = x.clone();
-                    for (i, &variable) in block.variables.iter().enumerate() {
-                        trial_x[variable] += alpha * step[i];
-                    }
-                    let Ok(tried) = problem.evaluate(&trial_x) else {
+            }
+            for i in 0..n {
+                let curve = dot(&columns.loss[i], &columns.loss[i]);
+                normal[i][i] += damping * curve + scale * 1.0e-9 + 1.0e-9;
+            }
+            let Some(h_factor) = cholesky(&normal) else {
+                damping = (damping * 10.0).min(1.0e6);
+                continue;
+            };
+            let neg_gradient: Vec<f64> = g_total.iter().map(|value| -value).collect();
+            let Some(step) = cholesky_solve(&h_factor, &neg_gradient) else {
+                damping = (damping * 10.0).min(1.0e6);
+                continue;
+            };
+            if !step.iter().all(|value| value.is_finite()) {
+                damping = (damping * 10.0).min(1.0e6);
+                continue;
+            }
+            // As far as the slacks stay positive, then backtracked until the
+            // merit falls.
+            let mut alpha = 1.0_f64;
+            for k in 0..m {
+                let change = (0..n).map(|i| columns.inequality[i][k] * step[i]).sum::<f64>();
+                if change > 0.0 {
+                    alpha = alpha.min(TO_BOUNDARY * slack[k].max(0.0) / change);
+                }
+            }
+            let before = merit(&evaluation, mu, &soft_weight, &lambda, rho);
+            let mut accepted = None;
+            if alpha > 0.0 {
+                for _ in 0..24 {
+                    let trial: Vec<f64> = (0..n).map(|i| x[i] + alpha * step[i]).collect();
+                    let Ok(tried) = problem.evaluate(&trial) else {
                         alpha *= 0.5;
                         continue;
                     };
-                    let after = block_merit(&tried, mu, block);
-                    if after.is_finite() && after <= (1.0 - 1.0e-4 * alpha) * before {
-                        accepted = Some((trial_x, tried));
+                    let after = merit(&tried, mu, &soft_weight, &lambda, rho);
+                    if after.is_finite() && after < before {
+                        accepted = Some((trial, tried, alpha));
                         break;
                     }
                     alpha *= 0.5;
                 }
-                let Some((trial_x, tried)) = accepted else {
-                    continue;
-                };
-                x = trial_x;
-                moved = true;
+            }
+            if let Some((trial, tried, taken)) = accepted {
+                x = trial;
                 evaluation = tried;
+                // The multiplier update, read on the point the step landed on:
+                // λ⁺ = λ + ρ·c(x_new). This is what presses a contact home
+                // without the penalty having to climb.
+                for k in 0..p {
+                    lambda[k] += rho * evaluation.equality[k];
+                }
+                if taken >= 1.0 {
+                    damping = (damping / 3.0).max(self.damping as f64);
+                } else if taken < 0.5 {
+                    damping = (damping * 10.0).min(1.0e6);
+                }
+            } else {
+                damping = (damping * 10.0).min(1.0e6);
             }
 
             solved = solved_of(&evaluation);
             let inequality = solved
                 .inequality
                 .iter()
-                .fold(0.0_f64, |worst, row| worst.max(*row));
-            // What the sweeps have to buy: the constraints met, the limits kept
-            // and the barrier's gap down — or, with nothing constrained, the
-            // loss's residual gone.
+                .fold(0.0_f64, |worst, &row| worst.max(row));
+            // The KKT residual: the gradient with the multipliers taken out of
+            // it, the constraints' own rows, the limits' violation and the
+            // barrier's gap. With nothing constrained it is the loss residual.
+            let stationarity = (0..n)
+                .map(|i| {
+                    (gradient[i]
+                        + (0..p)
+                            .map(|k| columns.equality[i][k] * lambda[k])
+                            .sum::<f64>())
+                    .abs()
+                })
+                .fold(0.0_f64, f64::max);
             let error = if constrained {
-                constraint_error(&solved.equality)
+                stationarity
+                    .max(constraint_error(&solved.equality))
                     .max(inequality)
                     .max(m as f64 * mu)
             } else {
                 squared_norm(&evaluation.loss).sqrt()
             };
-            // Met twice running, and in a sweep in which no bone moved: the
-            // constraints are met and every bone has settled on its own
-            // subproblem, which is as far as this program carries the soft
-            // targets. Stopping at the constraints alone would leave them
-            // wherever the last bone that met a contact put them, and a caller
-            // measuring against the same tolerance would see an answer that
-            // only just made it.
+            if std::env::var("IKDEBUG").is_ok() && sweep % 16 == 0 {
+                eprintln!(
+                    "  sweep={sweep} damp={damping:.2e} rho={rho:.2e} eq={:.4} stat={stationarity:.4} err={error:.4} mu={mu:.3}",
+                    constraint_error(&solved.equality)
+                );
+            }
+            // The penalty's own escalation, independent of the merit's stall:
+            // while a constraint is still off and its violation has not fallen
+            // to a quarter of what it was, raise the penalty a decade. The
+            // multipliers do the pressing; this keeps them from crawling.
+            let eq_now = constraint_error(&solved.equality);
+            if p > 0 && eq_now > tolerance && eq_now > 0.25 * eq_at_rho {
+                rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
+            }
+            eq_at_rho = eq_now;
             if error <= tolerance {
                 inside += 1;
-                if inside >= 2 && !moved {
+                if inside >= 2 {
                     return Ok(SolveAnswer {
                         local: solved.local,
                         delta: x,
@@ -1100,8 +1078,8 @@ impl IkGeneral {
             } else {
                 inside = 0;
             }
-            // Three sweeps that barely move the error end this centering: ask
-            // for less barrier, and for weightier constraints, and go on.
+            // Three sweeps that barely lower the error end this centering: ask
+            // for less barrier, then for a heavier penalty, and go on.
             stalled = if previous - error > 1.0e-10 * previous.max(1.0) {
                 0
             } else {
@@ -1110,18 +1088,13 @@ impl IkGeneral {
             previous = error;
             if stalled >= 3 {
                 if !constrained {
-                    // A least-squares program whose residual has stopped
-                    // falling has gone as far as it can.
                     break;
-                }
-                for block in blocks.iter_mut() {
-                    block.weight = (block.weight * 10.0).min(CONTACT_WEIGHT_CEILING);
                 }
                 if mu > floor {
                     mu = (mu / 10.0).max(floor);
                     stalled = 0;
-                } else if damping <= 1.0e6 {
-                    damping = if damping > 0.0 { damping * 10.0 } else { 1.0e-8 };
+                } else if rho < CONTACT_WEIGHT_CEILING {
+                    rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
                     stalled = 0;
                 } else {
                     break;
@@ -1132,7 +1105,7 @@ impl IkGeneral {
         let inequality = solved
             .inequality
             .iter()
-            .fold(0.0_f64, |worst, row| worst.max(*row));
+            .fold(0.0_f64, |worst, &row| worst.max(row));
         if constraint_error(&solved.equality) <= tolerance && inequality <= tolerance {
             return Ok(SolveAnswer {
                 local: solved.local,
@@ -1372,40 +1345,6 @@ struct Columns {
     soft: Vec<Vec<f64>>,
 }
 
-impl Columns {
-    /// Whether moving the block's variables changes no row at all: the bone
-    /// the block holds has nothing to do with what is being asked for.
-    fn is_zero(&self) -> bool {
-        self.loss
-            .iter()
-            .chain(&self.equality)
-            .chain(&self.inequality)
-            .chain(&self.soft)
-            .all(|column| column.iter().all(|value| *value == 0.0))
-    }
-}
-
-/// One bone's block: its variables, the weight it holds its own constraints
-/// at, and the rows and limits of its own subproblem.
-struct Block {
-    /// The block's variables, as indices into the program's variables.
-    variables: Vec<usize>,
-    /// The weight the block penalizes the equality rows with: raised when the
-    /// violation this bone can see stops falling.
-    weight: f64,
-    /// The violation the block saw when its weight was last raised.
-    violation: f64,
-    /// The equality rows this bone's variables can move, and the limit rows
-    /// that bound them: the block's own subproblem, and nothing of another
-    /// bone's.
-    rows: Vec<usize>,
-    limits: Vec<usize>,
-    /// The soft limit rows this bone's own joints carry.
-    soft: Vec<usize>,
-    /// The weight each soft row is held at, by the row's own index.
-    soft_weight: Vec<f64>,
-}
-
 /// The iterate a solve last accepted: its pose and its rows.
 struct Solved {
     local: Vec<JointPose>,
@@ -1430,39 +1369,6 @@ fn solved_of(evaluation: &Evaluation) -> Solved {
         soft: evaluation.soft.clone(),
     }
 }
-
-/// The merit a bone's step lowers: the loss, the barrier over its own limits,
-/// its own soft limits, and its own constraints at its own weight — nothing of
-/// another bone's, which a step of this block could not change.
-fn block_merit(evaluation: &Evaluation, mu: f64, block: &Block) -> f64 {
-    let loss = squared_norm(&evaluation.loss);
-    let barrier = block
-        .limits
-        .iter()
-        .map(|&k| {
-            let slack = -evaluation.inequality[k];
-            // The barrier is defined inside the limits and nowhere else: a
-            // step that leaves one is pushed back by a linear penalty that
-            // rises with the violation, never waved through by a clamp.
-            -mu * slack.max(SLACK).ln() + (mu / SLACK) * (-slack).max(0.0)
-        })
-        .sum::<f64>();
-    let soft = block
-        .soft
-        .iter()
-        .map(|&k| 0.5 * block.soft_weight[k] * evaluation.soft[k] * evaluation.soft[k])
-        .sum::<f64>();
-    let constraints = block
-        .rows
-        .iter()
-        .map(|&k| {
-            let row = evaluation.equality[k];
-            0.5 * block.weight * row * row
-        })
-        .sum::<f64>();
-    loss + barrier + soft + constraints
-}
-
 
 const FINITE_DIFFERENCE: f64 = 1.0e-3;
 
@@ -1839,51 +1745,98 @@ fn same_rotation(left: [f64; 4], right: [f64; 4]) -> bool {
     (quat(left).dot(quat(right)).abs() - 1.0).abs() <= 1.0e-6
 }
 
-/// Solve `matrix · x = right` by Gaussian elimination with partial pivoting.
-/// `None` when the matrix is singular to the precision it is known at.
-fn solve_linear(matrix: &[Vec<f64>], right: &[f64]) -> Option<Vec<f64>> {
-    let count = right.len();
-    let mut rows: Vec<Vec<f64>> = matrix
+/// The merit a global step lowers: the loss, the barrier over every limit, the
+/// soft limits at their weights, and the equality constraints as the augmented
+/// Lagrangian holds them — the multipliers beside a penalty `rho`. The line
+/// search decreases this; the multipliers are updated after the step lands,
+/// the method of multipliers MuJoCo's NoSlip primal loop uses, so a contact is
+/// pressed home by its multiplier rather than by a penalty climbing to infinity.
+fn merit(
+    evaluation: &Evaluation,
+    mu: f64,
+    soft_weight: &[f64],
+    lambda: &[f64],
+    rho: f64,
+) -> f64 {
+    let loss = 0.5 * squared_norm(&evaluation.loss);
+    let barrier = evaluation
+        .inequality
         .iter()
-        .zip(right)
-        .map(|(row, value)| {
-            let mut row = row.clone();
-            row.push(*value);
-            row
+        .map(|&row| {
+            let slack = -row;
+            -mu * slack.max(SLACK).ln() + (mu / SLACK) * (-slack).max(0.0)
         })
-        .collect();
-    let scale = matrix
+        .sum::<f64>();
+    let soft = evaluation
+        .soft
         .iter()
-        .flatten()
-        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
-    for column in 0..count {
-        let pivot = (column..count).max_by(|left, right| {
-            rows[*left][column]
-                .abs()
-                .total_cmp(&rows[*right][column].abs())
-        })?;
-        if rows[pivot][column].abs() <= scale * 1.0e-12 {
+        .zip(soft_weight)
+        .map(|(&row, &weight)| 0.5 * weight * row * row)
+        .sum::<f64>();
+    let constraints = evaluation
+        .equality
+        .iter()
+        .zip(lambda)
+        .map(|(&row, &multiplier)| multiplier * row + 0.5 * rho * row * row)
+        .sum::<f64>();
+    loss + barrier + soft + constraints
+}
+
+/// Cholesky factorization of a symmetric positive-definite matrix: the lower
+/// triangle `L` with `L·Lᵀ = A`. `None` when a pivot is non-positive — the
+/// matrix is not positive definite to the precision it is known at. MuJoCo's
+/// Newton solver factorizes its SPD Hessian this way: a SPD system needs no
+/// pivoting, which is what keeps the factorization stable where Gaussian
+/// elimination on an ill-conditioned saddle system loses precision.
+fn cholesky(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = a.len();
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if sum <= 0.0 || !sum.is_finite() {
+                    return None;
+                }
+                l[i][j] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    Some(l)
+}
+
+/// Solve `L·Lᵀ·x = b` by forward then back substitution, given the Cholesky
+/// factor `L`.
+fn cholesky_solve(l: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    if l.len() != n {
+        return None;
+    }
+    let mut y = vec![0.0; n];
+    for i in 0..n {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i][k] * y[k];
+        }
+        if l[i][i] == 0.0 {
             return None;
         }
-        rows.swap(column, pivot);
-        for target in column + 1..count {
-            let factor = rows[target][column] / rows[column][column];
-            if factor == 0.0 {
-                continue;
-            }
-            for entry in column..=count {
-                rows[target][entry] -= factor * rows[column][entry];
-            }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut sum = y[i];
+        for k in i + 1..n {
+            sum -= l[k][i] * x[k];
         }
+        x[i] = sum / l[i][i];
     }
-    let mut solution = vec![0.0; count];
-    for row in (0..count).rev() {
-        let sum: f64 = (row + 1..count)
-            .map(|column| rows[row][column] * solution[column])
-            .sum();
-        solution[row] = (rows[row][count] - sum) / rows[row][row];
-    }
-    Some(solution)
+    Some(x)
 }
 
 impl Node for IkGeneral {
