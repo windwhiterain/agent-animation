@@ -33,6 +33,7 @@ mod graph;
 mod measure;
 mod node;
 mod nodes;
+mod numeric;
 mod rig;
 mod solve;
 mod span;

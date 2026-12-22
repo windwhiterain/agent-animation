@@ -5,14 +5,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_usd::JointPose;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{DMat3, DMat4, DQuat, DVec3, Mat3, Mat4, Vec3};
+#[cfg(test)]
+use glam::Quat;
 
 use crate::anchor::{Anchor, controller_basis};
 use crate::animation::Pose;
 use crate::node::{GraphError, Input, Node, Output};
 use crate::nodes::emit;
 use crate::rig::Rig;
-use crate::solve::{quat, rotation_vector, swing_twist, usd};
+use crate::numeric::{dcompose, dmat4, dquat, dexponential, drotation_vector, dswing_twist, dusd};
+use crate::solve::quat;
 use crate::span::Spans;
 use crate::track::Track;
 
@@ -784,7 +787,7 @@ impl IkGeneral {
                             },
                             IkComponent::Rotation => ResolvedLimit::Rotation {
                                 joint,
-                                rest: quat(rig.rest(joint).rotation),
+                                rest: dquat(rig.rest(joint).rotation),
                                 axis,
                                 min,
                                 max,
@@ -802,12 +805,12 @@ impl IkGeneral {
                     if !problem.starts.contains_key(&(joint, IkComponent::Rotation)) {
                         continue;
                     }
-                    let axis = axis.unwrap_or_else(|| {
-                        rig.twist_axis(joint, &base.local, &base.world)
-                    });
+                    let axis = axis
+                        .unwrap_or_else(|| rig.twist_axis(joint, &base.local, &base.world))
+                        .as_dvec3();
                     problem.soft.push(ResolvedSoftLimit {
                         joint,
-                        rest: quat(rig.rest(joint).rotation),
+                        rest: dquat(rig.rest(joint).rotation),
                         axis,
                         swing,
                         twist,
@@ -1299,7 +1302,7 @@ enum ResolvedLimit {
     /// An axis of the rotation vector of the joint's change from its rest pose.
     Rotation {
         joint: usize,
-        rest: Quat,
+        rest: DQuat,
         axis: usize,
         min: Option<f64>,
         max: Option<f64>,
@@ -1313,9 +1316,9 @@ struct ResolvedSoftLimit {
     joint: usize,
     /// The joint's rest pose: the base the swing and the twist are measured
     /// from.
-    rest: Quat,
+    rest: DQuat,
     /// The axis the joint twists about, in the joint's own frame.
-    axis: Vec3,
+    axis: DVec3,
     /// The cone the swing may open to, in radians.
     swing: Option<f64>,
     /// The range the twist may take, in radians.
@@ -1498,9 +1501,9 @@ impl Problem<'_> {
                     }
                 }
                 IkComponent::Rotation => {
-                    let theta = Vec3::new(x[start] as f32, x[start + 1] as f32, x[start + 2] as f32);
+                    let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
                     local[joint].rotation =
-                        usd(exponential(theta) * quat(self.base.local[joint].rotation));
+                        dusd(dexponential(theta) * dquat(self.base.local[joint].rotation));
                 }
             }
         }
@@ -1509,7 +1512,7 @@ impl Problem<'_> {
 
     /// The loss's rows: the weighted target residuals and the weighted
     /// difference of every moved parameter from the animation.
-    fn loss(&self, x: &[f64], local: &[JointPose], world: &[Mat4]) -> Vec<f64> {
+    fn loss(&self, x: &[f64], local: &[JointPose], world: &[DMat4]) -> Vec<f64> {
         let mut rows = Vec::new();
         for target in &self.targets {
             match *target {
@@ -1518,19 +1521,19 @@ impl Problem<'_> {
                     point,
                     weight,
                 } => {
-                    let delta = world[joint].w_axis.truncate() - point;
-                    rows.extend(delta.to_array().map(|value| value as f64 * weight as f64));
+                    let delta = world[joint].w_axis.truncate() - point.as_dvec3();
+                    rows.extend(delta.to_array().map(|value| value * weight as f64));
                 }
                 ResolvedTarget::Orientation {
                     joint,
                     basis,
                     weight,
                 } => {
-                    let delta = Mat3::from_mat4(world[joint]) - basis;
+                    let delta = DMat3::from_mat4(world[joint]) - basis.as_dmat3();
                     rows.extend(
                         delta
                             .to_cols_array()
-                            .map(|value| value as f64 * weight as f64),
+                            .map(|value| value * weight as f64),
                     );
                 }
             }
@@ -1552,9 +1555,9 @@ impl Problem<'_> {
                             local[joint].scale[axis] - self.base.local[joint].scale[axis]
                         }
                         IkComponent::Rotation => {
-                            let before = quat(self.base.local[joint].rotation);
-                            let after = quat(local[joint].rotation);
-                            rotation_vector(after * before.conjugate())[axis] as f64
+                            let before = dquat(self.base.local[joint].rotation);
+                            let after = dquat(local[joint].rotation);
+                            drotation_vector(after * before.conjugate())[axis]
                         }
                     };
                     rows.push(delta * weight);
@@ -1572,21 +1575,21 @@ impl Problem<'_> {
                             }
                         }
                         IkComponent::Rotation => {
-                            let now = exponential(Vec3::new(
-                                x[start] as f32,
-                                x[start + 1] as f32,
-                                x[start + 2] as f32,
+                            let now = dexponential(DVec3::new(
+                                x[start],
+                                x[start + 1],
+                                x[start + 2],
                             ));
-                            let before = exponential(Vec3::new(
-                                warm[start] as f32,
-                                warm[start + 1] as f32,
-                                warm[start + 2] as f32,
+                            let before = dexponential(DVec3::new(
+                                warm[start],
+                                warm[start + 1],
+                                warm[start + 2],
                             ));
-                            let delta = rotation_vector(now * before.conjugate());
+                            let delta = drotation_vector(now * before.conjugate());
                             rows.extend(
                                 delta
                                     .to_array()
-                                    .map(|value| value as f64 * weight),
+                                    .map(|value| value * weight),
                             );
                         }
                     }
@@ -1597,18 +1600,18 @@ impl Problem<'_> {
     }
 
     /// The equality rows: what each constraint is away from being met.
-    fn equality_rows(&self, local: &[JointPose], world: &[Mat4]) -> Result<Vec<f64>, GraphError> {
+    fn equality_rows(&self, local: &[JointPose], world: &[DMat4]) -> Result<Vec<f64>, GraphError> {
         let mut rows = Vec::new();
         for constraint in &self.equalities {
             match *constraint {
                 ResolvedConstraint::Position { joint, point } => {
-                    let delta = world[joint].w_axis.truncate() - point;
-                    rows.extend(delta.to_array().map(f64::from));
+                    let delta = world[joint].w_axis.truncate() - point.as_dvec3();
+                    rows.extend(delta.to_array());
                 }
                 ResolvedConstraint::Orientation { joint, basis } => {
-                    let error = orientation_error(world[joint], basis)
+                    let error = orientation_error(world[joint], basis.as_dmat3())
                         .ok_or_else(|| GraphError::NotUniform(self.rig.name(joint).to_owned()))?;
-                    rows.extend(error.to_array().map(f64::from));
+                    rows.extend(error.to_array());
                 }
                 ResolvedConstraint::Bone { joint, offset } => {
                     let translation = local[joint].translation;
@@ -1638,8 +1641,8 @@ impl Problem<'_> {
                     min,
                     max,
                 } => {
-                    let change = rotation_vector(rest.conjugate() * quat(local[joint].rotation));
-                    (change[axis] as f64, min, max)
+                    let change = drotation_vector(rest.conjugate() * dquat(local[joint].rotation));
+                    (change[axis], min, max)
                 }
             };
             if let Some(min) = min {
@@ -1661,16 +1664,15 @@ impl Problem<'_> {
     fn soft_rows(&self, local: &[JointPose]) -> Vec<f64> {
         let mut rows = Vec::with_capacity(self.soft.len() * ROWS_PER_SOFT_LIMIT);
         for limit in &self.soft {
-            let change = limit.rest.conjugate() * quat(local[limit.joint].rotation);
-            let split = swing_twist(change, limit.axis);
+            let change = limit.rest.conjugate() * dquat(local[limit.joint].rotation);
+            let (swing, twist) = dswing_twist(change, limit.axis);
             rows.push(
                 limit.swing
-                    .map(|swing| (f64::from(split.swing) - swing).max(0.0))
+                    .map(|bound| (swing - bound).max(0.0))
                     .unwrap_or(0.0),
             );
             match limit.twist {
                 Some((min, max)) => {
-                    let twist = f64::from(split.twist);
                     rows.push((min - twist).max(0.0));
                     rows.push((twist - max).max(0.0));
                 }
@@ -1685,7 +1687,7 @@ impl Problem<'_> {
 
     fn evaluate(&self, x: &[f64]) -> Result<Evaluation, GraphError> {
         let local = self.poses(x);
-        let world = compose(self.rig, &local)?;
+        let world = compose_f64(self.rig, &local)?;
         Ok(Evaluation {
             equality: self.equality_rows(&local, &world)?,
             inequality: self.inequality_rows(x, &local),
@@ -1753,6 +1755,20 @@ fn compose(rig: &Rig, local: &[JointPose]) -> Result<Vec<Mat4>, GraphError> {
     Ok(world)
 }
 
+/// Compose local poses into world transforms in `f64` for the solve's row
+/// evaluation: the same composition as [`compose`], at the precision the
+/// finite-difference Jacobian needs. The authoring side stays `f32`.
+fn compose_f64(rig: &Rig, local: &[JointPose]) -> Result<Vec<DMat4>, GraphError> {
+    dcompose(
+        &rig.skeleton().parents,
+        dmat4(rig.skeleton().to_world),
+        local,
+    )
+    .map_err(|()| {
+        GraphError::Config("ik_general produced a non-finite joint transform".to_owned())
+    })
+}
+
 /// Whether `joint` is `target` or one of its ancestors.
 fn affects(rig: &Rig, joint: usize, target: usize) -> bool {
     let mut current = Some(target);
@@ -1765,31 +1781,20 @@ fn affects(rig: &Rig, joint: usize, target: usize) -> bool {
     false
 }
 
-/// The exponential map: the rotation of a rotation vector.
-fn exponential(theta: Vec3) -> Quat {
-    let angle = theta.length();
-    if angle <= 1.0e-12 {
-        return Quat::IDENTITY;
-    }
-    Quat::from_axis_angle(theta / angle, angle)
-}
-
-
-
 /// The rotation vector that carries `basis` to the joint's world linear map:
 /// what an orientation constraint has left to meet. `None` when the map is
 /// not a rotation of the basis — a chain that scales or mirrors cannot carry
 /// the constraint at all.
-fn orientation_error(world: Mat4, basis: Mat3) -> Option<Vec3> {
-    let change = Mat3::from_mat4(world) * basis.inverse();
+fn orientation_error(world: DMat4, basis: DMat3) -> Option<DVec3> {
+    let change = DMat3::from_mat4(world) * basis.inverse();
     let columns = change.to_cols_array();
     if !columns.iter().all(|value| value.is_finite()) || change.determinant() <= 0.0 {
         return None;
     }
-    let rotation = Quat::from_mat3(&change).normalize();
-    let got = Mat3::from_quat(rotation).to_cols_array();
+    let rotation = DQuat::from_mat3(&change).normalize();
+    let got = DMat3::from_quat(rotation).to_cols_array();
     (got.iter().zip(columns).all(|(got, want)| (got - want).abs() <= 1.0e-3))
-        .then(|| rotation_vector(rotation))
+        .then(|| drotation_vector(rotation))
 }
 
 /// How far the worst constraint is from being met: the length of its rows,
@@ -2031,6 +2036,7 @@ mod tests {
     use crate::delta::Delta;
     use crate::nodes::Orientation;
     use crate::rig::Rig;
+    use crate::solve::rotation_vector;
     use crate::track::Track;
     use agent_animation::MainAxes;
     use agent_usd::{CharacterScene, SkeletonDef};
