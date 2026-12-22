@@ -1258,6 +1258,7 @@ fn body_node(
         regularization: 0.1,
         warm_start: true,
         warm_weight,
+        recenter: true,
         emit: None,
     }
 }

@@ -272,6 +272,11 @@ pub struct IkGeneral {
     /// between branches. In force when `warm_start` is true and a previous
     /// time's delta exists.
     pub warm_weight: f32,
+    /// Whether the rotation chart re-centers into the parameterization base when
+    /// a rotation variable stalls near the half-turn cut locus, keeping the
+    /// rotation vector far from the singularity. The regularizer and prior still
+    /// measure from the fixed animation base.
+    pub recenter: bool,
     /// Emit the first parameter unit's root controllers under this name.
     pub emit: Option<String>,
 }
@@ -290,6 +295,7 @@ impl Default for IkGeneral {
             regularization: 1.0,
             warm_start: true,
             warm_weight: 0.0,
+            recenter: true,
             emit: None,
         }
     }
@@ -736,6 +742,8 @@ impl IkGeneral {
         let mut problem = Problem {
             rig,
             base,
+            param_rot: base.local.iter().map(|pose| dquat(pose.rotation)).collect(),
+            recenter: self.recenter,
             variables: self.variables(),
             starts: BTreeMap::new(),
             targets,
@@ -826,7 +834,7 @@ impl IkGeneral {
                 }
             }
         }
-        self.solve(&problem, time)
+        self.solve(&mut problem, time)
     }
 
     /// The solve: every variable of the program in one coupled system.
@@ -855,7 +863,7 @@ impl IkGeneral {
     /// barrier gap `m·μ` — is within `tolerance`, when the iterations run out,
     /// or when nothing moves; it fails, naming what is off, when a constraint
     /// is not met.
-    fn solve(&self, problem: &Problem<'_>, time: f64) -> Result<SolveAnswer, GraphError> {
+    fn solve(&self, problem: &mut Problem<'_>, time: f64) -> Result<SolveAnswer, GraphError> {
         let tolerance = self.tolerance as f64;
         let mut x = problem.start();
         let mut evaluation = problem.evaluate(&x)?;
@@ -1071,8 +1079,8 @@ impl IkGeneral {
                 inside += 1;
                 if inside >= 2 {
                     return Ok(SolveAnswer {
+                        delta: problem.canonical_delta(&solved.local),
                         local: solved.local,
-                        delta: x,
                     });
                 }
             } else {
@@ -1100,6 +1108,34 @@ impl IkGeneral {
                     break;
                 }
             }
+            // Re-center the rotation chart away from the cut locus, but only at
+            // a genuine singularity stall (high damping) — not a transient
+            // overshoot the solve recovers from on its own. The absolute pose is
+            // unchanged; the adaptive damping and convergence counters reset so
+            // the solve restarts cleanly in the new chart. The multipliers,
+            // penalty and barrier are conjugate to absolute rows and carry over;
+            // the Gauss–Newton Hessian is rebuilt next sweep, so no tensor
+            // transport is needed.
+            if problem.recenter {
+                for (&(joint, component), &start) in &problem.starts {
+                    if component != IkComponent::Rotation {
+                        continue;
+                    }
+                    let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
+                    if theta.length() > RECENTER_THRESHOLD && damping > RECENTER_DAMPING_GATE {
+                        if std::env::var("IKDEBUG").is_ok() {
+                            eprintln!("  RECENTER joint={joint} theta_len={:.4}", theta.length());
+                        }
+                        problem.param_rot[joint] = dexponential(theta) * problem.param_rot[joint];
+                        x[start] = 0.0;
+                        x[start + 1] = 0.0;
+                        x[start + 2] = 0.0;
+                        damping = self.damping as f64;
+                        inside = 0;
+                        stalled = 0;
+                    }
+                }
+            }
         }
 
         let inequality = solved
@@ -1108,8 +1144,8 @@ impl IkGeneral {
             .fold(0.0_f64, |worst, &row| worst.max(row));
         if constraint_error(&solved.equality) <= tolerance && inequality <= tolerance {
             return Ok(SolveAnswer {
+                delta: problem.canonical_delta(&solved.local),
                 local: solved.local,
-                delta: x,
             });
         }
         Err(self.unmet(problem, &solved, tolerance, time))
@@ -1310,6 +1346,12 @@ struct Variable {
 struct Problem<'a> {
     rig: &'a Rig,
     base: &'a Pose,
+    /// The re-centerable rotation parameterization base, per joint: the local
+    /// rotation is `exp(θ)·param_rot[joint]`. Starts at the animation's rotation;
+    /// re-centering absorbs a turn into it so θ stays far from the cut locus.
+    /// `base` stays the fixed animation reference the regularizer and prior use.
+    param_rot: Vec<DQuat>,
+    recenter: bool,
     variables: Vec<Variable>,
     /// Where each moved component's three variables start in `x`.
     starts: BTreeMap<(usize, IkComponent), usize>,
@@ -1372,6 +1414,14 @@ fn solved_of(evaluation: &Evaluation) -> Solved {
 
 const FINITE_DIFFERENCE: f64 = 1.0e-3;
 
+/// How large a rotation variable's turn may grow before its chart re-centers.
+const RECENTER_THRESHOLD: f64 = 0.8 * std::f64::consts::PI;
+
+/// Re-center only above this damping: a genuine singularity stall (steps refused
+/// for the ill-conditioned left Jacobian), not a transient overshoot (low
+/// damping, steps accepted) the solve recovers from without help.
+const RECENTER_DAMPING_GATE: f64 = 1.0;
+
 /// The least slack a limit starts with, in its row's units.
 const SLACK: f64 = 1.0e-2;
 
@@ -1387,6 +1437,41 @@ impl Problem<'_> {
             Some(warm) if warm.len() == self.variables.len() => warm.to_vec(),
             _ => vec![0.0; self.variables.len()],
         }
+    }
+
+    /// The solution delta in canonical form — relative to the fixed animation
+    /// base, not the re-centerable parameterization base — so the warm start
+    /// applies it to the next time's animation correctly. Rotation is the
+    /// rotation vector of the absolute change from the animation; translation
+    /// and scale are already canonical.
+    fn canonical_delta(&self, local: &[JointPose]) -> Vec<f64> {
+        let mut delta = vec![0.0; self.variables.len()];
+        for (&(joint, component), &start) in &self.starts {
+            match component {
+                IkComponent::Translation => {
+                    for axis in 0..3 {
+                        delta[start + axis] =
+                            local[joint].translation[axis] - self.base.local[joint].translation[axis];
+                    }
+                }
+                IkComponent::Scale => {
+                    for axis in 0..3 {
+                        delta[start + axis] =
+                            local[joint].scale[axis] - self.base.local[joint].scale[axis];
+                    }
+                }
+                IkComponent::Rotation => {
+                    let change = drotation_vector(
+                        dquat(local[joint].rotation)
+                            * dquat(self.base.local[joint].rotation).conjugate(),
+                    );
+                    for axis in 0..3 {
+                        delta[start + axis] = change[axis];
+                    }
+                }
+            }
+        }
+        delta
     }
 
     /// The local poses at `x`: the animation's, moved by the variables.
@@ -1408,8 +1493,7 @@ impl Problem<'_> {
                 }
                 IkComponent::Rotation => {
                     let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                    local[joint].rotation =
-                        dusd(dexponential(theta) * dquat(self.base.local[joint].rotation));
+                    local[joint].rotation = dusd(dexponential(theta) * self.param_rot[joint]);
                 }
             }
         }
@@ -1473,7 +1557,7 @@ impl Problem<'_> {
         if self.warm_weight > 0.0 {
             if let Some(warm) = self.warm.filter(|warm| warm.len() == x.len()) {
                 let weight = (self.warm_weight as f64).sqrt();
-                for (&(_joint, component), &start) in &self.starts {
+                for (&(joint, component), &start) in &self.starts {
                     match component {
                         IkComponent::Translation | IkComponent::Scale => {
                             for axis in 0..3 {
@@ -1481,11 +1565,11 @@ impl Problem<'_> {
                             }
                         }
                         IkComponent::Rotation => {
-                            let now = dexponential(DVec3::new(
-                                x[start],
-                                x[start + 1],
-                                x[start + 2],
-                            ));
+                            // The current delta in canonical form (the absolute
+                            // change from the animation), so re-centering the chart
+                            // does not move what the prior measures.
+                            let now = dquat(local[joint].rotation)
+                                * dquat(self.base.local[joint].rotation).conjugate();
                             let before = dexponential(DVec3::new(
                                 warm[start],
                                 warm[start + 1],

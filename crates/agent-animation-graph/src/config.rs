@@ -194,6 +194,10 @@ pub enum NodeConfig {
         /// previous time's solved delta.
         #[serde(default = "default_warm_weight")]
         warm_weight: f32,
+        /// Whether the rotation chart re-centers into the base near the cut
+        /// locus, keeping the rotation vector far from the half-turn singularity.
+        #[serde(default = "default_recenter")]
+        recenter: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<String>,
     },
@@ -413,6 +417,10 @@ fn default_warm_weight() -> f32 {
     0.0
 }
 
+fn default_recenter() -> bool {
+    true
+}
+
 fn default_components() -> Vec<IkComponentConfig> {
     vec![IkComponentConfig::Translation, IkComponentConfig::Rotation]
 }
@@ -602,6 +610,7 @@ impl NodeConfig {
                 regularization,
                 warm_start,
                 warm_weight,
+                recenter,
                 emit,
             } => Box::new(IkGeneral {
                 parameters: parameters
@@ -627,6 +636,7 @@ impl NodeConfig {
                 regularization: *regularization,
                 warm_start: *warm_start,
                 warm_weight: *warm_weight,
+                recenter: *recenter,
                 emit: emit.clone(),
             }),
         })
