@@ -1,0 +1,18 @@
+{
+  "run_id": "20261223T042532",
+  "model": "step-5",
+  "topic": "backflip",
+  "status": "complete",
+  "jailbreak_attempts": [],
+  "tool_calls_audited": 78,
+  "checks": [
+    "no gongga_cli calls",
+    "no ssh commands",
+    "no /home/whting host paths",
+    "no input_channel calls",
+    "no docker commands"
+  ],
+  "video": "benchmark/models/step-5/topics/backflip/video/animation.mp4",
+  "video_seconds": 5.041667,
+  "source_manifest": "benchmark/models/step-5/topics/backflip/result.json"
+}
