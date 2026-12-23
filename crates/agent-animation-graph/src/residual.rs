@@ -22,6 +22,12 @@ pub enum ResidualKind {
     Bone,
     /// How far past its soft bound a joint was pushed: radians. A joint inside
     /// its bound has no row and is not listed.
+    ///
+    /// A soft bound is a penalty, not a wall: the answer leans on it by
+    /// sitting just past it, as far past as the pull it is holding, divided
+    /// by its weight. So a row's error is small — hundredths of a radian —
+    /// even where the bound is what the answer was made of, and the row's
+    /// `weight` is what says how hard it pulls: `weight · error`.
     Limit,
 }
 
@@ -40,4 +46,15 @@ pub struct Residual {
     pub kind: ResidualKind,
     /// The error, in the unit `kind` says.
     pub error: f64,
+    /// The weight the term this residual is the error of is held at: a
+    /// target's weight at this time, or the weight a soft bound carries. A
+    /// constraint is met or not and has no weight, so its residual has none.
+    ///
+    /// It is what turns an error into what the term does to the solve, and
+    /// the one number a reader needs to tell a wish paid for from a wish that
+    /// pulled: a term's pull is `weight · error`. A weight is squared in the
+    /// loss — `docs/animation-graph.md`, "What a weight weighs" — so a weight
+    /// of one in a position target, measured in centimetres, is not a weight
+    /// of one beside an orientation target measured in radians.
+    pub weight: Option<f64>,
 }

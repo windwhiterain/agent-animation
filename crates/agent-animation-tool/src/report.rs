@@ -1,10 +1,11 @@
 //! What each layer of a graph did: how many keys it wrote, how far it moved
-//! and turned the joints it wrote, the corner it added to a joint's path, and
-//! what its solve asked for and did not get.
+//! and turned the joints it wrote, the corner it added to a joint's path, what
+//! its solve asked for and did not get, and the soft bounds its answer leans
+//! on.
 //!
 //! `layers` prints all of it, and `run` prints the same lines beside a bake,
-//! so the graph an author is about to keep says what it moved and what it
-//! missed.
+//! so the graph an author is about to keep says what it moved, what it missed
+//! and what held it.
 
 use std::collections::BTreeMap;
 
@@ -22,8 +23,8 @@ pub struct Extreme {
     pub time: f64,
 }
 
-/// One layer's line: what it wrote, how far it moved it, what it added, and
-/// the worst of each kind of thing its solve asked for and did not get.
+/// One layer's line: what it wrote, how far it moved it, what it added, what
+/// its solve asked for and did not get, and the bounds it leaned on.
 pub struct Summary {
     pub index: usize,
     pub kind: &'static str,
@@ -32,11 +33,16 @@ pub struct Summary {
     pub moved: Option<Extreme>,
     pub turned: Option<Extreme>,
     pub corner: Option<Extreme>,
-    /// The worst of each kind of target a layer did not meet and of each
-    /// limit it pushed a joint past, in kind order. A constraint is what a
-    /// solve must meet and does, or fails: it is not a wish a summary is
-    /// about, and `layers --at` lists those.
+    /// The worst of each kind of target a layer did not meet, in kind order.
+    /// A constraint is what a solve must meet and does, or fails: it is not a
+    /// wish a summary is about, and `layers --at` lists those.
     pub unmet: Vec<Residual>,
+    /// Every soft bound the layer's answer leans on: one per joint, the
+    /// hardest pulling first. A bound is a penalty, not a wall, so an answer
+    /// that is held by one sits a hair past it — a residual too small to tell
+    /// from a bound nobody touches. Its weight times that hair is what it
+    /// pulls with, and that is what it is holding back.
+    pub held: Vec<Residual>,
 }
 
 /// Every layer's summary, or only the one `selected` names. The stack is
@@ -130,6 +136,40 @@ pub fn unmet(rig: &Rig, summary: &Summary) -> Option<String> {
     )
 }
 
+/// The soft bounds a layer's answer leans on, hardest pulling first: `None`
+/// for a layer its bounds held nothing back in.
+///
+/// A bound is a penalty, and the answer that leans on it sits just past it,
+/// so the number that says a bound is at work is not how far past it the
+/// joint is — that is a hair — but what it pulls with, `weight · error`.
+pub fn held(rig: &Rig, summary: &Summary) -> Option<String> {
+    if summary.held.is_empty() {
+        return None;
+    }
+    Some(
+        summary
+            .held
+            .iter()
+            .map(|residual| {
+                format!(
+                    "{} {:.4} rad at {:.0}, pulling {:.0}",
+                    short(rig, residual.joint),
+                    residual.error,
+                    residual.time,
+                    pull(residual)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// What a term does to the solve: the weight it is held at times the error it
+/// ended with. A constraint has no weight and no pull to give.
+pub fn pull(residual: &Residual) -> f64 {
+    residual.weight.unwrap_or(0.0) * residual.error
+}
+
 /// A joint's name without the path above it, as `jumps` prints it.
 pub fn short(rig: &Rig, joint: usize) -> String {
     let name = rig.name(joint);
@@ -173,6 +213,10 @@ pub fn json_residual(rig: &Rig, residual: &Residual) -> serde_json::Value {
         "kind": residual_json(residual.kind),
         "unit": residual_unit(residual.kind),
         "error": residual.error,
+        "weight": residual.weight,
+        // The pull a term puts on the solve, and nothing for a constraint,
+        // which has no weight to be held at.
+        "pull": residual.weight.map(|_| pull(residual)),
         "time": residual.time,
     })
 }
@@ -242,27 +286,42 @@ fn summarize_layer(
         }
     }
     let mut unmet: BTreeMap<ResidualKind, &Residual> = BTreeMap::new();
+    let mut held: BTreeMap<usize, &Residual> = BTreeMap::new();
     for residual in &layer.residuals {
         // A constraint is what the solve must meet and does, or it fails: a
-        // summary of a layer's misses is its targets and the limits it pushed
-        // a joint through. Constraints are in `layers --at`.
-        if matches!(
-            residual.kind,
+        // summary of a layer is its targets and the bounds its answer leans
+        // on. Constraints are in `layers --at`.
+        match residual.kind {
             ResidualKind::PositionConstraint
-                | ResidualKind::OrientationConstraint
-                | ResidualKind::Bone
-        ) {
-            continue;
+            | ResidualKind::OrientationConstraint
+            | ResidualKind::Bone => continue,
+            ResidualKind::Limit => {
+                // One per joint, the time it pulled hardest: a bound is what
+                // an answer leans on, not a target it missed, so it is ranked
+                // by what it pulls with and not by how far past it a joint
+                // sits.
+                held.entry(residual.joint)
+                    .and_modify(|kept| {
+                        if pull(residual) > pull(kept) {
+                            *kept = residual;
+                        }
+                    })
+                    .or_insert(residual);
+                continue;
+            }
+            _ => {}
         }
         unmet
             .entry(residual.kind)
-            .and_modify(|held| {
-                if residual.error > held.error {
-                    *held = residual;
+            .and_modify(|kept| {
+                if residual.error > kept.error {
+                    *kept = residual;
                 }
             })
             .or_insert(residual);
     }
+    let mut held = held.into_values().collect::<Vec<_>>();
+    held.sort_by(|left, right| pull(right).total_cmp(&pull(left)));
     Summary {
         index,
         kind,
@@ -272,6 +331,7 @@ fn summarize_layer(
         turned,
         corner: added_corner(before, after, rig.skeleton().joints.len(), times),
         unmet: unmet.into_values().cloned().collect(),
+        held: held.into_iter().cloned().collect(),
     }
 }
 

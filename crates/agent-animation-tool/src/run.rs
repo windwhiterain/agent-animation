@@ -64,6 +64,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     "turned": summary.turned.map(|extreme| json_extreme(&rig, extreme)),
                     "corner": summary.corner.map(|extreme| json_extreme(&rig, extreme)),
                     "unmet": summary.unmet.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
+                    "held": summary.held.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();
@@ -139,6 +140,9 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Some(unmet) = report::unmet(&rig, summary) {
             println!("      unmet: {unmet}");
+        }
+        if let Some(held) = report::held(&rig, summary) {
+            println!("      held:  {held}");
         }
     }
     let handles = stack.controllers();

@@ -36,6 +36,11 @@ past. A constraint has a residual too, but a solve does not answer with one over
 fails first. So a listed constraint residual is a constraint the solve met, and a target's is what
 the layer could not do with the joints it was allowed to move.
 
+A target's residual and a soft bound's carry the weight their term is held at, and `weight · error`
+is the pull the term puts on the solve: what it is asking the joints for, in the loss's own
+gradient. A residual says what a term ended at; the pull says whether the answer was made of it.
+The two are not the same number and the whole of the next section is why.
+
 That is the alternative to a feasibility check. Whether a program can be met is as hard a question
 as solving it — every joint has its own limits, every chain its own reach — and the solve runs
 anyway; what it could not get is a number it already has, and `layers` prints it. A layer whose
@@ -43,9 +48,52 @@ target is 17.9 cm short at the landing is a layer whose author decided its joint
 far, and the number is the first thing to look at when a motion comes out wrong.
 
 `layers` reads the stack back: for every layer, the joints it wrote, how far it moved and turned the
-joint it changed most, the corner it added to a joint's path, and the worst of each kind of residual
-it left. `--at T` lists instead every residual one sampled time has, worst first — what the solve at
-that frame asked for and how far its answer ended from it. `--layer N` narrows either to one layer.
+joint it changed most, the corner it added to a joint's path, the worst of each kind of target it
+did not meet, and the bounds its answer leans on. `--at T` lists instead every residual one sampled
+time has, worst first — what the solve at that frame asked for, how far its answer ended from it,
+and what each term pulled with. `--layer N` narrows either to one layer.
+
+A bound is a penalty, not a wall, so an answer held by one sits a *hair* past it: the bound pushes
+back with `weight · violation` and it balances there, at a violation of hundredths of a radian that
+reads like nothing beside a target a hand's width short. It is the pull that says which happened.
+So the layer's line prints the bounds the solve leaned on as their own list, ranked by pull, and
+names every joint whose bound is at work rather than only the one that ended farthest past it:
+
+```text
+      unmet: position target RElbow 17.9326 cm at 145; orientation target Hips 1.1421 rad at 128
+      held:  RKnee 0.0169 rad at 129, pulling 1689; LKnee 0.0166 rad at 129, pulling 1658; RFoot 0.0154 rad at 129, pulling 1541; LFoot 0.0100 rad at 129, pulling 1001; ...
+```
+
+Read together those two lines say what a motion that came out wrong is made of. At 129 the
+knees', the feet's and the hip's own bounds pull between a thousand and seventeen hundred, against
+targets that pull in the tens: the answer there is made of bounds. `layers --at 128` says the same
+at one frame — the knee's hinge bound pressing 1088 and the foot's swing bound 639, against a toe
+tip target pulling 54 and the hips' orientation target pulling 33. The body's 1.14 rad is the
+symptom; the bounds are the cause.
+
+## What a weight weighs
+
+A weight is squared in the loss: a term contributes `weight · error²`, so its pull is
+`weight · error`. That makes weights of different kinds incomparable in a way the numbers do not
+show, because the errors are in different units: a position residual is in centimetres and an
+orientation residual is in radians, so a position weight multiplies cm² and an orientation weight
+multiplies rad². There is no factor hidden anywhere that makes a position weight of 1 equal an
+orientation weight of 1 — a target 10 cm short at weight 1 costs 100 of the loss, and a target 0.5
+rad off at weight 30 costs 7.5. Ten centimetres is a hand's width and half a radian is a bent arm;
+the weight says which the author cared about, not the loss.
+
+What that does to a graph is easy to miss. A fold pole — a knee or an elbow drawn to the place its
+fold would carry it to — is a position target, so a pole the limb's own bounds keep 15 cm from
+where it was asked to be costs 225 of the loss per one unit of weight, seven times what a 30-weight
+orientation target 0.7 rad off costs. Written as "a weak preference that only chooses which way the
+fold goes", at weight 1 it is nothing of the sort: on the backflip the elbow's pole bent the spine
+42 degrees out of the authored pose, and the fix was the weight (0.05) or the bound that kept the
+pole from being reachable, never the solver.
+
+A soft bound is the other end of the same scale. Its penalty is zero inside the bound, so a bound
+that is at work sits just past it — the pull it holds, divided by its weight — and a bound nothing
+pushes against has no row at all. That is why a bound at weight 100000 reports a violation of
+hundredths of a radian and still pulls hundreds: it is holding that much back.
 
 ## Controllers
 
@@ -461,9 +509,11 @@ horizontal and vertical directions are taken from the character's root joint.
 `layers` prints what each layer of a graph did: the keys it wrote, the joints it wrote them on,
 the joint it moved farthest from where it found it and the one it turned most (in centimetres and
 degrees, with the time), the corner it added to a joint's path — the same measure `jumps` reports —
-and the worst residual of each kind it left. With `--at T` it lists every residual of that one
-sampled time, worst first: each target, constraint and pushed limit with its joint and its error.
-`--layer N` restricts either to one layer, and `--json` prints the same numbers as data.
+the worst of each kind of target it did not meet, and the soft bounds its answer leans on with the
+pull each puts on the solve. With `--at T` it lists every residual of that one sampled time, worst
+first: each target, constraint and bound at work with its joint, its error, the weight it is held
+at and the pull that weight gives it. `--layer N` restricts either to one layer, and `--json`
+prints the same numbers as data, with `weight` and `pull` on every residual that has them.
 
 `clip_video` in `agent-animation-host` is still how a motion is looked at: it renders a clip to an
 H.264 file through a camera fixed on the whole motion.
@@ -631,9 +681,9 @@ than the hips, and the hips tighter than the shoulders.
 The bounds are soft, and that is what makes them worth having. Without them the solver spends a
 joint's freedom on whatever it is holding, and it spends it on the knee: left alone, the knee's
 swing reaches 2.9 rad — it is not a hinge at all — and the render shows a leg that bends the wrong
-way. Held to a limit, the same motion leaves the knee under 0.5 rad of swing, and the only bounds
-the solve could not keep are named in the report with the joint and how far past it the solve
-went.
+way. Held to a limit, the same motion leaves the knee under 0.5 rad of swing, and the report
+names the bounds the answer leans on with the pull each puts on it, and those the solve could not
+keep with the joint and how far past them the solve went.
 
 Why one curve rather than a target per phase: a weight is squared in the loss, so a wrist handed from
 one target to another moves in the frames where the weight crosses the regularization, not along the

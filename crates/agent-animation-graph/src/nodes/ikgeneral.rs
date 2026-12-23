@@ -1713,22 +1713,42 @@ impl Problem<'_> {
     /// target the layer paid for and positive for one it could not pay for
     /// with the joints it may move. A constraint's is what the solve left
     /// unmet: on an answer that is the tolerance's business, not a failure.
+    ///
+    /// A target and a soft limit carry the weight their term is held at, as
+    /// the configuration wrote it, so that a reader can tell what the term
+    /// did to the solve and not only how far it ended from its mark: an error
+    /// times its weight is the pull it puts on the variables, and a bound
+    /// that held something back sits just past its bound and is the pull of
+    /// what it held. A constraint has no weight and no pull to give.
     fn residuals(&self, local: &[JointPose], time: f64) -> Result<Vec<Residual>, GraphError> {
         let world = compose_f64(self.rig, local)?;
         let mut residuals = Vec::new();
         for target in &self.targets {
             match *target {
-                ResolvedTarget::Position { joint, point, .. } => residuals.push(Residual {
+                ResolvedTarget::Position {
+                    joint,
+                    point,
+                    weight,
+                } => residuals.push(Residual {
                     time,
                     joint,
                     kind: ResidualKind::PositionTarget,
                     error: (world[joint].w_axis.truncate() - point.as_dvec3()).length(),
+                    // The row is scaled by the square root of the weight the
+                    // loss is written with: a target is held at its weight,
+                    // and a residual says that weight, not the row's factor.
+                    weight: Some(f64::from(weight) * f64::from(weight)),
                 }),
-                ResolvedTarget::Orientation { joint, basis, .. } => residuals.push(Residual {
+                ResolvedTarget::Orientation {
+                    joint,
+                    basis,
+                    weight,
+                } => residuals.push(Residual {
                     time,
                     joint,
                     kind: ResidualKind::OrientationTarget,
                     error: orientation_distance(world[joint], basis.as_dmat3()),
+                    weight: Some(f64::from(weight) * f64::from(weight)),
                 }),
             }
         }
@@ -1762,6 +1782,7 @@ impl Problem<'_> {
                 joint,
                 kind,
                 error,
+                weight: None,
             });
         }
         let rows = self.soft_rows(local);
@@ -1776,6 +1797,7 @@ impl Problem<'_> {
                     joint: limit.joint,
                     kind: ResidualKind::Limit,
                     error,
+                    weight: Some(limit.weight),
                 });
             }
         }
@@ -2758,6 +2780,16 @@ mod tests {
         }
     }
 
+    fn soft_swing_limit(joint: usize, swing: f64) -> IkLimit {
+        IkLimit::SwingTwist {
+            joint,
+            axis: None,
+            swing: Some(swing),
+            twist: None,
+            weight: DEFAULT_SOFT_LIMIT_WEIGHT,
+        }
+    }
+
     fn change_from_rest(rig: &Rig, local: &[JointPose], joint: usize) -> Vec3 {
         rotation_vector(quat(local[joint].rotation) * quat(rig.rest(joint).rotation).conjugate())
     }
@@ -3069,5 +3101,81 @@ mod tests {
             "the layer ends {} from a target it is {shortfall} short of",
             residual.error
         );
+        assert_eq!(residual.weight, Some(1.0));
+    }
+
+    /// A soft bound the answer leans on is a residual of its own, and the
+    /// weight it carries is what says so: the bound holds the target back by
+    /// sitting a hair past its bound, so the error it reports is small while
+    /// `weight · error` is the pull it is holding. A bound nothing pushes
+    /// against has no row at all.
+    #[test]
+    fn a_bound_the_answer_leans_on_is_a_residual_with_its_weight() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let bound = 30f64.to_radians();
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![position_target(1, Vec3::new(1.0, 0.0, 0.0), 1.0)],
+            limits: vec![soft_swing_limit(0, bound)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        let limit = output
+            .residuals
+            .iter()
+            .find(|residual| residual.kind == ResidualKind::Limit)
+            .expect("the bound the target pushes past is a residual");
+        assert_eq!(limit.joint, 0);
+        assert!(
+            limit.error > 0.0 && limit.error < 1.0e-3,
+            "a bound the answer leans on sits a hair past it: {}",
+            limit.error
+        );
+        assert_eq!(limit.weight, Some(DEFAULT_SOFT_LIMIT_WEIGHT));
+        let target = output
+            .residuals
+            .iter()
+            .find(|residual| residual.kind == ResidualKind::PositionTarget)
+            .expect("the target is a residual too");
+        // The bound presses with its weight times its hair, and what it presses
+        // against is the target's own pull: `weight · error` balances on both
+        // sides. The target's error is the whole miss, the bound's is nothing —
+        // and it is the weight on the bound's row that says which of the two
+        // the answer was made of.
+        let press = limit.weight.unwrap() * limit.error;
+        let pull = target.weight.unwrap() * target.error;
+        assert!(
+            press > 0.5 * pull && press < 2.0 * pull,
+            "the bound presses {press} against a target pulling {pull}"
+        );
+    }
+
+    /// A bound the solve stays inside is not felt and not listed, however it
+    /// was asked for.
+    #[test]
+    fn a_bound_the_answer_stays_inside_is_not_a_residual() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![position_target(1, Vec3::new(1.0, 0.0, 0.0), 1.0)],
+            limits: vec![soft_swing_limit(0, 120f64.to_radians())],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        assert!(
+            output
+                .residuals
+                .iter()
+                .all(|residual| residual.kind != ResidualKind::Limit),
+            "a bound the answer is inside has no row"
+        );
+        let target = output
+            .residuals
+            .iter()
+            .find(|residual| residual.kind == ResidualKind::PositionTarget)
+            .expect("the target is a residual");
+        assert!(target.error < 1.0e-3, "{}", target.error);
     }
 }

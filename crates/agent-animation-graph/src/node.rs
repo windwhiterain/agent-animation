@@ -32,8 +32,9 @@ pub struct Output {
     pub delta: Delta,
     pub controllers: Controllers,
     /// What the node asked for and did not get, at the sampled times: a target
-    /// it could not meet, a limit it pushed through. Empty for a node that
-    /// asks for nothing and writes what it is told.
+    /// it could not meet, a bound its answer leans on. Each carries the weight
+    /// its term is held at, where it has one. Empty for a node that asks for
+    /// nothing and writes what it is told.
     pub residuals: Vec<Residual>,
 }
 

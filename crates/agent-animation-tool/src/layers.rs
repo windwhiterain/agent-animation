@@ -9,15 +9,20 @@
 //! left and writes the keys it changes. Without `--at` the command prints one
 //! line per layer — how many keys it wrote, how many joints, the joint it held
 //! farthest from where it found it and the one it turned the most, the corner
-//! it added to a joint's path, and the worst residual of each kind its solve
-//! left. With `--at T` it lists every residual the layer has at that one
-//! sampled time, worst first: what the solve at that frame asked the joints
-//! for, and how far its answer ended from it.
+//! it added to a joint's path, the worst of each kind of target its solve did
+//! not meet, and the soft bounds the answer leans on with the pull each puts
+//! on the solve. With `--at T` it lists every residual the layer has at that
+//! one sampled time, worst first: what the solve at that frame asked the
+//! joints for, how far its answer ended from it, the weight each term is held
+//! at and the pull that weight gives it.
 //!
 //! A residual is a target the solve did not pay for — a limb that cannot reach
 //! what it was asked to reach stops where its bones and limits leave it, and
-//! the shortfall is the number — or a constraint it met to its tolerance. It
-//! is the alternative to proving in advance that a graph can be solved: the
+//! the shortfall is the number — or a constraint it met to its tolerance. A
+//! soft bound is the third thing: an answer held by one sits a hair past it,
+//! so the number it reports is small however much the bound is doing, and the
+//! pull (`weight · error`) is what says whether it is doing anything at all.
+//! It is the alternative to proving in advance that a graph can be solved: the
 //! solve already runs, and what it could not do is what it reports.
 
 use agent_animation_graph::{Graph, Rig, Stack};
@@ -72,6 +77,7 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 "turned": summary.turned.map(|extreme| json_extreme(&rig, extreme)),
                 "corner": summary.corner.map(|extreme| json_extreme(&rig, extreme)),
                 "unmet": summary.unmet.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
+                "held": summary.held.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
@@ -108,6 +114,9 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         println!("{line}");
         if let Some(unmet) = report::unmet(&rig, summary) {
             println!("      unmet: {unmet}");
+        }
+        if let Some(held) = report::held(&rig, summary) {
+            println!("      held:  {held}");
         }
     }
     Ok(())
@@ -163,13 +172,20 @@ fn at_time(
             if residuals.len() == 1 { "" } else { "s" }
         );
         for residual in residuals {
-            println!(
-                "       {:>10.4} {:<3} {:<18} {}",
+            let mut line = format!(
+                "       {:>10.4} {:<3} {:<18} {:<20}",
                 residual.error,
                 report::residual_unit(residual.kind),
                 short(rig, residual.joint),
-                report::residual_text(residual.kind)
+                report::residual_text(residual.kind),
             );
+            if let Some(weight) = residual.weight {
+                line.push_str(&format!(
+                    "weight {weight:.4}, pulling {:.0}",
+                    report::pull(residual)
+                ));
+            }
+            println!("{}", line.trim_end());
         }
     }
     Ok(())
