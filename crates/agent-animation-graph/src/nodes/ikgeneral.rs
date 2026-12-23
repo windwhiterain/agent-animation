@@ -58,17 +58,24 @@ impl IkParameter {
 /// A weighted target in the world. Position residuals are three dimensional;
 /// orientation residuals compare the nine entries of the world linear map, so
 /// they also work for a mirrored chain.
+///
+/// `priority` is the level of the hierarchy the target sits at: a larger
+/// number is a higher priority. Targets and soft bounds at one priority are
+/// one level and are solved together as one weighted loss; each level leaves
+/// what it reached held for the levels below it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IkTarget {
     Position {
         joint: usize,
         anchor: Anchor,
         weight: Track<f32>,
+        priority: u32,
     },
     Orientation {
         joint: usize,
         orientation: crate::nodes::Orientation,
         weight: Track<f32>,
+        priority: u32,
     },
 }
 
@@ -141,6 +148,10 @@ pub enum IkLimit {
         twist: Option<(f64, f64)>,
         /// How hard the bound is held.
         weight: f64,
+        /// The level the bound is held at: a larger number is a higher
+        /// priority, and a bound above a target is what the target gives way
+        /// to.
+        priority: u32,
     },
 }
 
@@ -223,6 +234,19 @@ const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 /// inside the bound, and a contact that needs the room pushes through it — the
 /// solve still meets the contact, and the bound that was broken is reported
 /// with the joint and how far past it the solve went.
+///
+/// A weight says how much two rows trade against each other; `priority` says
+/// which rows are not to be traded at all. Rows at one priority — targets and
+/// soft bounds alike — are one level and one weighted loss, and a node whose
+/// rows all share a priority is one level and one program. A node that sets
+/// priorities is solved from the highest one down: each level is the same
+/// program with the rows above held at what they reached — a target's joint
+/// where that level left it, a bound widened by the violation it left — as
+/// equality constraints, and starts from the pose the level above ended at.
+/// A held row is met within `tolerance` or the solve fails, so no level is
+/// paid for with a level above it. The regularizer and the temporal prior are
+/// the last level: they choose among the answers the hierarchy leaves equally
+/// good and move nothing a level above holds.
 ///
 /// Every sampled time is solved as its own program, and writes only components
 /// that changed, besides the bones it puts back. With `warm_start` on, a solve
@@ -639,7 +663,12 @@ impl IkGeneral {
                 continue;
             }
             let resolved = match target {
-                IkTarget::Position { joint, anchor, .. } => {
+                IkTarget::Position {
+                    joint,
+                    anchor,
+                    priority,
+                    ..
+                } => {
                     let point = anchor.resolve(input, pose, time)?;
                     if !point.is_finite() {
                         return Err(GraphError::Config(
@@ -650,10 +679,14 @@ impl IkGeneral {
                         joint: *joint,
                         point,
                         weight: weight.sqrt(),
+                        priority: *priority,
                     }
                 }
                 IkTarget::Orientation {
-                    joint, orientation, ..
+                    joint,
+                    orientation,
+                    priority,
+                    ..
                 } => {
                     let basis =
                         self.resolve_basis(input, pose, time, references, *joint, orientation)?;
@@ -661,6 +694,7 @@ impl IkGeneral {
                         joint: *joint,
                         basis,
                         weight: weight.sqrt(),
+                        priority: *priority,
                     }
                 }
             };
@@ -739,16 +773,65 @@ impl IkGeneral {
         variables
     }
 
-    /// The program at one time, built and solved.
-    fn solve_at(
+    /// Whether this node may turn `joint`: its rotation is one of the
+    /// variables.
+    fn rotates(&self, joint: usize) -> bool {
+        self.parameters.iter().any(|parameter| {
+            parameter.root() == joint && parameter.components.contains(&IkComponent::Rotation)
+        })
+    }
+
+    /// The soft bounds this node configures, resolved at one time: the
+    /// swing-twist split of every joint whose rotation this node may move.
+    fn soft_bounds(&self, rig: &Rig, base: &Pose) -> Vec<ResolvedSoftLimit> {
+        let mut soft = Vec::new();
+        for limit in &self.limits {
+            let IkLimit::SwingTwist {
+                joint,
+                axis,
+                swing,
+                twist,
+                weight,
+                priority,
+            } = *limit
+            else {
+                continue;
+            };
+            if !self.rotates(joint) {
+                continue;
+            }
+            let axis = axis
+                .unwrap_or_else(|| rig.twist_axis(joint, &base.local, &base.world))
+                .as_dvec3();
+            soft.push(ResolvedSoftLimit {
+                joint,
+                rest: dquat(rig.rest(joint).rotation),
+                axis,
+                swing,
+                twist,
+                weight,
+                priority,
+            });
+        }
+        soft
+    }
+
+    /// The program at one time: the variables, where they start in `x`, and the
+    /// strict axis bounds on them. The rows, the soft bounds, the regularizer
+    /// and the prior are the caller's, so that a level of a hierarchy can bring
+    /// its own.
+    fn program<'a>(
         &self,
-        rig: &Rig,
-        base: &Pose,
+        rig: &'a Rig,
+        base: &'a Pose,
         targets: Vec<ResolvedTarget>,
         equalities: Vec<ResolvedConstraint>,
-        time: f64,
-        warm: Option<&[f64]>,
-    ) -> Result<SolveAnswer, GraphError> {
+        soft: Vec<ResolvedSoftLimit>,
+        warm: Option<&'a [f64]>,
+        regularization: f32,
+        warm_weight: f32,
+        initial: Option<Vec<f64>>,
+    ) -> Problem<'a> {
         let mut problem = Problem {
             rig,
             base,
@@ -759,19 +842,12 @@ impl IkGeneral {
             targets,
             equalities,
             limits: Vec::new(),
-            soft: Vec::new(),
-            regularization: self.regularization,
-            warm_weight: self.warm_weight,
+            soft,
+            regularization,
+            warm_weight,
             warm,
+            initial,
         };
-        if problem.variables.is_empty() {
-            let residuals = problem.residuals(&base.local, time)?;
-            return Ok(SolveAnswer {
-                local: base.local.clone(),
-                delta: Vec::new(),
-                residuals,
-            });
-        }
         let mut start = 0;
         for parameter in &self.parameters {
             let joint = parameter.root();
@@ -785,68 +861,201 @@ impl IkGeneral {
             }
         }
         for limit in &self.limits {
-            match *limit {
-                IkLimit::Axes {
-                    joint,
-                    component,
-                    bounds,
-                } => {
-                    let Some(&index) = problem.starts.get(&(joint, component)) else {
-                        continue;
-                    };
-                    for axis in 0..3 {
-                        let (min, max) = (bounds.min[axis], bounds.max[axis]);
-                        if min.is_none() && max.is_none() {
-                            continue;
-                        }
-                        problem.limits.push(match component {
-                            IkComponent::Translation => ResolvedLimit::Axis {
-                                index: index + axis,
-                                now: base.local[joint].translation[axis],
-                                min,
-                                max,
-                            },
-                            IkComponent::Scale => ResolvedLimit::Axis {
-                                index: index + axis,
-                                now: base.local[joint].scale[axis],
-                                min,
-                                max,
-                            },
-                            IkComponent::Rotation => ResolvedLimit::Rotation {
-                                joint,
-                                rest: dquat(rig.rest(joint).rotation),
-                                axis,
-                                min,
-                                max,
-                            },
-                        });
-                    }
+            let IkLimit::Axes {
+                joint,
+                component,
+                bounds,
+            } = *limit
+            else {
+                continue;
+            };
+            let Some(&index) = problem.starts.get(&(joint, component)) else {
+                continue;
+            };
+            for axis in 0..3 {
+                let (min, max) = (bounds.min[axis], bounds.max[axis]);
+                if min.is_none() && max.is_none() {
+                    continue;
                 }
-                IkLimit::SwingTwist {
-                    joint,
-                    axis,
-                    swing,
-                    twist,
-                    weight,
-                } => {
-                    if !problem.starts.contains_key(&(joint, IkComponent::Rotation)) {
-                        continue;
-                    }
-                    let axis = axis
-                        .unwrap_or_else(|| rig.twist_axis(joint, &base.local, &base.world))
-                        .as_dvec3();
-                    problem.soft.push(ResolvedSoftLimit {
+                problem.limits.push(match component {
+                    IkComponent::Translation => ResolvedLimit::Axis {
+                        index: index + axis,
+                        now: base.local[joint].translation[axis],
+                        min,
+                        max,
+                    },
+                    IkComponent::Scale => ResolvedLimit::Axis {
+                        index: index + axis,
+                        now: base.local[joint].scale[axis],
+                        min,
+                        max,
+                    },
+                    IkComponent::Rotation => ResolvedLimit::Rotation {
                         joint,
                         rest: dquat(rig.rest(joint).rotation),
                         axis,
-                        swing,
-                        twist,
-                        weight,
-                    });
-                }
+                        min,
+                        max,
+                    },
+                });
             }
         }
-        self.solve(&mut problem, time)
+        problem
+    }
+
+    /// The program at one time, built and solved.
+    ///
+    /// A node whose targets and soft bounds all sit at one priority is one
+    /// level: one weighted loss over all of them, solved as one program.
+    ///
+    /// A node that sets priorities has a hierarchy, solved from the highest
+    /// priority down. Each level is the same program with the rows of the
+    /// levels above held: a position target's joint where that level left it,
+    /// an orientation target's linear map as it left it, a soft bound widened
+    /// by the violation that level left — each an equality constraint on the
+    /// levels below — and every level starts where the one above ended. A row
+    /// held that way is met within `tolerance` or the solve fails, so no level
+    /// is paid for with a level above it. The regularizer and the temporal
+    /// prior are the last level: they choose among the answers the hierarchy
+    /// leaves equally good, and move nothing the levels above hold.
+    fn solve_at(
+        &self,
+        rig: &Rig,
+        base: &Pose,
+        targets: Vec<ResolvedTarget>,
+        equalities: Vec<ResolvedConstraint>,
+        time: f64,
+        warm: Option<&[f64]>,
+    ) -> Result<SolveAnswer, GraphError> {
+        let soft = self.soft_bounds(rig, base);
+        if self.variables().is_empty() {
+            let problem = self.program(
+                rig,
+                base,
+                targets,
+                equalities,
+                soft,
+                warm,
+                self.regularization,
+                self.warm_weight,
+                None,
+            );
+            let residuals = problem.residuals(&base.local, time)?;
+            return Ok(SolveAnswer {
+                local: base.local.clone(),
+                delta: Vec::new(),
+                residuals,
+            });
+        }
+        let mut priorities: BTreeSet<u32> = targets.iter().map(ResolvedTarget::priority).collect();
+        priorities.extend(soft.iter().map(|limit| limit.priority));
+        if priorities.len() <= 1 {
+            let mut problem = self.program(
+                rig,
+                base,
+                targets,
+                equalities,
+                soft,
+                warm,
+                self.regularization,
+                self.warm_weight,
+                None,
+            );
+            return self.solve(&mut problem, time);
+        }
+        let mut levels: Vec<u32> = priorities.into_iter().collect();
+        levels.sort_unstable_by(|left, right| right.cmp(left));
+        // What the levels solved so far hold: the constraints the node was
+        // given, and the rows each level left.
+        let mut held = equalities.clone();
+        let mut loosed: Vec<ResolvedSoftLimit> = Vec::new();
+        let mut initial: Option<Vec<f64>> = None;
+        let mut answer = None;
+        for level in levels {
+            let rows: Vec<ResolvedTarget> = targets
+                .iter()
+                .filter(|target| target.priority() == level)
+                .copied()
+                .collect();
+            let bounds: Vec<ResolvedSoftLimit> = soft
+                .iter()
+                .filter(|limit| limit.priority == level)
+                .copied()
+                .collect();
+            let mut program_soft = loosed.clone();
+            program_soft.extend(bounds.iter().copied());
+            let mut program = self.program(
+                rig,
+                base,
+                rows.clone(),
+                held.clone(),
+                program_soft,
+                warm,
+                0.0,
+                0.0,
+                initial.clone(),
+            );
+            let solved = self.solve(&mut program, time)?;
+            let world = compose_f64(rig, &solved.local)?;
+            for target in &rows {
+                held.push(match *target {
+                    ResolvedTarget::Position { joint, .. } => ResolvedConstraint::Position {
+                        joint,
+                        point: world[joint].w_axis.truncate().as_vec3(),
+                    },
+                    ResolvedTarget::Orientation { joint, .. } => {
+                        ResolvedConstraint::Orientation {
+                            joint,
+                            basis: DMat3::from_mat4(world[joint]).as_mat3(),
+                        }
+                    }
+                });
+            }
+            for limit in &bounds {
+                let left = soft_rows_of(limit, &solved.local);
+                loosed.push(ResolvedSoftLimit {
+                    swing: limit.swing.map(|bound| bound + left[0]),
+                    twist: limit.twist.map(|(min, max)| (min - left[1], max + left[2])),
+                    ..*limit
+                });
+            }
+            initial = Some(solved.delta.clone());
+            answer = Some(solved);
+        }
+        let mut answer = answer.expect("a hierarchy has a level");
+        if self.regularization > 0.0 || (self.warm_weight > 0.0 && warm.is_some()) {
+            let mut program = self.program(
+                rig,
+                base,
+                Vec::new(),
+                held,
+                loosed,
+                warm,
+                self.regularization,
+                self.warm_weight,
+                initial,
+            );
+            answer = self.solve(&mut program, time)?;
+        }
+        // Every target's residual and every bound's, against the pose the whole
+        // hierarchy ended at.
+        let report = self.program(
+            rig,
+            base,
+            targets,
+            equalities,
+            soft,
+            warm,
+            self.regularization,
+            self.warm_weight,
+            None,
+        );
+        let residuals = report.residuals(&answer.local, time)?;
+        Ok(SolveAnswer {
+            local: answer.local,
+            delta: answer.delta,
+            residuals,
+        })
     }
 
     /// The solve: every variable of the program in one coupled system.
@@ -1287,12 +1496,24 @@ enum ResolvedTarget {
         joint: usize,
         point: Vec3,
         weight: f32,
+        priority: u32,
     },
     Orientation {
         joint: usize,
         basis: Mat3,
         weight: f32,
+        priority: u32,
     },
+}
+
+impl ResolvedTarget {
+    /// The level of the hierarchy the target sits at.
+    fn priority(&self) -> u32 {
+        match *self {
+            ResolvedTarget::Position { priority, .. }
+            | ResolvedTarget::Orientation { priority, .. } => priority,
+        }
+    }
 }
 
 /// A constraint at one time.
@@ -1350,6 +1571,27 @@ struct ResolvedSoftLimit {
     twist: Option<(f64, f64)>,
     /// How hard the bound is held.
     weight: f64,
+    /// The level of the hierarchy the bound sits at.
+    priority: u32,
+}
+
+/// The rows one soft bound contributes at a pose: how far the swing is past
+/// its cone, and how far the twist is below and above its range — each at zero
+/// inside the bound.
+fn soft_rows_of(limit: &ResolvedSoftLimit, local: &[JointPose]) -> [f64; ROWS_PER_SOFT_LIMIT] {
+    let change = limit.rest.conjugate() * dquat(local[limit.joint].rotation);
+    let (swing, twist) = dswing_twist(change, limit.axis);
+    [
+        limit.swing.map(|bound| (swing - bound).max(0.0)).unwrap_or(0.0),
+        limit
+            .twist
+            .map(|(min, _)| (min - twist).max(0.0))
+            .unwrap_or(0.0),
+        limit
+            .twist
+            .map(|(_, max)| (twist - max).max(0.0))
+            .unwrap_or(0.0),
+    ]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1382,6 +1624,10 @@ struct Problem<'a> {
     /// The previous time's solution as its variables relative to its own base:
     /// the delta this time's solve starts from, applied to this time's base.
     warm: Option<&'a [f64]>,
+    /// Where a level of a hierarchy starts: the level above's answer, as its
+    /// variables relative to this base. `None` for the first level, which
+    /// starts where `warm` says.
+    initial: Option<Vec<f64>>,
 }
 
 /// The program's rows at a point, and the poses they come from.
@@ -1447,10 +1693,16 @@ const SLACK: f64 = 1.0e-2;
 const TO_BOUNDARY: f64 = 0.995;
 
 impl Problem<'_> {
-    /// The point the solve starts from: the previous time's solution variables
-    /// — its delta from its own base — applied to this time's base, or the
-    /// animation's own pose when there is none.
+    /// The point the solve starts from: the level above's answer where there
+    /// is a hierarchy, else the previous time's solution variables — its delta
+    /// from its own base — applied to this time's base, or the animation's own
+    /// pose when there is none.
     fn start(&self) -> Vec<f64> {
+        if let Some(initial) = &self.initial {
+            if initial.len() == self.variables.len() {
+                return initial.clone();
+            }
+        }
         match self.warm {
             Some(warm) if warm.len() == self.variables.len() => warm.to_vec(),
             _ => vec![0.0; self.variables.len()],
@@ -1528,6 +1780,7 @@ impl Problem<'_> {
                     joint,
                     point,
                     weight,
+                    ..
                 } => {
                     let delta = world[joint].w_axis.truncate() - point.as_dvec3();
                     rows.extend(delta.to_array().map(|value| value * weight as f64));
@@ -1536,6 +1789,7 @@ impl Problem<'_> {
                     joint,
                     basis,
                     weight,
+                    ..
                 } => {
                     let delta = DMat3::from_mat4(world[joint]) - basis.as_dmat3();
                     rows.extend(
@@ -1672,23 +1926,7 @@ impl Problem<'_> {
     fn soft_rows(&self, local: &[JointPose]) -> Vec<f64> {
         let mut rows = Vec::with_capacity(self.soft.len() * ROWS_PER_SOFT_LIMIT);
         for limit in &self.soft {
-            let change = limit.rest.conjugate() * dquat(local[limit.joint].rotation);
-            let (swing, twist) = dswing_twist(change, limit.axis);
-            rows.push(
-                limit.swing
-                    .map(|bound| (swing - bound).max(0.0))
-                    .unwrap_or(0.0),
-            );
-            match limit.twist {
-                Some((min, max)) => {
-                    rows.push((min - twist).max(0.0));
-                    rows.push((twist - max).max(0.0));
-                }
-                None => {
-                    rows.push(0.0);
-                    rows.push(0.0);
-                }
-            }
+            rows.extend(soft_rows_of(limit, local));
         }
         rows
     }
@@ -1729,6 +1967,7 @@ impl Problem<'_> {
                     joint,
                     point,
                     weight,
+                    ..
                 } => residuals.push(Residual {
                     time,
                     joint,
@@ -1743,6 +1982,7 @@ impl Problem<'_> {
                     joint,
                     basis,
                     weight,
+                    ..
                 } => residuals.push(Residual {
                     time,
                     joint,
@@ -2370,6 +2610,17 @@ mod tests {
             joint,
             anchor: Anchor::Point(point),
             weight: Track::held(weight),
+            priority: 0,
+        }
+    }
+
+    /// A position target at a priority level of its own.
+    fn priority_target(joint: usize, point: Vec3, weight: f32, priority: u32) -> IkTarget {
+        IkTarget::Position {
+            joint,
+            anchor: Anchor::Point(point),
+            weight: Track::held(weight),
+            priority,
         }
     }
 
@@ -2433,6 +2684,7 @@ mod tests {
                 joint: 0,
                 orientation: Orientation::World(basis),
                 weight: Track::held(1.0),
+                priority: 0,
             }],
             regularization: 0.0,
             ..IkGeneral::default()
@@ -2474,6 +2726,7 @@ mod tests {
                 joint: 0,
                 orientation: Orientation::World(basis),
                 weight: Track::held(1.0),
+                priority: 0,
             }],
             regularization: 0.0,
             ..IkGeneral::default()
@@ -2589,6 +2842,7 @@ mod tests {
             joint: 0,
             anchor: Anchor::Point(Vec3::Y),
             weight: Track::through(vec![(1.0, 0.0), (3.0, 1.0)]),
+            priority: 0,
         }];
         assert!(apply(&rig, &animation, &fading, &[1.0]).delta.is_empty());
         assert!(!apply(&rig, &animation, &fading, &[3.0]).delta.is_empty());
@@ -2787,6 +3041,19 @@ mod tests {
             swing: Some(swing),
             twist: None,
             weight: DEFAULT_SOFT_LIMIT_WEIGHT,
+            priority: 0,
+        }
+    }
+
+    /// A soft swing-twist bound at a priority level of its own.
+    fn priority_swing_limit(joint: usize, swing: f64, weight: f64, priority: u32) -> IkLimit {
+        IkLimit::SwingTwist {
+            joint,
+            axis: None,
+            swing: Some(swing),
+            twist: None,
+            weight,
+            priority,
         }
     }
 
@@ -3040,8 +3307,11 @@ mod tests {
                   {"joint": "J1", "components": ["rotation"]}
                 ],
                 "targets": [
-                  {"joint": "J1", "position": {"point": [1, 0, 1]}, "weight": 1},
+                  {"joint": "J1", "position": {"point": [1, 0, 1]}, "weight": 1, "priority": 2},
                   {"joint": "J0", "orientation": "reference", "weight": 0.1}
+                ],
+                "limits": [
+                  {"joint": "J0", "swing": 0.5, "priority": 1}
                 ]
               }]
             }"#,
@@ -3053,6 +3323,12 @@ mod tests {
             graph.times(&Animation::default()).unwrap(),
             vec![0.0, 1.0, 2.0]
         );
+        // A priority the configuration sets is kept and read back; one it does
+        // not set is the lowest level there is.
+        let text = config.to_json().unwrap().replace(' ', "");
+        assert!(text.contains("\"priority\":2"), "{text}");
+        assert!(text.contains("\"priority\":1"), "{text}");
+        assert!(text.contains("\"priority\":0"), "{text}");
 
         assert_eq!(IkComponentConfig::Scale, IkComponentConfig::Scale);
     }
@@ -3177,5 +3453,118 @@ mod tests {
             .find(|residual| residual.kind == ResidualKind::PositionTarget)
             .expect("the target is a residual");
         assert!(target.error < 1.0e-3, "{}", target.error);
+    }
+
+    /// Two targets at different priorities do not split the difference: the
+    /// higher one is met exactly, its joint held where it left it, and the
+    /// lower one takes what is left.
+    #[test]
+    fn a_higher_priority_target_is_met_and_the_lower_one_yields() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let high = Vec3::new(1.0, 0.0, 0.0);
+        let low = Vec3::new(0.0, 1.0, 0.0);
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![
+                priority_target(1, high, 1.0, 1),
+                priority_target(1, low, 1.0, 0),
+            ],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        let local = solved_local(&rig, &animation, &output, 0.0);
+        let world = compose(&rig, &local).unwrap();
+        let place = world[1].w_axis.truncate();
+        assert!((place - high).length() < 1.0e-3, "{place:?}");
+        let mut errors = output
+            .residuals
+            .iter()
+            .filter(|residual| residual.kind == ResidualKind::PositionTarget)
+            .map(|residual| residual.error)
+            .collect::<Vec<_>>();
+        errors.sort_by(f64::total_cmp);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0] < 1.0e-3, "the higher target is met: {}", errors[0]);
+        let apart = (high - low).length() as f64;
+        assert!(
+            (errors[1] - apart).abs() < 1.0e-2,
+            "the lower one is {} from a target {apart} away",
+            errors[1]
+        );
+
+        // At one priority the same two targets are one weighted loss and
+        // split the difference between them.
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![position_target(1, high, 1.0), position_target(1, low, 1.0)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        let local = solved_local(&rig, &animation, &output, 0.0);
+        let world = compose(&rig, &local).unwrap();
+        assert!((world[1].w_axis.truncate() - high).length() > 0.5);
+        assert!((world[1].w_axis.truncate() - low).length() > 0.5);
+    }
+
+    /// A soft bound below a target gives way to it: the target is met and the
+    /// bound is reported broken by what the target needed.
+    #[test]
+    fn a_soft_bound_below_a_target_gives_way_to_it() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let target = Vec3::new(1.0, 0.0, 0.0);
+        let bound = 30f64.to_radians();
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![priority_target(1, target, 1.0, 1)],
+            limits: vec![priority_swing_limit(0, bound, DEFAULT_SOFT_LIMIT_WEIGHT, 0)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        let local = solved_local(&rig, &animation, &output, 0.0);
+        let world = compose(&rig, &local).unwrap();
+        assert!((world[1].w_axis.truncate() - target).length() < 1.0e-3);
+        let limit = output
+            .residuals
+            .iter()
+            .find(|residual| residual.kind == ResidualKind::Limit)
+            .expect("the bound the target crossed is a residual");
+        let past = 90f64.to_radians() - bound;
+        assert!(
+            (limit.error - past).abs() < 0.05,
+            "the bound is {} past where {past} was asked",
+            limit.error
+        );
+    }
+
+    /// The same bound at the target's own priority is what the target gives way
+    /// to: one priority is one weighted loss, and the bound is held a hundred
+    /// thousand strong.
+    #[test]
+    fn a_soft_bound_at_the_same_priority_is_kept() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let target = Vec3::new(1.0, 0.0, 0.0);
+        let bound = 30f64.to_radians();
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![priority_target(1, target, 1.0, 0)],
+            limits: vec![priority_swing_limit(0, bound, DEFAULT_SOFT_LIMIT_WEIGHT, 0)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        let local = solved_local(&rig, &animation, &output, 0.0);
+        let world = compose(&rig, &local).unwrap();
+        assert!((world[1].w_axis.truncate() - target).length() > 0.5);
+        let limit = output
+            .residuals
+            .iter()
+            .find(|residual| residual.kind == ResidualKind::Limit);
+        assert!(
+            limit.is_none_or(|limit| limit.error < 0.05),
+            "the bound is kept"
+        );
     }
 }

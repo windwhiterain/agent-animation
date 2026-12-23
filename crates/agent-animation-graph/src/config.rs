@@ -336,11 +336,23 @@ pub enum IkLimitConfig {
         /// How hard the bound is held.
         #[serde(default)]
         weight: Option<f64>,
+        /// The level the bound is held at: a bound at a higher level than a
+        /// target is what the target gives way to.
+        #[serde(default)]
+        priority: u32,
     },
 }
 
 /// A weighted world position or orientation target. Its weight is a `Track`,
 /// so a target can fade in and out over clip time.
+///
+/// A target's `priority` is the level of the hierarchy it sits at: a larger
+/// number is a higher priority. All of a node's targets and soft bounds at
+/// one priority are solved together as one weighted loss, and each level
+/// leaves what it reached held for the levels below — so a target at a higher
+/// priority than another is met first and never given up to it. Every target
+/// at the same priority is the one weighted loss the node has always solved;
+/// leaving `priority` out is that.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IkTargetConfig {
@@ -349,12 +361,16 @@ pub enum IkTargetConfig {
         position: AnchorConfig,
         #[serde(default = "full")]
         weight: Track<f32>,
+        #[serde(default)]
+        priority: u32,
     },
     Orientation {
         joint: String,
         orientation: OrientationConfig,
         #[serde(default = "full")]
         weight: Track<f32>,
+        #[serde(default)]
+        priority: u32,
     },
 }
 
@@ -465,19 +481,23 @@ impl IkTargetConfig {
                 joint: name,
                 position,
                 weight,
+                priority,
             } => IkTarget::Position {
                 joint: joint(rig, name)?,
                 anchor: position.resolve(rig)?,
                 weight: weight.clone(),
+                priority: *priority,
             },
             Self::Orientation {
                 joint: name,
                 orientation,
                 weight,
+                priority,
             } => IkTarget::Orientation {
                 joint: joint(rig, name)?,
                 orientation: orientation.resolve(rig)?,
                 weight: weight.clone(),
+                priority: *priority,
             },
         })
     }
@@ -697,12 +717,14 @@ impl IkLimitConfig {
                 swing,
                 twist,
                 weight,
+                priority,
             } => IkLimit::SwingTwist {
                 joint: joint(rig, name)?,
                 axis: axis.map(|axis| Vec3::from_array(axis.map(|value| value as f32))),
                 swing: *swing,
                 twist: *twist,
                 weight: weight.unwrap_or(DEFAULT_SOFT_LIMIT_WEIGHT),
+                priority: *priority,
             },
         })
     }

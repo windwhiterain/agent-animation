@@ -95,6 +95,48 @@ that is at work sits just past it — the pull it holds, divided by its weight �
 pushes against has no row at all. That is why a bound at weight 100000 reports a violation of
 hundredths of a radian and still pulls hundreds: it is holding that much back.
 
+## Priorities
+
+A weight says how much two rows at one level trade against each other. It cannot say that one row
+is not to be traded at all, and two rows of different kinds are not even in the same units — so a
+graph that has to say "this one first" gives the row a `priority`: a whole number on a target or on
+a soft bound, where a larger number is a higher priority and leaving it out is `0`.
+
+```json
+{ "joint": "Hips", "orientation": {"joint": "Hips"}, "weight": 30, "priority": 2 }
+{ "joint": "LHand", "position": {"point": [0.0, 30.0, 50.0]}, "weight": 10, "priority": 1 }
+{ "joint": "LElbow", "position": {"point": [4.0, 24.0, 44.0]}, "weight": 1, "priority": 0 }
+```
+
+Rows at one priority are one level and are solved together as one weighted loss, as before. A node
+whose rows all share a priority — which is what leaving `priority` out gives — is one level and is
+solved as one program, exactly as described above. A node that sets priorities has a hierarchy, and
+`ik_general` solves it one level at a time, from the highest priority down:
+
+- The highest level is solved as a program of its own — its targets and its soft bounds, with the
+  node's constraints and strict limits — and ends at a pose.
+- The level below is the same program with the rows above **held** at what they reached: a position
+  target's joint where that level left it, an orientation target's linear map as it left it, each
+  an equality constraint the solve meets within `tolerance` or fails on; and a soft bound widened
+  by the violation that level left, so the level below may sit as far past it but no further.
+- Every level starts at the pose the level above ended at.
+
+So a target is never paid for with a higher one. A row at a higher priority is met first and kept;
+the levels below take what the joints they may move leave, and a thing they cannot do is a residual
+on their own row — a limb short of its target rather than a spine bent out of the pose it was given.
+The backflip's tuck is the case in point: with the body's orientation targets at priority 2, the
+swing-twist bounds at 1 and the limb targets at 0, the frame at 128 that ended 1.14 rad off the
+authored hips keeps the body's orientation targets to 0.0000 rad and the bounds within 0.017 rad,
+and reports the limbs short instead — the toe tip 9.4 cm, the knee 7.3 cm, the foot 5.3 cm.
+
+The regularizer and the temporal prior are the last level: they only choose among the answers the
+hierarchy leaves equally good, and move nothing the levels above hold. Without priorities they are
+in the one loss, as the weight section describes; with them they are a level of their own at the
+end.
+
+Cost: a level is one solve, so a graph with K priorities is solved K+1 times at each sampled time.
+Two or three levels are what this is meant for.
+
 ## Controllers
 
 Controllers are `agent-editor`'s, unchanged: a handle is one joint's own R3 and SO3 after the node
@@ -396,7 +438,9 @@ A limit that names a `component` gives each axis a `min`, a `max`, or neither, a
 strictly: the solve fails if it cannot be met. A limit that names a `joint` and a `swing` and/or a
 `twist` is the soft one: `swing` is the cone the swing may open to, `twist` the range the twist
 may take, `axis` the axis the split is taken about (the joint's own stick when it is not named),
-and `weight` how hard the bound is held. A target or a constraint may name a
+and `weight` how hard the bound is held. A target and a soft bound may carry `"priority"`: a whole
+number, a larger one a higher priority, `0` when left out — rows at one priority are one level of
+the hierarchy described above, and each level holds what the ones above it reached. A target or a constraint may name a
 `path` instead of a `point` — a world position over time — so a knee can be asked to follow the
 circle its two bone lengths leave it on rather than a single spot it cannot reach. A constraint may
 also carry `"active": [[101.0, 120.0], [137.0, 182.0]]`, the times it is in the program; an anchor

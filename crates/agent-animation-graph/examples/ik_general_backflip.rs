@@ -1224,6 +1224,7 @@ fn body_targets(stand: &Stand, toes: bool) -> Vec<IkTargetConfig> {
         joint: joint.to_owned(),
         position: AnchorConfig::Path(place),
         weight: Track::through([(FIRST, weight), (LAST, weight)]),
+        priority: 0,
     };
     let mut targets = Vec::new();
     for side in [LEFT, RIGHT] {
@@ -1270,6 +1271,7 @@ fn body_targets(stand: &Stand, toes: bool) -> Vec<IkTargetConfig> {
                     (TOUCHDOWN - 2.0, TIP_DRAW),
                     (LAST, TIP_DRAW),
                 ]),
+                priority: 0,
             });
         }
     }
@@ -1304,6 +1306,7 @@ fn body_limits(parameters: &[IkParameterConfig]) -> Vec<IkLimitConfig> {
             swing: limit.swing.map(f64::from),
             twist: Some((f64::from(limit.twist.0), f64::from(limit.twist.1))),
             weight: None,
+            priority: 0,
         })
         .collect()
 }
@@ -1425,6 +1428,7 @@ fn fine_body(stand: &Stand) -> NodeConfig {
             joint: joint.to_owned(),
             orientation: OrientationConfig::Joint(joint.to_owned()),
             weight: Track::held(FINE_POSE_DRAW),
+            priority: 0,
         });
     }
     body_node(
