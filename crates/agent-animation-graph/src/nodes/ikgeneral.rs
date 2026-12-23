@@ -1,6 +1,8 @@
-//! General IK: an interior-point solve of a constrained least-squares problem
-//! over the configured joint components, worked through one independent block
-//! per parameter unit.
+//! General IK: a constrained least-squares problem over the configured joint
+//! components, solved as one coupled system — a damped Gauss–Newton interior
+//! point method whose strict limits are a logarithmic barrier, whose equality
+//! constraints are an augmented Lagrangian, and whose soft limits are a
+//! penalty.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,9 +15,9 @@ use crate::anchor::{Anchor, controller_basis};
 use crate::animation::Pose;
 use crate::node::{GraphError, Input, Node, Output};
 use crate::nodes::emit;
+use crate::residual::{Residual, ResidualKind};
 use crate::rig::Rig;
 use crate::numeric::{dcompose, dmat4, dquat, dexponential, drotation_vector, dswing_twist, dusd};
-use crate::solve::quat;
 use crate::span::Spans;
 use crate::track::Track;
 
@@ -183,29 +185,37 @@ const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 ///            swing ≤ its cone, twist ∈ its range   (soft: a penalty, not a bound)
 /// ```
 ///
-/// It is solved by the interior-point method, one parameter unit at a time. Every
-/// parameter unit is a block of its own, holding its root's variables and
-/// nothing else, and the blocks are solved in turn until the constraints are
-/// met. A chain parameter is one such unit: only its root's configured
-/// components are variables, and the joints below it keep their local poses,
-/// so the chain moves rigidly and the solve has fewer degrees of freedom. No
-/// step couples one block's variables to another's: a block is built from its
-/// own columns, and a unit whose variables cannot move a target or a
-/// constraint sees no gradient in it and stays where the animation has it.
+/// It is solved as one coupled system. Every variable of every parameter unit
+/// is in the same program, and each sweep builds the global Gauss–Newton
+/// Hessian of the loss, the barrier over the limits and the soft limits,
+/// together with the constraints' Jacobian — `H = J_rᵀ·J_r + ρ·J_cᵀ·J_c`,
+/// MuJoCo's Newton Hessian — which is symmetric positive definite and
+/// Cholesky-factorized with no pivoting, so the step is `−H⁻¹·(g + J_cᵀ·(λ +
+/// ρ·c))`. The constraints are therefore coupled across every bone they touch:
+/// a contact on an ankle is moved by the hip, the leg and the ankle's own
+/// translation in one step. A bone whose variables cannot move a target or a
+/// constraint has no column in it, sees no gradient from it, and stays where
+/// the animation has it. A chain parameter is still one unit: only its root's
+/// configured components are variables, and the joints below it keep their
+/// local poses, so the chain moves rigidly and the solve has fewer degrees of
+/// freedom.
 ///
-/// The limits are kept strictly satisfied and entered as a logarithmic
-/// barrier, so at a barrier parameter `μ` the program solved is the loss, less
-/// `μ·ln` of each limit's slack, plus the constraint violations at a penalty
-/// above their weights. The weight a limit carries is `μ / slack²`, so it
-/// adjusts itself: nothing far from a bound, dominant at one. A block's step
-/// is a damped Gauss–Newton step on its own subproblem — the loss's Hessian is
-/// its Gauss–Newton one — as far as the fraction-to-boundary rule and a
-/// decrease of the block's merit allow. The weight a constraint is penalized
-/// with is the block's own, and it rises when the violation the block can see
-/// stops falling. When the sweeps stop paying, `μ` is lowered a decade at a
-/// time, and the solve stops when the constraint rows, the limit violation and
-/// `m·μ` are within `tolerance`, when the iterations run out, or when nothing
-/// moves — and it fails, naming what is off, when a constraint is not met.
+/// The strict limits are kept satisfied by a logarithmic barrier, so at a
+/// barrier parameter `μ` the program is the loss less `μ·ln` of each limit's
+/// slack, plus the soft penalties, plus the constraints held as an augmented
+/// Lagrangian — the multipliers `λ` beside a penalty `ρ`. The weight a limit
+/// carries is `μ / slack²`, so it adjusts itself: nothing far from a bound,
+/// dominant at one. A step is taken as far as the fraction-to-boundary rule
+/// keeps every slack positive, then backtracked until the merit falls, and
+/// the multipliers update on the point the step landed on (`λ += ρ·c`): a
+/// contact is pressed home by its multiplier rather than by a penalty
+/// climbing to infinity, and `ρ` rises a decade only while a violation has
+/// not fallen to a quarter of what it was. `μ` is lowered a decade every
+/// third sweep and again when three sweeps stop paying; the solve stops when
+/// the KKT residual — the gradient with the multipliers in it, the constraint
+/// rows, the limit violation and `m·μ` — is within `tolerance` on two sweeps
+/// running, when the iterations run out, or when nothing moves — and it fails,
+/// naming what is off, when a constraint is not met.
 ///
 /// A swing-twist limit is not one of those: it is a penalty on what is past
 /// it, not a barrier over it, so it is not part of what the solve stops at. It
@@ -711,8 +721,8 @@ impl IkGeneral {
     ///
     /// No ancestor walk is made here: whether a component is a descendant or
     /// an ancestor of something is not asked. A bone whose variables cannot
-    /// move a target or a constraint simply has no gradient in it, and the
-    /// block that holds them stays where the animation has it.
+    /// move a target or a constraint simply has no gradient in it, and stays
+    /// where the animation has it.
     fn variables(&self) -> Vec<Variable> {
         let mut variables = Vec::new();
         for parameter in &self.parameters {
@@ -755,9 +765,11 @@ impl IkGeneral {
             warm,
         };
         if problem.variables.is_empty() {
+            let residuals = problem.residuals(&base.local, time)?;
             return Ok(SolveAnswer {
                 local: base.local.clone(),
                 delta: Vec::new(),
+                residuals,
             });
         }
         let mut start = 0;
@@ -1078,9 +1090,11 @@ impl IkGeneral {
             if error <= tolerance {
                 inside += 1;
                 if inside >= 2 {
+                    let residuals = problem.residuals(&solved.local, time)?;
                     return Ok(SolveAnswer {
                         delta: problem.canonical_delta(&solved.local),
                         local: solved.local,
+                        residuals,
                     });
                 }
             } else {
@@ -1143,9 +1157,11 @@ impl IkGeneral {
             .iter()
             .fold(0.0_f64, |worst, &row| worst.max(row));
         if constraint_error(&solved.equality) <= tolerance && inequality <= tolerance {
+            let residuals = problem.residuals(&solved.local, time)?;
             return Ok(SolveAnswer {
                 delta: problem.canonical_delta(&solved.local),
                 local: solved.local,
+                residuals,
             });
         }
         Err(self.unmet(problem, &solved, tolerance, time))
@@ -1378,8 +1394,8 @@ struct Evaluation {
     soft: Vec<f64>,
 }
 
-/// The rows' Jacobians at one bone's variables: a column per variable of the
-/// block the columns were taken for.
+/// The rows' Jacobians at a point: one column per variable, each taken by
+/// central differences.
 struct Columns {
     loss: Vec<Vec<f64>>,
     equality: Vec<Vec<f64>>,
@@ -1396,11 +1412,13 @@ struct Solved {
 }
 
 /// One solve's answer: the local pose and the variables it solved with, which
-/// are its delta from the pose it started from. The next sampled time's warm
-/// start applies that delta to its own pose instead of taking this pose whole.
+/// are its delta from the pose it started from, and how far the answer ended
+/// from what the program asked for. The next sampled time's warm start applies
+/// that delta to its own pose instead of taking this pose whole.
 struct SolveAnswer {
     local: Vec<JointPose>,
     delta: Vec<f64>,
+    residuals: Vec<Residual>,
 }
 
 fn solved_of(evaluation: &Evaluation) -> Solved {
@@ -1687,9 +1705,85 @@ impl Problem<'_> {
         })
     }
 
-    /// The rows' Jacobians by central differences, one column per variable of
-    /// one bone's block: the columns that block's step is built from, and no
-    /// others.
+    /// What the program asked for at `local` and how far that pose ended from
+    /// it: every target's residual, every constraint's, and the residual of
+    /// every soft limit the joint was pushed past.
+    ///
+    /// A target's residual is what the solve chose not to meet — zero for a
+    /// target the layer paid for and positive for one it could not pay for
+    /// with the joints it may move. A constraint's is what the solve left
+    /// unmet: on an answer that is the tolerance's business, not a failure.
+    fn residuals(&self, local: &[JointPose], time: f64) -> Result<Vec<Residual>, GraphError> {
+        let world = compose_f64(self.rig, local)?;
+        let mut residuals = Vec::new();
+        for target in &self.targets {
+            match *target {
+                ResolvedTarget::Position { joint, point, .. } => residuals.push(Residual {
+                    time,
+                    joint,
+                    kind: ResidualKind::PositionTarget,
+                    error: (world[joint].w_axis.truncate() - point.as_dvec3()).length(),
+                }),
+                ResolvedTarget::Orientation { joint, basis, .. } => residuals.push(Residual {
+                    time,
+                    joint,
+                    kind: ResidualKind::OrientationTarget,
+                    error: orientation_distance(world[joint], basis.as_dmat3()),
+                }),
+            }
+        }
+        for constraint in &self.equalities {
+            let (joint, kind, error) = match *constraint {
+                ResolvedConstraint::Position { joint, point } => (
+                    joint,
+                    ResidualKind::PositionConstraint,
+                    (world[joint].w_axis.truncate() - point.as_dvec3()).length(),
+                ),
+                ResolvedConstraint::Orientation { joint, basis } => (
+                    joint,
+                    ResidualKind::OrientationConstraint,
+                    orientation_error(world[joint], basis.as_dmat3())
+                        .map_or(f64::INFINITY, |error| error.length()),
+                ),
+                ResolvedConstraint::Bone { joint, offset } => {
+                    let translation = local[joint].translation;
+                    (
+                        joint,
+                        ResidualKind::Bone,
+                        (0..3)
+                            .map(|axis| (translation[axis] - offset[axis]).powi(2))
+                            .sum::<f64>()
+                            .sqrt(),
+                    )
+                }
+            };
+            residuals.push(Residual {
+                time,
+                joint,
+                kind,
+                error,
+            });
+        }
+        let rows = self.soft_rows(local);
+        for (index, limit) in self.soft.iter().enumerate() {
+            let error = rows[index * ROWS_PER_SOFT_LIMIT..(index + 1) * ROWS_PER_SOFT_LIMIT]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            if error > 0.0 {
+                residuals.push(Residual {
+                    time,
+                    joint: limit.joint,
+                    kind: ResidualKind::Limit,
+                    error,
+                });
+            }
+        }
+        Ok(residuals)
+    }
+
+    /// The rows' Jacobians by central differences, one column per variable in
+    /// `variables`.
     fn columns(&self, x: &[f64], variables: &[usize]) -> Result<Columns, GraphError> {
         let mut columns = Columns {
             loss: Vec::with_capacity(variables.len()),
@@ -1787,6 +1881,25 @@ fn orientation_error(world: DMat4, basis: DMat3) -> Option<DVec3> {
         .then(|| drotation_vector(rotation))
 }
 
+/// How far a world linear map is from the basis an orientation target asks
+/// for: the angle of the rotation between them where the chain the joint
+/// hangs from carries a rotation, and the length of the nine-entry difference
+/// the loss measures there where it does not — a chain that mirrors or scales.
+fn orientation_distance(world: DMat4, basis: DMat3) -> f64 {
+    match orientation_error(world, basis) {
+        Some(change) => change.length(),
+        None => {
+            let difference = DMat3::from_mat4(world) - basis;
+            difference
+                .to_cols_array()
+                .iter()
+                .map(|value| value * value)
+                .sum::<f64>()
+                .sqrt()
+        }
+    }
+}
+
 /// How far the worst constraint is from being met: the length of its rows,
 /// which is the distance the joint it constrains is off by.
 fn constraint_error(rows: &[f64]) -> f64 {
@@ -1825,8 +1938,18 @@ fn same_translation(left: [f64; 3], right: [f64; 3]) -> bool {
         .all(|(left, right)| (left - right).abs() <= 1.0e-6 * scale)
 }
 
+/// Whether a solved rotation is the one the animation already has, to within
+/// what a contact's tolerance can see.
+///
+/// A key that is not written leaves the animation at the pose it had, so the
+/// threshold here is a distance the solve is allowed to lose. Read in single
+/// precision at a millionth it is a few thousandths of a radian, and at the
+/// end of a leg that is a foot a millimetre off a mark the solve met to ten
+/// microns. In double precision at a hundred-millionth of that it is three
+/// ten-millionths of a radian, under a micron at a metre and still far above
+/// the noise of the comparison.
 fn same_rotation(left: [f64; 4], right: [f64; 4]) -> bool {
-    (quat(left).dot(quat(right)).abs() - 1.0).abs() <= 1.0e-6
+    (dquat(left).dot(dquat(right)).abs() - 1.0).abs() <= 1.0e-14
 }
 
 /// The merit a global step lowers: the loss, the barrier over every limit, the
@@ -1996,7 +2119,11 @@ impl Node for IkGeneral {
             // The warm start is a shortcut, not a requirement: a solve that
             // starts from the time before and cannot meet its constraints is
             // tried again from the animation's own pose.
-            let SolveAnswer { local, delta } = match self.solve_at(
+            let SolveAnswer {
+                local,
+                delta,
+                residuals,
+            } = match self.solve_at(
                 input.rig,
                 &base,
                 targets.clone(),
@@ -2013,6 +2140,7 @@ impl Node for IkGeneral {
             if self.warm_start {
                 warm = Some(delta);
             }
+            output.residuals.extend(residuals);
             let world = compose(input.rig, &local)?;
             for parameter in &self.parameters {
                 let joint = parameter.root();
@@ -2073,7 +2201,7 @@ mod tests {
     use crate::delta::Delta;
     use crate::nodes::Orientation;
     use crate::rig::Rig;
-    use crate::solve::rotation_vector;
+    use crate::solve::{quat, rotation_vector};
     use crate::track::Track;
     use agent_animation::MainAxes;
     use agent_usd::{CharacterScene, SkeletonDef};
@@ -2895,5 +3023,51 @@ mod tests {
         );
 
         assert_eq!(IkComponentConfig::Scale, IkComponentConfig::Scale);
+    }
+
+    #[test]
+    fn a_target_the_layer_reaches_is_a_residual_of_nothing() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        // On the unit sphere joint 0 swings joint 1 on, so the layer can reach
+        // it: the residual is the tolerance the solve stopped at.
+        let target = Vec3::new(1.0, 0.0, 0.0);
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![position_target(1, target, 1.0)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        assert_eq!(output.residuals.len(), 1);
+        let residual = &output.residuals[0];
+        assert_eq!(residual.time, 0.0);
+        assert_eq!(residual.joint, 1);
+        assert_eq!(residual.kind, ResidualKind::PositionTarget);
+        assert!(residual.error < 1.0e-3, "the target is met to {}", residual.error);
+    }
+
+    #[test]
+    fn a_target_past_the_reach_of_the_layer_is_a_residual() {
+        let (rig, animation) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        // Joint 1 swings on a unit sphere about joint 0, and joint 0 may only
+        // turn. A target five units out is the length of the sphere short, and
+        // the residual is what the layer could not pay for.
+        let target = Vec3::new(5.0, 0.0, 1.0);
+        let node = IkGeneral {
+            parameters: vec![rotation_parameter(0)],
+            targets: vec![position_target(1, target, 1.0)],
+            regularization: 0.0,
+            ..IkGeneral::default()
+        };
+        let output = apply(&rig, &animation, &node, &[0.0]);
+        assert_eq!(output.residuals.len(), 1);
+        let residual = &output.residuals[0];
+        assert_eq!(residual.kind, ResidualKind::PositionTarget);
+        let shortfall = target.length() - 1.0;
+        assert!(
+            (residual.error - shortfall as f64).abs() < 0.05,
+            "the layer ends {} from a target it is {shortfall} short of",
+            residual.error
+        );
     }
 }

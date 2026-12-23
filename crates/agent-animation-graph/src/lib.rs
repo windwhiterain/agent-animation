@@ -34,6 +34,7 @@ mod measure;
 mod node;
 mod nodes;
 mod numeric;
+mod residual;
 mod rig;
 mod solve;
 mod span;
@@ -58,6 +59,7 @@ pub use nodes::{
     Aim, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint, IkGeneral, IkLimit,
     IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
 };
+pub use residual::{Residual, ResidualKind};
 pub use rig::{Rig, animated_skeleton};
 pub use solve::{SwingTwist, quat, swing_twist};
 pub use span::Spans;

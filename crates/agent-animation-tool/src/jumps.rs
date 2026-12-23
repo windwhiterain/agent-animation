@@ -21,6 +21,7 @@ use glam::Vec3;
 
 use crate::arguments::Arguments;
 use crate::asset::Asset;
+use crate::corner::corners;
 
 /// One abrupt change of speed: which joint, at what time, how much the speed
 /// changed, how far that stands out of the steps around it, and the speeds on
@@ -61,20 +62,17 @@ pub fn jumps(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<Vec3>>();
         // Five points give the step at the middle one and the steps on either
         // side of it, which is what a spike is measured against.
-        for (step, points) in points.windows(5).enumerate() {
-            let steps = points.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<Vec3>>();
-            let changes = steps.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<Vec3>>();
-            let spike = (changes[1] - (changes[0] + changes[2]) * 0.5).length();
-            if spike >= threshold {
+        for corner in corners(&points) {
+            if corner.spike >= threshold {
                 found.push(Jump {
                     joint: path.rsplit('/').next().unwrap_or(path).to_owned(),
                     index,
-                    at: step + 2,
-                    time: times[step + 2],
-                    change: changes[1].length(),
-                    spike,
-                    before: steps[1].length(),
-                    after: steps[2].length(),
+                    at: corner.at,
+                    time: times[corner.at],
+                    change: corner.change,
+                    spike: corner.spike,
+                    before: corner.before,
+                    after: corner.after,
                 });
             }
         }

@@ -6,6 +6,7 @@ use crate::config::Times;
 use crate::controllers::Controllers;
 use crate::delta::Delta;
 use crate::node::{GraphError, Input, Node};
+use crate::residual::Residual;
 use crate::rig::Rig;
 
 /// A stack of nodes, and the times they write keys at.
@@ -14,11 +15,15 @@ pub struct Graph {
     nodes: Vec<Box<dyn Node>>,
 }
 
-/// One layer of a composed stack: what a node changed, and what it handed on.
+/// One layer of a composed stack: what a node changed, what it handed on, and
+/// how far its answer ended from what it asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
     pub delta: Delta,
     pub controllers: Controllers,
+    /// What the node asked for and did not get, at the sampled times: the
+    /// residual of every target, constraint and pushed soft limit it had.
+    pub residuals: Vec<Residual>,
 }
 
 /// A composed graph: every layer, and the animation they add up to.
@@ -83,6 +88,7 @@ impl Graph {
             layers.push(Layer {
                 delta: output.delta,
                 controllers: output.controllers,
+                residuals: output.residuals,
             });
         }
         Ok(Stack { layers, animation })

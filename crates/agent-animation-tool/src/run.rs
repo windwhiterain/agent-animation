@@ -1,11 +1,14 @@
 //! `run`: compose a graph written as JSON, and bake it into a copy of the
-//! asset when one is asked for.
+//! asset when one is asked for. Each layer is reported as `layers` reports it:
+//! what it wrote, how far it moved it, the corner it added, and what its solve
+//! asked for and did not get.
 
 use agent_animation::MainAxes;
 use agent_animation_graph::{Graph, bake, world_position};
 
 use crate::arguments::Arguments;
 use crate::asset::{Asset, read_graph};
+use crate::report::{self, json_extreme, json_residual};
 
 pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let source = arguments.first().ok_or("run wants an asset")?;
@@ -31,6 +34,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let stack = graph.compose(&rig, &base)?;
     let times = graph.times(&base)?;
     let range = stack.animation().range();
+    let summaries = report::summarize(&rig, &base, &stack, &graph, &times, None);
 
     let report = match arguments.value("--out") {
         Some(_) => {
@@ -49,12 +53,17 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .layers()
             .iter()
             .zip(graph.nodes())
-            .map(|(layer, node)| {
+            .zip(&summaries)
+            .map(|((layer, node), summary)| {
                 serde_json::json!({
                     "kind": node.kind(),
                     "keys": layer.delta.key_count(),
                     "joints": layer.delta.joints().map(|(joint, _)| rig.name(joint)).collect::<Vec<_>>(),
                     "controllers": layer.controllers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                    "moved": summary.moved.map(|extreme| json_extreme(&rig, extreme)),
+                    "turned": summary.turned.map(|extreme| json_extreme(&rig, extreme)),
+                    "corner": summary.corner.map(|extreme| json_extreme(&rig, extreme)),
+                    "unmet": summary.unmet.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();
@@ -103,7 +112,8 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         stack.layers().len(),
         times.len()
     );
-    for (index, (layer, node)) in stack.layers().iter().zip(graph.nodes()).enumerate() {
+    for summary in &summaries {
+        let layer = &stack.layers()[summary.index];
         let joints = layer
             .delta
             .joints()
@@ -115,16 +125,21 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
         println!(
-            "  {index:>2} {:<9} {:>6} keys  {}{}",
-            node.kind(),
+            "  {index:>2} {:<9} {:>6} keys  {}{}{}",
+            summary.kind,
             layer.delta.key_count(),
             joints.join(", "),
             if handles.is_empty() {
                 String::new()
             } else {
                 format!("  -> {}", handles.join(", "))
-            }
+            },
+            report::motion(&rig, summary),
+            index = summary.index,
         );
+        if let Some(unmet) = report::unmet(&rig, summary) {
+            println!("      unmet: {unmet}");
+        }
     }
     let handles = stack.controllers();
     for (name, _) in handles.iter() {

@@ -12,18 +12,40 @@ one time depends on that time alone.
 
 - **Input**: the rig, the animation as the layers before it left it, the same animation with every
   placement left out, the handles the layers before it handed on, and the times the graph samples.
-- **Output**: a `Delta` — the keys it writes, by joint and component, and nothing else — and the
-  handles it hands on.
+- **Output**: a `Delta` — the keys it writes, by joint and component, and nothing else — the
+  handles it hands on, and its residuals: what it asked for and how far its answer ended from it.
 
 `Graph::compose` runs the nodes in order at the times the configuration asks for, applying each
 layer's delta before the next node reads the animation, so the last layer sees everything before it.
-The `Stack` it answers holds every layer and the animation they add up to; `bake` writes that
-animation into the clip it came from.
+The `Stack` it answers holds every layer — its delta, its handles and its residuals — and the
+animation they add up to; `bake` writes that animation into the clip it came from.
 
 The animation at a node's boundary is a whole clip: every joint's three components, each keyed on
 its own times and joined by `agent_usd::spline`. A node that needs a pose evaluates one; a node that
 writes keys writes them at the times the graph samples. A joint the clip does not animate stays at
 its rest pose.
+
+## Residuals
+
+A layer that optimizes asks its joints for things: targets the loss draws them to, constraints the
+solve must meet, soft limits it prefers to keep. Not every wish is paid for. A target is a
+preference — a limb asked to reach a place it cannot reach stops where its bones and its limits leave
+it — and the residual says how far short it ended, in the unit of what was asked: centimetres for a
+position target and for a bone, radians for an orientation target or a limit the solve pushed a joint
+past. A constraint has a residual too, but a solve does not answer with one over its tolerance: it
+fails first. So a listed constraint residual is a constraint the solve met, and a target's is what
+the layer could not do with the joints it was allowed to move.
+
+That is the alternative to a feasibility check. Whether a program can be met is as hard a question
+as solving it — every joint has its own limits, every chain its own reach — and the solve runs
+anyway; what it could not get is a number it already has, and `layers` prints it. A layer whose
+target is 17.9 cm short at the landing is a layer whose author decided its joints may not reach that
+far, and the number is the first thing to look at when a motion comes out wrong.
+
+`layers` reads the stack back: for every layer, the joints it wrote, how far it moved and turned the
+joint it changed most, the corner it added to a joint's path, and the worst of each kind of residual
+it left. `--at T` lists instead every residual one sampled time has, worst first — what the solve at
+that frame asked for and how far its answer ended from it. `--layer N` narrows either to one layer.
 
 ## Controllers
 
@@ -164,64 +186,75 @@ from the warm delta; a larger value holds the correction near the previous time'
 redundant chain's nullspace from jumping between branches while hard constraints still decide the
 contacts. It is in force only while `warm_start` is true and a previous time's delta exists.
 
-The method is the interior-point one, worked through one independent block per parameter unit.
-Every unit is a block of its own, holding its root's variables and nothing else: its own columns
-of the rows, its own limits, its own constraint weight, and its own merit. The units take turns,
-carrying their results over, until the constraints are met. No step couples one unit's variables
-to another's; the chain enters only in evaluating where a unit is, never in deciding what a unit
-solves. A position constraint on an ankle is moved by the hip, the leg and the ankle's own
-translation, each in its own turn, and a bone that cannot move it is not asked to. A chain unit
-moves as one bone: its block has only the root's variables, and the locked joints below it follow
-the root.
-
-The limits are kept strictly satisfied and are entered as a logarithmic barrier, so at a barrier
-parameter `μ` the program each block solves is
+The method is one coupled system. Every variable of every parameter unit is in the same program,
+and each sweep builds the global Gauss–Newton Hessian of the loss, the barrier over the limits and
+the soft limits, together with the constraints' Jacobian:
 
 ```text
-minimize  loss(x) − μ Σ log(slack of its limits)  +  w Σ (its constraints)²
+H = J_rᵀ·J_r + ρ·J_cᵀ·J_c      g = J_rᵀ·r + J_cᵀ·(λ + ρ·c)      step = −H⁻¹·g
 ```
 
-by a damped Gauss–Newton step — the loss's Hessian is its Gauss–Newton one. The weight a limit
-carries is `μ / slack²`: it grows by itself as the joint nears the bound and vanishes away from it,
-which is what "the limit's weight adjusts dynamically" means. The weight a constraint carries is the
-block's own `w`, and it rises tenfold each time the violation that bone can see stops falling: the
-constraint's weight adjusts itself per unit, by what that unit can do about it. The line search
-follows fraction-to-boundary — the iterate never crosses a limit, and a limit already broken is
-never broken further — and backtracks until the block's own merit (its loss, its barrier and its
-constraints) goes down. When the sweeps stop paying, `μ` is lowered a decade at a time towards
-`tolerance / 10m`, where `m` is how many limit rows there are (`m·μ` bounds how far the answer can
-be from the constrained optimum). `iterations` bounds the number of sweeps over the bones,
-`barrier` is where `μ` starts, `tolerance` is how far a constraint may be from met (and the soft
-loss's residual when there is no constraint), and `damping` regularizes each block's normal matrix.
-Because the blocks are solved one at a time, a solve needs more sweeps than one coupled step does
-for the same accuracy; the answer is the same local optimum, reached from the pose the animation has
-at that time. Whether it is the one wanted is decided by the targets' weights and by targets a joint
-can actually reach.
+That is MuJoCo's Newton Hessian `M̂ + Jᵀ·D·J` with the constraint weight `D = ρ`: symmetric positive
+definite, and Cholesky-factorized with no pivoting. The constraints therefore couple across every
+bone they touch — a contact on an ankle is moved by the hip, the leg and the ankle's own
+translation in one step — and a bone whose variables cannot move the contact has no column in
+`J_c` and stays where the animation has it. A chain unit moves as one bone: only the root's
+variables are in the system, and the locked joints below it follow the root. The rows' Jacobians
+are taken by central differences.
+
+The strict limits are kept satisfied and are entered as a logarithmic barrier, so at a barrier
+parameter `μ` the program is
+
+```text
+minimize  loss(x) − μ Σ log(slack of its limits)
+          +  v Σ (past its soft limits)²
+          +  Σₖ (λₖ·cₖ(x)  +  ½·ρ·cₖ(x)²)
+```
+
+where the last term holds the equality constraints as an augmented Lagrangian — the multipliers `λ`
+beside a penalty `ρ`. The weight a limit carries is `μ / slack²`: it grows by itself as the joint
+nears the bound and vanishes away from it. A step is taken as far as fraction-to-boundary keeps
+every slack positive, then backtracked until the merit falls, and the multipliers update on the
+point the step landed on, `λ += ρ·c`: the method of multipliers, so a contact is pressed home by
+its multiplier rather than by a penalty climbing to infinity. `ρ` starts at 10 and rises a decade
+only while a violation has not fallen to a quarter of what it was. `μ` is lowered a decade every
+third sweep — and again when three sweeps stop paying — towards `tolerance / 10m`, where `m` is
+how many limit rows there are (`m·μ` bounds how far the answer can be from the constrained
+optimum). `iterations` bounds the number of sweeps, `barrier` is where `μ` starts, `tolerance` is
+how far a constraint may be from met (and the soft loss's residual when there is no constraint),
+and `damping` regularizes the normal matrix, raised tenfold when a step is refused and lowered
+after a full one. The solve stops when the KKT residual — the gradient with `J_cᵀ·λ` in it, the
+constraint rows, the limit violation and `m·μ` — is within `tolerance` on two sweeps running, when
+the iterations run out, or when nothing moves; and it fails, naming what is off, when a constraint
+is not met. Whether the local optimum it reaches is the one wanted is decided by the targets'
+weights and by targets a joint can actually reach.
 
 The soft swing-twist bounds are in the same program, as a penalty on what is past them rather than
-as a barrier over them:
+as a barrier over them: `v` is the weight the bound carries, the same for every row of it
+(`DEFAULT_SOFT_LIMIT_WEIGHT` when the configuration does not say). The penalty is zero while the
+joint is inside the bound, so a limit costs nothing to keep and everything to break, and the
+weight it is held at decides how hard a contact has to push to get through it. A soft bound is not
+part of the convergence test — the solve stops when the constraints are met, and a bound that was
+broken on the way there is reported with the joint and how far past it the solve went, not as a
+failure.
 
-```text
-minimize  loss(x) − μ Σ log(slack of its limits)  +  w Σ (its constraints)²  +  v Σ (past its soft limits)²
-```
+That order is the point of the bound, and it holds because the two are held differently: a
+constraint is an equality, its multiplier accumulates on every accepted step and its penalty rises
+while the violation stops falling, so the pull of a contact that cannot be met otherwise grows
+without bound — where a soft bound is a penalty at a fixed weight, and its pull is bounded by that
+weight. A contact that needs the room therefore pushes the joint through the bound, and the bound
+is reported; a target that does not need it is answered by the bound. A bound held far above the
+targets' weights — a hundred thousand is the default — is one the motion's ordinary targets will
+not break, and a bound held near them is one the pose gives up as soon as it wants to.
 
-where `v` is the weight the bound carries, the same for every row of it. The penalty is zero while
-the joint is inside the bound, so a limit costs nothing to keep and everything to break, and the
-weight it is held at decides how hard a contact has to push to get through it: a bound held at a
-thousandth of the weight a contact ends at is pushed through by a contact that needs the room and
-is not pushed through by a target that does not. A soft bound is not part of the convergence test —
-the solve stops when the constraints are met, and a bound that was broken on the way there is
-reported with the joint and how far past it the solve went, not as a failure.
-
-That order is the point of the bound, and it has to hold in the solve as well as in the report: a
-contact is pressed at a weight that rises while its violation stops falling, and the weight it
-rises to has to pass the weight the bound is held at — and go on passing it, because a bound is
-broken by however much the joint is over it while a contact is broken by a hair. The weight is
-raised before the step and not only after it: a bound's penalty can hold the merit still, the step
-that would press the contact is refused for raising it, and a block whose weight never rises never
-presses the contact at all — the contact is then lost to a bound that is only a preference, and
-the solve fails on a foot that is a hair off its mark instead of reporting the bound it pushed
-through. A contact that cannot be met otherwise pushes through a bound, and the bound is reported.
+The cut locus is the one place the parameterization itself is in the way. A rotation variable is a
+rotation vector in the joint's parent frame, and its left Jacobian degenerates at a half turn;
+`"recenter"` (default true) keeps it away from there. A rotation variable whose turn has passed
+0.8π while the solve is stalling — damping above one, which is a singularity rather than a
+transient overshoot — has its turn absorbed into the base the variable multiplies and the variable
+reset to zero, so the rotation vector never has to cross the singularity. The pose is unchanged,
+the multipliers, penalty and barrier carry over, and the regularizer and the temporal prior still
+measure from the fixed animation.
 
 The limb keeps the bones the animation gave it. From each position target or constraint up to the
 topmost configured joint below it, a joint's offset is read — and written back — with every
@@ -295,6 +328,7 @@ down, each the child of the one before it:
     "regularization": 1.0,
     "warm_start": true,
     "warm_weight": 0.0,
+    "recenter": true,
     "emit": "solved.foot"
   }]
 }
@@ -304,7 +338,10 @@ down, each the child of the one before it:
 defaults to true and carries the previous time's solution delta onto the current time's
 animation; false starts every time from that animation alone. `warm_weight` defaults to 0 (no
 temporal prior); a positive value includes the residual to the previous time's delta in the loss.
-Position anchors
+`recenter` defaults to true and keeps a rotation variable out of the half-turn cut locus, where the
+rotation vector's left Jacobian degenerates: a turn past 0.8π that the solve is stalling on is
+absorbed into the base the variable multiplies and the variable reset to zero; the pose, the
+regularizer and the prior are unchanged by it, and false turns it off. Position anchors
 and orientation sources are the same `AnchorConfig` and `OrientationConfig` used by the other
 nodes, including previous controllers and `reference` orientation. A limit is of one of two kinds.
 A limit that names a `component` gives each axis a `min`, a `max`, or neither, and is kept
@@ -350,6 +387,12 @@ the main joints with few degrees of freedom and leaves the joints inside each ch
 joints on their own, unlocking one more joint's rotation for the fine pass. The later node repeats
 only what it needs to control; its input is already the coarse result.
 
+Which joints the first layer may move is the other half. A coarse layer that can move the body is a
+layer that will, when a limb target is out of its reach: the body's only hold on its pose is then the
+regularizer, and a target weighted 10 against a regularizer weighted 0.1 is met by the spine. What
+the coarse layer is allowed to move is a decision the graph makes, not one the solver can make for
+it; the backflip below keeps the body out of the coarse layer for that reason.
+
 ```json
 {
   "times": { "start": 0.0, "end": 24.0, "step": 1.0 },
@@ -394,6 +437,7 @@ cargo run -p agent-animation-tool -- describe examples/HumanFemale.walk.usdc
 cargo run -p agent-animation-tool -- measure examples/HumanFemale.squat_pick.usdc --height Hips:0 --angle LLeg:LKnee:LFoot
 cargo run -p agent-animation-tool -- run examples/HumanFemale.walk.usdc --graph squat.json --out copy.usdc
 cargo run -p agent-animation-tool -- paths examples/HumanFemale.walk.usdc --graph squat.json --layer 14 --joint LFoot --out paths.png
+cargo run -p agent-animation-tool -- layers examples/HumanFemale.walk.usdc --graph squat.json --at 131
 ```
 
 `describe` prints what a graph has to be written against: joints and their parents, where they sit
@@ -401,7 +445,10 @@ at rest and in the bind pose, how long their bones are, the axis rules' stick fo
 keys and the stretch that plays, and the stage's rate. `measure` prints numbers over a stretch of a
 clip: a joint's height above a ground level, its distance from a point, the distance between two
 joints, the angle at a joint between two others. `run` composes a graph and, with `--out`, bakes it
-into a copy of the asset — the source is never written to. Each command takes `--json`.
+into a copy of the asset — the source is never written to. It prints a line per layer the way
+`layers` does: the keys it wrote, the joints, how far it moved and turned them, the corner it
+added, and what its solve asked for and did not get — so a graph says what it moved and what it
+missed before it is kept. Each command takes `--json`.
 
 `paths` traces where something is at every sampled time: a joint (`--joint`), or a handle a node
 emitted (`--controller`). It reads the asset's own clip, a graph's whole stack (`--graph`), or —
@@ -410,6 +457,13 @@ what that node's anchors read. It prints the largest step between two consecutiv
 times it is between, so a jump names itself, and with `--out` it draws every trajectory into one
 picture: a dot per sample, joined by lines, in a view (`--view side|front|top|xy|xz|yz`) whose
 horizontal and vertical directions are taken from the character's root joint.
+
+`layers` prints what each layer of a graph did: the keys it wrote, the joints it wrote them on,
+the joint it moved farthest from where it found it and the one it turned most (in centimetres and
+degrees, with the time), the corner it added to a joint's path — the same measure `jumps` reports —
+and the worst residual of each kind it left. With `--at T` it lists every residual of that one
+sampled time, worst first: each target, constraint and pushed limit with its joint and its error.
+`--layer N` restricts either to one layer, and `--json` prints the same numbers as data.
 
 `clip_video` in `agent-animation-host` is still how a motion is looked at: it renders a clip to an
 H.264 file through a camera fixed on the whole motion.
@@ -481,9 +535,9 @@ cargo run -p agent-animation-host --example clip_video -- `
 The baked clip plays 101..173, with every joint keyed at all 73 times. At time 131 the hips are
 29.05 cm above the ground instead of 73.05 cm, and the left and right knee angles are 32.29° and
 32.38° — a bend of 147.7°, inside the 150° the limits allow. The ankles are on their planted
-targets over the whole action, to the graph's `tolerance` of 0.001 scene units (10 μm; the rows are
-measured in f32 geometry with finite-difference Jacobians, so a tighter tolerance asks the solver to
-refine noise). The shins stay exactly the bones the clip gave them, 26.35 cm and 26.12 cm, at every
+targets over the whole action, to the graph's `tolerance` of 0.001 scene units (10 μm — the rows are
+evaluated in `f64` and their Jacobians taken by finite differences, so a tighter tolerance asks the
+solver to refine noise). The shins stay exactly the bones the clip gave them, 26.35 cm and 26.12 cm, at every
 sample: with the feet constrained there is nothing left for a `pin` to stretch. The knees follow
 their targets to within half a centimetre — the limit and the segment lengths do not quite let them
 reach the last of it at the bottom. The right hand is drawn to its target by the arm's own solve,
@@ -505,23 +559,49 @@ on a `move` — down into the crouch, up off the toes, a parabola in the air, do
 the pelvis and the spine turn about the axis the body flips around on a `turn`, the spine's turn
 shared between its three joints. The foot rolls onto its toe tip about the heel's axis on a `turn`
 of its own, the same axis its toe tip's place is turned about, so that the two agree and the solve
-is not asked to put the foot back where the roll left it. All of that is the pose the solve is
-handed to two layers of `ik_general`.
+is not asked to put the foot back where the roll left it. All of that is the pose the two layers
+of `ik_general` are handed, and the pose the fine one is held to.
 
-The coarse layer solves the motion's trend with fewer degrees of freedom. Its parameters are
-chains: each leg is the hip joint plus a chain of the knee and foot, each arm the shoulder plus a
-chain of the elbow and hand, and the six spine joints are three chains — hips with torso, chest
-with upper chest, neck with head. Only each chain's root rotates; the foot, hand and spine joints
-below them stay at the local poses the pose nodes gave them. The coarse layer follows the limb
-ends and fold poles with only the bones constrained, so it sets the trend without contorting the
-body to meet exact contacts with too few joints. The fine layer opens every joint again — feet,
-hands and the rest of the spine included — adds the exact contacts and the toe tip curves, and
-re-solves the targets with those joints free. It keeps the warm start on — the previous time's
-fine solution delta is applied to the coarse pose at the current time and is also a temporal
-prior (`warm_weight` 100) — and holds the hips, torso, chest, upper chest, neck and head to the
-coarse world orientation with weight 30. The orientation targets keep the fine layer from
-inventing a new body trend to meet a contact, and the temporal prior keeps the remaining
-redundant corrections from jumping between branches from one frame to the next.
+The trend is the pose the nodes wrote, and the coarse layer is not allowed to change it. Its
+parameters are limb chains only: each leg is the hip joint plus a chain of the knee and foot, each
+arm the shoulder plus a chain of the elbow and hand, so only each chain's root rotates and the
+foot and hand below it stay at the local poses the pose nodes gave them. No body joint is a
+parameter of the coarse layer. It follows the limb ends and fold poles with only the bones
+constrained, and a target it cannot meet — the landing's fist is 17.9 cm beyond the arm's reach
+from the authored shoulder — is a target it misses, not one the spine leans to. It carries the
+same temporal prior as the fine layer (`warm_weight` 100), which keeps the folds it finds
+continuous from one frame to the next. The fine layer opens every joint again — feet, hands and
+the spine included — adds the exact contacts and the toe tip curves, and re-solves the targets
+with those joints free. It keeps the warm start on — the previous time's fine solution delta is
+applied to the coarse pose at the current time and is also a temporal prior (`warm_weight` 100) —
+and holds the hips, torso, chest, upper chest, neck and head to the world orientation the nodes
+wrote with weight 30. The orientation targets keep the fine layer from inventing a new body trend
+to meet a contact, and the temporal prior keeps the remaining redundant corrections from jumping
+between branches from one frame to the next.
+
+Which joints a layer may move is the decision the layering stands on. When the coarse layer also
+carried the spine as three chains, a soft target it could not meet was met by the spine, and
+because every frame is its own program, adjacent frames could pay with different joints: at the
+landing the chest was pulled 6 cm and then 12 cm out of the authored pose over two frames and
+back within the next one, an 11.7 cm step that the fine layer — held to the coarse orientation,
+and continuous only in its own correction — kept to within a centimetre. With the body out of the
+coarse layer's reach, the worst corner in the body's own landing is 2.7 cm, against 1.6 cm in the
+authored curve and 4.5 cm with the spine in the coarse layer.
+
+Before the graph is composed, the example checks each contact against the reach of the limb that
+has to meet it, from the pose the nodes write, and says what is out of reach:
+
+```text
+the contacts against the reach of the limbs from the pose the nodes write:
+  LFoot is within reach of LLeg: 55.0 cm of 57.5 at time 101
+  RFoot is within reach of RLeg: 55.1 cm of 57.0 at time 101
+  RHand is 17.9 cm beyond what the limb reaches from RArm at time 145 (55.5 cm of 37.6): the solve meets it by moving the body
+```
+
+A contact out of reach is one the solve can only meet by moving the body, and that lean is the
+solve's rather than the motion's. It is printed rather than refused, because the solve does meet
+it, smoothly, and the number says how much of the landing is the solver's invention: here the
+body gives the shoulder the last 17.9 cm over four frames, 2 to 3 cm a frame at the chest.
 
 What touches is a constraint — each ankle where its foot stands, in the spans it is planted in, and
 the right wrist where the fist is on the ground — and every bone is a constraint too, so that a
@@ -559,18 +639,23 @@ Why one curve rather than a target per phase: a weight is squared in the loss, s
 one target to another moves in the frames where the weight crosses the regularization, not along the
 line between the two places. Two wrist targets 90 cm apart with a three-frame handover moved the hand
 33.9 cm in one frame; the same handover between a target in the air and a constraint on the ground
-moved the ankle 51.2 cm, and the landing 70.8 cm.
+moved the ankle 51.2 cm, and the landing 70.8 cm. The wrist target used to be switched off for the
+flight and on again at the landing, and that switch moved the hand 32 to 38 cm in the frame it came
+back. The wrist follows one curve through the air now, and its largest step through the landing is
+17.9 cm, the reach itself.
 
 Two things pull the flip out of the solve, and neither shows up in a picture until the body is
 measured against itself. The wrist target is where the hand should be once the chest has turned with
 the flip, and the arm cannot get there from where the flip leaves it; a target the body cannot meet is
-a target the body bends to meet, and the body bends by undoing the flip. The target is dropped while
-the body is in the air, where the hand goes with the body instead. And the waist's twist bound has to
-be above what the flip needs: the hips turn a whole turn about the axis the body flips around, and a
-good part of that turn is twist on the hips' own axis, so a bound at 2.2 rad fights the very motion it
-is meant to hold and the solve hands the turn back. The test is the head's height against the hips' —
-at the bottom of the flip the head is thirty-two centimetres below the hips — and a contact sheet is
-not.
+a target the body bends to meet, and the body bends by undoing the flip. The target used to be dropped
+while the body was in the air, where the hand went with the body instead. It is not dropped now: with
+the body out of the coarse layer's reach, the wrist follows one curve through the whole motion and
+the arm bends to it, and the test is the same as before — the head's height against the hips' — and
+the head is 34.5 cm below the hips at the bottom of the flip, against 35.2 cm in the authored pose.
+And the waist's twist bound has to be above what the flip needs: the hips turn a whole turn about the
+axis the body flips around, and a good part of that turn is twist on the hips' own axis, so a bound at
+2.2 rad fights the very motion it is meant to hold and the solve hands the turn back. That test is the
+head's height against the hips', and a contact sheet is not.
 
 The waist's swing bound is the other half of that. What carries the head around the pelvis is the
 spine's own fold: while the body turns, the chest stays folded onto the pelvis and the head travels
@@ -578,8 +663,8 @@ with it, and a spine that opens in the middle of the turn sends the head back up
 on turning. So the fold is written into the motion rather than left to the solve — the spine's pitch
 is 95 to 100 degrees through the turn, and the tuck folds the thigh 120 degrees instead of the 145
 the first version asked for, so that the fold is shared between the spine and the hip the way a body
-shares it. With the bounds in place the torso reaches 1.57 rad of swing at the fold and the hips
-1.81, and the head stays below the hips from time 129 to time 135.
+shares it. With the bounds in place the torso reaches 1.37 rad of swing at the fold and the hips
+1.90, and the head stays below the hips from time 128 to time 135.
 
 What the first version of that one curve still got wrong is worth keeping, because none of it shows up
 in the size of a step. A step size says how far a joint moved between two frames; it cannot tell a
@@ -622,8 +707,8 @@ that the bone offsets go back even at the times no target and no constraint is a
 anchored to a bone is anchored to the bones the animation has, and the asset's first key holds its left
 foot on tiptoe — so the place the ankle rolls up to as the heel lifts is worked out from the bones the
 planted foot has, and the toe tip stays where they put it. And a target the limb cannot reach is a
-hand that stops dead where the arm runs out, so the fist's place on the ground is taken as far towards
-it as the arm is long.
+hand that stops dead where the arm runs out: the fist's target is the place on the ground itself, the
+same place its constraint holds it at, and the body gives the 17.9 cm the arm is short.
 
 ```powershell
 cargo run --release -p agent-animation-graph --example ik_general_backflip
@@ -632,23 +717,21 @@ cargo run --release -p agent-animation-host --example clip_video -- `
 ```
 
 Measured back from the baked file: the hips peak 123.8 cm above the ground at time 129; the toes clear
-the ground by 15.3 cm at least in the air; the planted ankle slips 0.0001 cm at most before the jump
-and 0.0005 cm after it. The turn is in the file and not only in the graph: from time 129 to time 135
-the head is below the hips — 11.3 cm below them at time 129 and 32.4 cm at time 132 — and above
+the ground by 15.3 cm at least in the air; the planted ankle slips 0.0000 cm at most before the jump
+and 0.0000 cm after it. The turn is in the file and not only in the graph: from time 128 to time 135
+the head is below the hips — 19.5 cm below them at time 129 and 34.5 cm at time 131 — and above
 them again at time 136 — the body goes over backwards and comes back. At the bottom of the landing,
-at time 145, the hips are 39.3 cm above the ground, the knees bent 118° and 126°, and the right wrist
+at time 145, the hips are 39.3 cm above the ground, the knees bent 123° and 123°, and the right wrist
 on the ground, the fist on it. The example prints that table — height, both knees, the slip of the
 planted foot, the toes' clearance and the wrist's height — at every frame it authors, and beside it the
 table of the limits: what each joint's swing and twist reached against the bound it is held to, and the
 bounds the solve could not keep. A run is read against the numbers it prints rather than against
 these.
 
-Three bounds the solve cannot keep are named in that table, all small: the left knee's hinge swing
-reaches 0.362 rad, 0.012 rad past the 0.35 it is held to, at time 129; the right knee 0.368 at
-time 129; and the right foot's swing 1.771, 0.021 rad past its 1.75, at time 129. The knee's
-hinge is the joint's own X and the fold is not about it there — the stance is a stride wide, so the
-line from the hip to the ankle is not in the hinge's plane, and the knee has to bend off the hinge to
-reach the mark. The bound is reported rather than raised, because a knee that bends off its hinge is
+Four bounds the solve cannot keep are named in that table, all small and all at time 129, in the
+tuck: the left and right knees' hinge swing reach 0.367 rad, 0.017 rad past the 0.35 they are held
+to; the left foot's swing 1.760 and the right foot's 1.765, 0.010 and 0.015 rad past their 1.75.
+The bound is reported rather than raised, because a knee that bends off its hinge is
 worth seeing.
 
 ## Not in it

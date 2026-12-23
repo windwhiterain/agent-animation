@@ -12,6 +12,8 @@
 //!     (--joint <joint> | --controller <handle>)...
 //! agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
 //!     [--threshold N] [--json]
+//! agent-animation-tool layers   <asset> [--skeleton <path>] --graph <file|->
+//!     [--layer N] [--at T] [--json]
 //! ```
 //!
 //! `describe` prints what a graph has to be written against: joints and their
@@ -22,15 +24,21 @@
 //! `paths` prints where a joint or a handle is at every sampled time, and with
 //! `--out` draws the trajectories into a picture. `jumps` prints every joint
 //! whose speed changes abruptly between two steps — the corners in the
-//! trajectories `paths` draws — sharpest first.
+//! trajectories `paths` draws — sharpest first. `layers` prints what each layer
+//! of a graph wrote, moved, turned and added, and what each solve asked for
+//! and did not get: worst first over the clip, or every residual of one
+//! sampled time with `--at`.
 
 mod arguments;
 mod asset;
+mod corner;
 mod describe;
 mod jumps;
+mod layers;
 mod measure;
 mod paths;
 mod png;
+mod report;
 mod run;
 
 use arguments::Arguments;
@@ -42,6 +50,8 @@ const USAGE: &str = "usage:
        | --between <a>:<b> | --angle <a>:<b>:<c>)...
   agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
       [--threshold N] [--json]
+  agent-animation-tool layers   <asset> [--skeleton <path>] --graph <file|->
+      [--layer N] [--at T] [--json]
   agent-animation-tool run      <asset> --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
   agent-animation-tool paths    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
       [--graph <file|-> [--layer N]] [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
@@ -58,6 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "describe" => describe::describe(&arguments),
         "measure" => measure::measure(&arguments),
         "jumps" => jumps::jumps(&arguments),
+        "layers" => layers::layers(&arguments),
         "paths" => paths::paths(&arguments),
         "run" => run::run(&arguments),
         "--help" | "-h" | "help" => {

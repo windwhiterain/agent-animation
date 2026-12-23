@@ -1,0 +1,323 @@
+//! What each layer of a graph did: how many keys it wrote, how far it moved
+//! and turned the joints it wrote, the corner it added to a joint's path, and
+//! what its solve asked for and did not get.
+//!
+//! `layers` prints all of it, and `run` prints the same lines beside a bake,
+//! so the graph an author is about to keep says what it moved and what it
+//! missed.
+
+use std::collections::BTreeMap;
+
+use agent_animation_graph::{Animation, Graph, Layer, Residual, ResidualKind, Rig, Stack};
+use glam::{Mat3, Vec3};
+
+use crate::corner::corners;
+
+/// The farthest one layer took a joint from where it found it, or the corner
+/// it added: which joint, how much, and when.
+#[derive(Clone, Copy)]
+pub struct Extreme {
+    pub joint: usize,
+    pub value: f32,
+    pub time: f64,
+}
+
+/// One layer's line: what it wrote, how far it moved it, what it added, and
+/// the worst of each kind of thing its solve asked for and did not get.
+pub struct Summary {
+    pub index: usize,
+    pub kind: &'static str,
+    pub keys: usize,
+    pub written: Vec<usize>,
+    pub moved: Option<Extreme>,
+    pub turned: Option<Extreme>,
+    pub corner: Option<Extreme>,
+    /// The worst of each kind of target a layer did not meet and of each
+    /// limit it pushed a joint past, in kind order. A constraint is what a
+    /// solve must meet and does, or fails: it is not a wish a summary is
+    /// about, and `layers --at` lists those.
+    pub unmet: Vec<Residual>,
+}
+
+/// Every layer's summary, or only the one `selected` names. The stack is
+/// replayed delta by delta, because how far a layer moved a joint is the
+/// distance between the animation it read and the one it wrote, and both
+/// poses have to be evaluated to know it.
+pub fn summarize(
+    rig: &Rig,
+    base: &Animation,
+    stack: &Stack,
+    graph: &Graph,
+    times: &[f64],
+    selected: Option<usize>,
+) -> Vec<Summary> {
+    let mut animation = base.clone();
+    let mut summaries = Vec::new();
+    for (index, (layer, node)) in stack.layers().iter().zip(graph.nodes()).enumerate() {
+        let wanted = selected.is_none_or(|only| only == index);
+        let before = wanted.then(|| trace(rig, &animation, times));
+        animation.apply(&layer.delta);
+        if let Some(before) = before {
+            let after = trace(rig, &animation, times);
+            summaries.push(summarize_layer(
+                index,
+                node.kind(),
+                layer,
+                rig,
+                times,
+                &before,
+                &after,
+            ));
+        }
+    }
+    summaries
+}
+
+/// How far a layer moved and turned the joints it wrote, and the corner it
+/// added, as the clauses a line of the report carries: empty for a layer that
+/// moved nothing it wrote.
+pub fn motion(rig: &Rig, summary: &Summary) -> String {
+    let mut line = String::new();
+    if let Some(moved) = summary.moved {
+        line.push_str(&format!(
+            "  moved {} {:.2} cm at {:.0}",
+            short(rig, moved.joint),
+            moved.value,
+            moved.time
+        ));
+    }
+    if let Some(turned) = summary.turned {
+        line.push_str(&format!(
+            "  turned {} {:.1} deg at {:.0}",
+            short(rig, turned.joint),
+            turned.value,
+            turned.time
+        ));
+    }
+    if let Some(corner) = summary.corner {
+        line.push_str(&format!(
+            "  corner {} {:.2} cm at {:.0}",
+            short(rig, corner.joint),
+            corner.value,
+            corner.time
+        ));
+    }
+    line
+}
+
+/// What a layer's solve asked for and did not get, one clause per kind:
+/// `None` for a layer that got everything, or that asked for nothing.
+pub fn unmet(rig: &Rig, summary: &Summary) -> Option<String> {
+    if summary.unmet.is_empty() {
+        return None;
+    }
+    Some(
+        summary
+            .unmet
+            .iter()
+            .map(|residual| {
+                format!(
+                    "{} {} {:.4} {} at {:.0}",
+                    residual_text(residual.kind),
+                    short(rig, residual.joint),
+                    residual.error,
+                    residual_unit(residual.kind),
+                    residual.time
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// A joint's name without the path above it, as `jumps` prints it.
+pub fn short(rig: &Rig, joint: usize) -> String {
+    let name = rig.name(joint);
+    name.rsplit('/').next().unwrap_or(name).to_owned()
+}
+
+pub fn residual_text(kind: ResidualKind) -> &'static str {
+    match kind {
+        ResidualKind::PositionTarget => "position target",
+        ResidualKind::OrientationTarget => "orientation target",
+        ResidualKind::PositionConstraint => "position constraint",
+        ResidualKind::OrientationConstraint => "orientation constraint",
+        ResidualKind::Bone => "bone",
+        ResidualKind::Limit => "limit",
+    }
+}
+
+pub fn residual_json(kind: ResidualKind) -> &'static str {
+    match kind {
+        ResidualKind::PositionTarget => "position_target",
+        ResidualKind::OrientationTarget => "orientation_target",
+        ResidualKind::PositionConstraint => "position_constraint",
+        ResidualKind::OrientationConstraint => "orientation_constraint",
+        ResidualKind::Bone => "bone",
+        ResidualKind::Limit => "limit",
+    }
+}
+
+pub fn residual_unit(kind: ResidualKind) -> &'static str {
+    match kind {
+        ResidualKind::PositionTarget | ResidualKind::PositionConstraint | ResidualKind::Bone => "cm",
+        ResidualKind::OrientationTarget
+        | ResidualKind::OrientationConstraint
+        | ResidualKind::Limit => "rad",
+    }
+}
+
+pub fn json_residual(rig: &Rig, residual: &Residual) -> serde_json::Value {
+    serde_json::json!({
+        "joint": short(rig, residual.joint),
+        "kind": residual_json(residual.kind),
+        "unit": residual_unit(residual.kind),
+        "error": residual.error,
+        "time": residual.time,
+    })
+}
+
+pub fn json_extreme(rig: &Rig, extreme: Extreme) -> serde_json::Value {
+    serde_json::json!({
+        "joint": short(rig, extreme.joint),
+        "value": extreme.value,
+        "time": extreme.time,
+    })
+}
+
+/// Every joint's world place and linear map at every sampled time.
+struct Trace {
+    places: Vec<Vec<Vec3>>,
+    bases: Vec<Vec<Mat3>>,
+}
+
+fn trace(rig: &Rig, animation: &Animation, times: &[f64]) -> Trace {
+    let joints = rig.skeleton().joints.len();
+    let mut places = vec![vec![Vec3::ZERO; times.len()]; joints];
+    let mut bases = vec![vec![Mat3::IDENTITY; times.len()]; joints];
+    for (sample, &time) in times.iter().enumerate() {
+        let pose = animation.pose(rig, time);
+        for joint in 0..joints {
+            places[joint][sample] = pose.world[joint].w_axis.truncate();
+            bases[joint][sample] = Mat3::from_mat4(pose.world[joint]);
+        }
+    }
+    Trace { places, bases }
+}
+
+fn summarize_layer(
+    index: usize,
+    kind: &'static str,
+    layer: &Layer,
+    rig: &Rig,
+    times: &[f64],
+    before: &Trace,
+    after: &Trace,
+) -> Summary {
+    let written = layer
+        .delta
+        .joints()
+        .map(|(joint, _)| joint)
+        .collect::<Vec<_>>();
+    let mut moved = None;
+    let mut turned = None;
+    for &joint in &written {
+        for (sample, &time) in times.iter().enumerate() {
+            moved = keep(
+                moved,
+                Extreme {
+                    joint,
+                    value: before.places[joint][sample].distance(after.places[joint][sample]),
+                    time,
+                },
+            );
+            turned = keep(
+                turned,
+                Extreme {
+                    joint,
+                    value: turned_between(before.bases[joint][sample], after.bases[joint][sample]),
+                    time,
+                },
+            );
+        }
+    }
+    let mut unmet: BTreeMap<ResidualKind, &Residual> = BTreeMap::new();
+    for residual in &layer.residuals {
+        // A constraint is what the solve must meet and does, or it fails: a
+        // summary of a layer's misses is its targets and the limits it pushed
+        // a joint through. Constraints are in `layers --at`.
+        if matches!(
+            residual.kind,
+            ResidualKind::PositionConstraint
+                | ResidualKind::OrientationConstraint
+                | ResidualKind::Bone
+        ) {
+            continue;
+        }
+        unmet
+            .entry(residual.kind)
+            .and_modify(|held| {
+                if residual.error > held.error {
+                    *held = residual;
+                }
+            })
+            .or_insert(residual);
+    }
+    Summary {
+        index,
+        kind,
+        keys: layer.delta.key_count(),
+        written,
+        moved,
+        turned,
+        corner: added_corner(before, after, rig.skeleton().joints.len(), times),
+        unmet: unmet.into_values().cloned().collect(),
+    }
+}
+
+/// Keep the larger of what was kept and a candidate. A candidate of nothing —
+/// a joint that did not move, or a corner that did not grow — leaves what was
+/// kept alone.
+fn keep(kept: Option<Extreme>, candidate: Extreme) -> Option<Extreme> {
+    if candidate.value > 0.0 && kept.is_none_or(|held| candidate.value > held.value) {
+        Some(candidate)
+    } else {
+        kept
+    }
+}
+
+/// How far a joint's world basis turned, in degrees: the largest angle any of
+/// its three axes turned, so a scale or a mirror the chain carries is not
+/// counted as a turn.
+fn turned_between(before: Mat3, after: Mat3) -> f32 {
+    let mut angle = 0.0_f32;
+    for (left, right) in [
+        (before.x_axis, after.x_axis),
+        (before.y_axis, after.y_axis),
+        (before.z_axis, after.z_axis),
+    ] {
+        angle = angle.max(left.normalize_or_zero().angle_between(right.normalize_or_zero()));
+    }
+    angle.to_degrees()
+}
+
+/// The corner a layer added: the joint and the time where a joint's path is a
+/// sharper corner after the layer than it was before it. A layer that only
+/// writes a smooth motion adds none.
+fn added_corner(before: &Trace, after: &Trace, joints: usize, times: &[f64]) -> Option<Extreme> {
+    let mut worst = None;
+    for joint in 0..joints {
+        let was = corners(&before.places[joint]);
+        for (was, now) in was.iter().zip(&corners(&after.places[joint])) {
+            worst = keep(
+                worst,
+                Extreme {
+                    joint,
+                    value: now.spike - was.spike,
+                    time: times[now.at],
+                },
+            );
+        }
+    }
+    worst
+}

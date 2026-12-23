@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::animation::Animation;
 use crate::controllers::Controllers;
 use crate::delta::Delta;
+use crate::residual::Residual;
 use crate::rig::Rig;
 
 /// Everything a node reads: the rig the animation belongs to, the animation
@@ -24,11 +25,16 @@ pub struct Input<'a> {
     pub times: &'a [f64],
 }
 
-/// What a node answers: the keys it changes, and the handles it hands on.
+/// What a node answers: the keys it changes, the handles it hands on, and how
+/// far its answer ended from what it asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Output {
     pub delta: Delta,
     pub controllers: Controllers,
+    /// What the node asked for and did not get, at the sampled times: a target
+    /// it could not meet, a limit it pushed through. Empty for a node that
+    /// asks for nothing and writes what it is told.
+    pub residuals: Vec<Residual>,
 }
 
 /// One step of a graph. A node reads the animation as the layers before it

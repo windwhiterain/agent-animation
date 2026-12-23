@@ -16,24 +16,34 @@
 //! about the axis they flip around, the spine and the head pitch about that
 //! same axis — a turn about it is the same turn whichever way the body is
 //! facing, so the same nodes curl the spine in the air and lean it over the
-//! landing. The contacts are then solved in two layers. The coarse
+//! landing. That pose is the motion's trend. The coarse solve has no body
+//! joint to move and the fine one is held to it, so a limb target that cannot
+//! be met is a target the limb misses, and only a contact moves the body. The
+//! limbs are then solved in two layers. The coarse
 //! `ik_general` treats adjacent joints that only detail needs as rigid units:
-//! the ankles and wrists are locked to their shins and forearms, and the spine
-//! is three coarse chains, so the first solve has fewer degrees of freedom and
-//! sets the motion's overall trend, following the limb ends and fold poles with
-//! only the bones constrained. The fine `ik_general` opens every joint again
-//! and adds the exact contacts and the toe tip curves, refining the coarse
-//! motion. It keeps the warm start on — the previous time's solve delta lands
-//! on this time's coarse pose — and adds a temporal prior on that delta and
-//! orientation targets on the body, so its corrections stay continuous and
-//! the body keeps the coarse trend while the limbs meet the contacts. What
-//! touches is a constraint — each ankle where its foot stands,
+//! the ankles and wrists are locked to their shins and forearms, so the first
+//! solve has fewer degrees of freedom and decides which way each limb folds,
+//! following the limb ends and fold poles with only the bones constrained. A
+//! limb target it cannot meet is a target it misses. The fine `ik_general`
+//! opens every joint again and adds the exact contacts and the toe tip curves,
+//! refining the coarse motion. It keeps the warm start on — the previous
+//! time's solve delta lands on this time's coarse pose — and adds a temporal
+//! prior on that delta and orientation targets that hold the body to the pose
+//! the nodes wrote, so its corrections stay continuous and the body gives
+//! only as far as a contact makes it. What touches is a constraint — each
+//! ankle where its foot stands,
 //! inside the spans it is planted in, and the right wrist where the fist is on
 //! the ground — and the curves the motion asks for are targets, each limb's
 //! end and the knee or the elbow that folds to carry it. A constraint is met
 //! exactly or the solve fails and says which joint is off and by how far;
 //! nothing else in this example measures whether it converged, because the
 //! solve already says so.
+//!
+//! Before the graph is composed, each contact is checked against the reach of
+//! the limb that has to meet it, from the pose the nodes write. A contact out
+//! of reach is named with how far short that pose is: the solve can only meet
+//! it by moving the body, and a lean the solve chose is not a lean the motion
+//! was given.
 //!
 //! Every joint that program moves is held to a limit on its swing-twist split:
 //! how far it may swing off its axis, and how far it may roll about it. A
@@ -194,6 +204,19 @@ const FINE_POSE_DRAW: f32 = 30.0;
 /// How hard the fine solve is held to the previous time's solution delta: the
 /// temporal prior that keeps its corrections from jumping between branches.
 const FINE_WARM_WEIGHT: f32 = 100.0;
+/// How hard the coarse solve is held to its own previous time's delta.
+///
+/// The coarse layer decides which way each limb folds, and the fine layer
+/// refines what it wrote, so a fold that jumps between two equally good
+/// answers at adjacent times is a jump the fine layer keeps: its own prior
+/// holds its corrections continuous, not the pose it starts from. Without a
+/// prior here, a limb whose targets pull it two ways at once — a wrist the
+/// hinge will not let the arm reach, a knee the hip's own bound turns the
+/// fold off its hinge — lands in a different answer from one frame to the
+/// next. The prior makes the coarse layer's correction move on from the frame
+/// before it. It moves the body no more than the regularizer does, because
+/// the coarse layer has no body joint to move.
+const COARSE_WARM_WEIGHT: f32 = 100.0;
 
 // How far the body turns about the axis it flips around, in degrees. The flip
 // counts up to a whole turn; a pitch is positive when the head goes forward.
@@ -341,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (-stand.frame.left.x).atan2(-stand.frame.left.y),
         stand.frame.forward.x.atan2(stand.frame.forward.y),
     );
+    report_reach(&rig, &scene, skeleton, &stand)?;
 
     std::fs::copy(&source, &output)?;
     if let Some(sidecar) = MainAxes::beside(&source) {
@@ -363,6 +387,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     report_motion(&output, &stand)?;
+    Ok(())
+}
+
+/// What the pose the nodes write cannot reach: each contact against the length
+/// of the limb that has to meet it, from where that pose leaves the limb's
+/// root, inside the spans the contact is in force.
+///
+/// A contact out of reach is one the solve can only meet by moving the body,
+/// and that lean is the solve's rather than the motion's — so it is said
+/// before the solve is asked for it, with how far short the pose is.
+fn report_reach(
+    rig: &Rig,
+    scene: &CharacterScene,
+    skeleton: usize,
+    stand: &Stand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let authored = GraphConfig {
+        times: times(),
+        nodes: authored_nodes(stand),
+    };
+    let stack = authored
+        .build(rig)?
+        .compose(rig, &Animation::of(scene, skeleton))?;
+    let animation = stack.animation();
+    let contacts: [(&str, &str, f32, Box<dyn Fn(f64) -> Vec3>, &[(f64, f64)]); 3] = [
+        (
+            "LFoot",
+            "LLeg",
+            stand.thigh[LEFT] + stand.shin[LEFT],
+            Box::new(|time| stand.ankle_at(LEFT, time)),
+            &[(FIRST, TOE_OFF), (TOUCHDOWN, LAST)],
+        ),
+        (
+            "RFoot",
+            "RLeg",
+            stand.thigh[RIGHT] + stand.shin[RIGHT],
+            Box::new(|time| stand.ankle_at(RIGHT, time)),
+            &[(FIRST, TOE_OFF), (TOUCHDOWN, LAST)],
+        ),
+        (
+            "RHand",
+            "RArm",
+            stand.upper[RIGHT] + stand.fore[RIGHT],
+            Box::new(|_| stand.fist),
+            &[(FIST_DOWN.1, ARM_RELEASE.0)],
+        ),
+    ];
+    println!("the contacts against the reach of the limbs from the pose the nodes write:");
+    for (joint, root, reach, anchor, spans) in &contacts {
+        let Some(index) = rig.joint(root) else {
+            continue;
+        };
+        let mut worst: Option<(f32, f64)> = None;
+        for time in FIRST as i64..=LAST as i64 {
+            let time = time as f64;
+            if !spans.iter().any(|(start, end)| time >= *start && time <= *end) {
+                continue;
+            }
+            let pose = animation.pose(rig, time);
+            let distance = (anchor(time) - pose.world[index].w_axis.truncate()).length();
+            if worst.is_none_or(|(far, _)| distance > far) {
+                worst = Some((distance, time));
+            }
+        }
+        match worst {
+            Some((distance, time)) if distance > *reach => println!(
+                "  {joint} is {:.1} cm beyond what the limb reaches from {root} at time {time:.0} ({distance:.1} cm of {reach:.1}): the solve meets it by moving the body",
+                distance - reach,
+            ),
+            Some((distance, time)) => println!(
+                "  {joint} is within reach of {root}: {distance:.1} cm of {reach:.1} at time {time:.0}",
+            ),
+            None => {}
+        }
+    }
     Ok(())
 }
 
@@ -733,25 +832,14 @@ impl Stand {
     /// with the chest and not only with the pelvis; the right wrist leaves
     /// that curve for the ground as the fist comes down.
     fn wrist_at(&self, side: usize, time: f64) -> Vec3 {
-        let out = [1.0, -1.0][side];
-        let keys = WRIST
-            .iter()
-            .map(|(key, [sideways, back, up])| {
-                (
-                    *key,
-                    (self.frame.left * (sideways * out) - self.frame.forward * back + Vec3::Z * up).to_array(),
-                )
-            })
-            .collect::<Vec<_>>();
         let chest = self.chest_turn(time);
         let shoulder = self.shoulder_at(side, time);
         let hang = shoulder + chest * self.hang[side];
-        let swing = shoulder + chest * Vec3::from_array(Track::through(keys).at(time));
         let mut place = hang.lerp(
-            swing,
+            shoulder + chest * self.swing_offset(side, time),
             Track::through([(ARM_TAKE.0, 0.0), (ARM_TAKE.1, 1.0)]).at(time),
         );
-        if side == RIGHT {
+        if side == RIGHT && time > FIST_DOWN.0 {
             let down = Track::through([
                 (FIST_DOWN.0, 0.0),
                 (FIST_DOWN.1, 1.0),
@@ -764,12 +852,53 @@ impl Stand {
             // the end of what the arm reaches — would pull against the
             // constraint instead of with it, and the two would settle on a
             // compromise neither of them asked for.
-            place = place.lerp(self.fist, down);
+            //
+            // The arm leaves the curve it was on at the moment it starts
+            // down, and the place it leaves is carried by the chest from then
+            // on. That curve swings the hand back behind the shoulder over
+            // the same frames, and a path that goes on following it while it
+            // turns to the ground is two paths at once.
+            let from = shoulder + chest * self.swing_offset(RIGHT, time.min(FIST_DOWN.0));
+            place = self.reach(side, time, from, self.fist, down);
         }
         place.lerp(
             hang,
             Track::through([(ARM_RELEASE.0, 0.0), (ARM_RELEASE.1, 1.0)]).at(time),
         )
+    }
+
+    /// Where the swing curve puts the wrist at `time`, from the shoulder, in
+    /// the chest's own frame: out to the side, back and up.
+    fn swing_offset(&self, side: usize, time: f64) -> Vec3 {
+        let out = [1.0, -1.0][side];
+        let keys = WRIST
+            .iter()
+            .map(|(key, [sideways, back, up])| {
+                (
+                    *key,
+                    (self.frame.left * (sideways * out) - self.frame.forward * back + Vec3::Z * up).to_array(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Vec3::from_array(Track::through(keys).at(time))
+    }
+
+    /// A place `amount` of the way from `from` to `to`, as the shoulder at
+    /// `time` sees them: the direction turns along the arc between the two
+    /// while the distance from the shoulder runs from one to the other.
+    ///
+    /// The straight line between two places a hand can be is not a path a
+    /// hand can take. When the two lie on opposite sides of the shoulder the
+    /// line passes within a hand's width of it, and a wrist that close asks
+    /// the elbow for a fold it does not have and leaves the elbow's side
+    /// undefined. Turning about the shoulder while the arm lengthens keeps
+    /// the wrist as far from it as the two ends are.
+    fn reach(&self, side: usize, time: f64, from: Vec3, to: Vec3, amount: f32) -> Vec3 {
+        let shoulder = self.shoulder_at(side, time);
+        let (from, to) = (from - shoulder, to - shoulder);
+        let (from_length, to_length) = (from.length(), to.length());
+        let direction = arc(from.normalize_or_zero(), to.normalize_or_zero(), amount);
+        shoulder + direction * (from_length + (to_length - from_length) * amount)
     }
 
     /// Where the knee is when the ankle is `offset` from the hip joint, both in
@@ -925,8 +1054,20 @@ fn arc(from: Vec3, to: Vec3, amount: f32) -> Vec3 {
     (from * ((1.0 - amount) * angle).sin() + to * (amount * angle).sin()) / sin
 }
 
-/// The backflip as a graph: one node per thing the motion does.
-fn graph(stand: &Stand) -> GraphConfig {    let frame = &stand.frame;
+/// The times the graph samples: every time code the clip plays, one apart.
+fn times() -> Times {
+    Times {
+        start: Some(FIRST),
+        end: Some(LAST),
+        step: Some(1.0),
+    }
+}
+
+/// The nodes that write the motion's trend: the body, and nothing else. The
+/// pose they add up to is what the two solves start from, and what the
+/// contacts are checked against before the graph is composed.
+fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
+    let frame = &stand.frame;
     // The axis the body flips around. A turn about it is the same turn
     // whichever way the body faces, so the same nodes pitch the spine over
     // the crouch, curl it in the air and lean it over the landing.
@@ -984,6 +1125,12 @@ fn graph(stand: &Stand) -> GraphConfig {    let frame = &stand.frame;
             emit: None,
         });
     }
+    nodes
+}
+
+/// The backflip as a graph: one node per thing the motion does.
+fn graph(stand: &Stand) -> GraphConfig {
+    let mut nodes = authored_nodes(stand);
     nodes.push(coarse_body(stand));
     nodes.push(fine_body(stand));
     // The right hand closes into a fist as it comes down to the ground.
@@ -1008,11 +1155,7 @@ fn graph(stand: &Stand) -> GraphConfig {    let frame = &stand.frame;
     }
 
     GraphConfig {
-        times: Times {
-            start: Some(FIRST),
-            end: Some(LAST),
-            step: Some(1.0),
-        },
+        times: times(),
         nodes,
     }
 }
@@ -1082,23 +1225,6 @@ fn body_targets(stand: &Stand, toes: bool) -> Vec<IkTargetConfig> {
         position: AnchorConfig::Path(place),
         weight: Track::through([(FIRST, weight), (LAST, weight)]),
     };
-    // A target the body cannot meet in the air is a target the body bends to
-    // meet. The wrists' curve is where the hand should be once the chest has
-    // turned with the flip, and the arm cannot get there from where the flip
-    // leaves it: the body then meets the target by undoing the flip. In the
-    // air the hand goes with the body instead.
-    let drawn_while_grounded =
-        |joint: &str, place: Track<[f32; 3]>, weight: f32| IkTargetConfig::Position {
-            joint: joint.to_owned(),
-            position: AnchorConfig::Path(place),
-            weight: Track::through([
-                (FIRST, weight),
-                (TOE_OFF + 1.0, 0.0),
-                (TOUCHDOWN - 1.0, 0.0),
-                (TOUCHDOWN, weight),
-                (LAST, weight),
-            ]),
-        };
     let mut targets = Vec::new();
     for side in [LEFT, RIGHT] {
         targets.push(drawn(
@@ -1106,7 +1232,13 @@ fn body_targets(stand: &Stand, toes: bool) -> Vec<IkTargetConfig> {
             every_time(|time| stand.ankle_at(side, time).to_array()),
             END_DRAW,
         ));
-        targets.push(drawn_while_grounded(
+        // The wrist is drawn all the way through, the air included. A target
+        // switched off for the flight and on again at the landing is a hand
+        // that is wherever the body left it when the target comes back, and
+        // a weight that crosses the regularizer's in a frame or two moves
+        // the hand the whole way in one of them. One curve the hand follows
+        // is the motion; the arm bends to it, and the body is not asked to.
+        targets.push(drawn(
             ["LHand", "RHand"][side],
             every_time(|time| stand.wrist_at(side, time).to_array()),
             END_DRAW,
@@ -1176,16 +1308,20 @@ fn body_limits(parameters: &[IkParameterConfig]) -> Vec<IkLimitConfig> {
         .collect()
 }
 
-/// The coarse body: adjacent joints that only detail needs are one rigid unit
-/// each, so the first solve has fewer variables and sets the motion's trend.
+/// The coarse limbs: adjacent joints that only detail needs are one rigid unit
+/// each, so the first solve has fewer variables and decides which way each
+/// limb folds.
 ///
 /// A leg and an arm each keep the joint that carries the limb and the one that
-/// folds it; the foot and the hand are locked to the shin and the forearm. The
-/// six spine joints are three coarse units — the hips with the torso, the chest
-/// with the upper chest, the neck with the head — so only their roots rotate.
-/// The coarse solve draws the limb ends and fold poles with only the bones
-/// constrained; the exact contacts and the toe tip curves belong to the fine
-/// layer.
+/// folds it; the foot and the hand are locked to the shin and the forearm. No
+/// body joint is a parameter here: the hips, spine and head stay where the
+/// nodes put them, so a limb target the coarse solve cannot meet — a wrist
+/// beyond the arm's reach, a fold the hinge will not make — is a target it
+/// misses rather than one the spine leans to. That is the division the two
+/// layers are in: the coarse layer finds the folds, the fine layer meets the
+/// contacts and gives the body only as far as a contact makes it. The coarse
+/// solve draws the limb ends and fold poles with only the bones constrained;
+/// the exact contacts and the toe tip curves belong to the fine layer.
 fn coarse_parameters() -> Vec<IkParameterConfig> {
     let rotation = |joint: &str| IkParameterConfig::Detailed {
         joint: joint.to_owned(),
@@ -1207,9 +1343,6 @@ fn coarse_parameters() -> Vec<IkParameterConfig> {
         parameters.push(chain(&[&knee, &foot]));
         parameters.push(rotation(&arm));
         parameters.push(chain(&[&elbow, &hand]));
-    }
-    for group in [["Hips", "Torso"], ["Chest", "UpChest"], ["Neck", "Head"]] {
-        parameters.push(chain(&group));
     }
     parameters
 }
@@ -1263,27 +1396,30 @@ fn body_node(
     }
 }
 
-/// The coarse solve: fewer degrees of freedom, the motion's trend.
+/// The coarse solve: the limbs, with fewer degrees of freedom. It carries the
+/// same temporal prior as the fine layer so the folds it finds are continuous
+/// across times, not a fresh answer to every frame.
 fn coarse_body(stand: &Stand) -> NodeConfig {
     body_node(
         stand,
         coarse_parameters(),
         body_targets(stand, false),
         false,
-        0.0,
+        COARSE_WARM_WEIGHT,
     )
 }
 
 /// The fine solve: every joint free, the detail. The warm start stays on and
 /// is also a temporal prior: the previous time's delta starts this time's solve
 /// and the loss prefers this time's delta to stay near it. The body joints are
-/// held to the coarse world orientation by targets, so the fine motion refines
-/// the contacts and limbs rather than inventing a new trend.
+/// held to the world orientation the nodes wrote by targets, so the fine motion
+/// refines the contacts and limbs rather than inventing a new trend.
 fn fine_body(stand: &Stand) -> NodeConfig {
     let mut targets = body_targets(stand, true);
-    // The coarse pose is the animation this node reads, so an orientation
-    // target that names the joint itself asks the fine solve to keep the
-    // coarse world orientation of the body while the limbs meet the contacts.
+    // An orientation target that names the joint itself reads the animation
+    // this node is handed, and the coarse layer before it left the body where
+    // the nodes put it. So this asks the fine solve to keep the authored
+    // world orientation of the body while the limbs meet the contacts.
     for joint in ["Hips", "Torso", "Chest", "UpChest", "Neck", "Head"] {
         targets.push(IkTargetConfig::Orientation {
             joint: joint.to_owned(),
