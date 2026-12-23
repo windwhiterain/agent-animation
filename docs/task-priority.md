@@ -208,23 +208,29 @@ hierarchy resolves in milliseconds.)
 "Priorities"). Semantics: a larger number is a higher priority, absent is `0`; rows at one priority
 are one level and one weighted loss; the node then solves level by level from the highest down.
 
-The implementation is the *cascade* form of the same hierarchy, on the coupled interior-point solve
-the node already runs (`ikgeneral.rs`):
+The implementation is the *cascade* form of the same hierarchy — one solve per level — with the
+rows of the levels above held by a null-space projection of every step, on the coupled
+interior-point solve the node already runs (`ikgeneral.rs`):
 
 1. A node whose rows all share a priority is one level — one program, the code path exactly as
    before (verified: the trimmed backflip graph's `layers` output is byte-identical before and
    after the change).
 2. Each level solves the node's program (variables, constraints, strict axis limits with the
-   barrier, augmented-Lagrangian equalities) with **only its own** targets and soft bounds, plus
-   the rows of the levels above **held as equality constraints**:
+   barrier, equality rows) with **only its own** targets and soft bounds, plus
+   the rows of the levels above **held as equality rows**:
    - a position target holds its joint at the world position that level left it at (`Position`
      constraint);
    - an orientation target holds its joint's world linear map as that level left it;
    - a soft bound is *widened* by the violation that level left (`bound + v*`), so the level below
      may sit as far past it as the level above did and no further.
-   The held rows are met to `tolerance` or the solve fails — the augmented Lagrangian (with its
-   multiplier and escalating penalty) is what makes them binding against the levels below, and it
-   is what already makes a contact bind against a soft bound.
+   Those rows are held by projecting the step, not by a penalty (`projected_step`): the step is the
+   minimizer of `½·δᵀ·H·δ + gᵀ·δ` over `J·δ = −c`, in the metric `H`, by the Schur
+   complement — `W = H⁻¹·Jᵀ` (one `H`-solve per row), `S = J·W`, `S·λ = c − J·H⁻¹·g`,
+   `δ = −H⁻¹·g − W·λ`. Rows whose Jacobian is zero — a bone constraint on a joint no variable
+   moves — are left out of `S` (195 of the rings graph's 201 held rows are such), and an `S` that
+   is still rank-deficient is factorized with a small jitter. There is no penalty to escalate and
+   no multiplier to accumulate, so a level keeps its own conditioning rather than the penalty's;
+   the held rows are still met to `tolerance` or the solve fails, checked on the answer.
 3. Each level starts from the pose the level above ended at; the temporal warm start of the next
    sampled time is the hierarchy's final pose.
 4. Each level is solved as the node's one solve is: the regularizer (`regularization`) and the
@@ -233,21 +239,25 @@ the node already runs (`ikgeneral.rs`):
    and leave the rest with no curvature at all — and they choose within what the level's rows
    leave. (Putting them in a level of their own, after all the others, was the first design; it
    left every level's Hessian rank-deficient and the solve diverged on the first real graph.)
-5. The rows held from a level above start at a penalty of `HELD_PENALTY` (1e4) rather than
-   `CONSTRAINT_PENALTY` (10), where a node's own constraints start: a level's own targets can be
-   far from met where the level starts, and a first step that held the rows above at a contact's
-   penalty traded them away — the wrists left the rings by 23 cm on the first sweep.
+5. `HELD_PENALTY` (1e4) is what the merit charges a held row that drifts off, and the merit carries
+   the step's own multipliers (`λᵀ·c + ½·ρ·‖c‖²`): without them the step that fixes a
+   constraint was refused for raising the loss. It is larger than `CONSTRAINT_PENALTY` (10), where
+   a node's own constraints start, because a level's own targets can be far from met where it
+   starts.
 6. Residuals are computed for every target and bound against the pose the hierarchy ended at, so
    `layers` / `run` keep reporting what each row ended at.
 
-**Differences from IPM-HLSP.** The hierarchy is enforced by held equality constraints rather than
-by a null-space projection inside each Newton step: no QR/SVD is added and the existing Cholesky
-solve, barrier, merit and recenter stay as they are; the price is one full solve per level per
-sampled time (K+1 solves). Soft bounds are widened and re-penalised at 1e5 rather than becoming a
-level's slack objective, so a level below can still drift a hair beyond the held bound (the
-amount the weight allows) instead of being pinned exactly. Freezing an orientation target goes
-through the existing `Orientation` constraint, which needs the chain to carry a uniform scale (a
-mirror is fine) — the same requirement orientation constraints already had.
+**Differences from IPM-HLSP.** The hierarchy is a cascade of full solves with the held rows
+projected out of each step, not one hierarchy inside a single Newton loop: each level still runs
+its own barrier, merit and recenter sweeps from the pose the level above ended at, so the cost is
+K+1 solves per sampled time rather than one. The projection is a Schur complement through the
+level's own Cholesky factor rather than a QR of the held rows — zero rows are dropped first and a
+rank-deficient `S` is factorized with a jitter — which keeps the existing Cholesky solve and needs
+no new factorization code. Soft bounds are widened and re-penalised at 1e5 rather than becoming a
+level's slack objective, so a level below can still drift a hair beyond the held bound (the amount
+the weight allows) instead of being pinned exactly. Freezing an orientation target goes through the
+existing `Orientation` constraint, which needs the chain to carry a uniform scale (a mirror is
+fine) — the same requirement orientation constraints already had.
 
 **Measured** (backflip example, trimmed to 118..132, fine layer with body orientation targets at
 priority 2, swing-twist bounds at 1, limb targets at 0): the frame at 128 that previously ended
@@ -263,10 +273,32 @@ end, 12.0 cm at the backward end. Flattened to one priority (same targets and we
 the pull splits: at the forward end the hands come 4.98 / 4.40 cm off their rings and the feet are
 only 6.70 / 6.65 cm short.
 
-**Possible next steps**, if the per-level cost matters:
+**Cost.** Measured in this repository (release build; the same answers, to the tolerance they are
+read at):
 
-- the null-space form of the step (one rank-revealing QR of the held rows per Newton iteration,
-  projected normal equations) instead of a fresh solve per level;
+- `ik_general_rings` over its 82 frames (two levels, 42 variables): **75.9 s → 29.0 s** — the
+  projection against the augmented-Lagrangian cascade;
+- the trimmed backflip priority graph (`118..132`, three levels in the fine node): **54.8 s → 1.7 s**;
+- flattened to one level, for scale: `ik_general_rings` takes 3.7 s.
+
+A sweep with no held rows behind it runs in about a millisecond, so most of what is left is sweeps
+spent at the answer: the KKT test compares a gradient to `tolerance` in mixed units, and a
+position target on a hundred-centimetre arm has curvature of order 1e4 per radian — a gradient of
+1e-2 there is a step of a hundred-millionth of a radian. A scale-free test was tried and reverted:
+gradient over the square root of its own curvature, the largest Newton step, and the change the
+step would make in the loss's rows all took the rings sample from 29 s to 13 s, but moved the
+answers by up to 1.7 cm of foot shortfall. The example's temporal prior (weight 100) outweighs its
+targets (weight 10), so the solution is path-dependent: a looser stop lands on another stationary
+point — the arm settles at exactly 180° from the animation, on the regularizer's cut locus.
+Tightening the new test to 1e-6 returned the old answers at the old cost, so the test was left as
+it is.
+
+**Possible next steps**:
+
+- the hierarchy inside a single Newton loop (IPM-HLSP's form): one Jacobian per sweep, the levels
+  projected in turn, instead of K+1 solves;
 - soft bounds as a level's slack objective (as IPM-HLSP writes them) instead of a widened penalty;
 - a per-level `tolerance` and the promotion/demotion bookkeeping of active inequalities if bounds
-  are to be held exactly across levels.
+  are to be held exactly across levels;
+- a scale-free convergence test, once the weight a hierarchy puts on its temporal prior is not
+  what decides which stationary point a stop lands on.

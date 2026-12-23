@@ -182,14 +182,14 @@ const CONSTRAINT_PENALTY: f64 = 10.0;
 
 const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 
-/// The penalty a level of a hierarchy holds the rows of the levels above at.
+/// The penalty a hierarchy's held rows carry in the merit its levels descend.
 ///
-/// Those rows are met within `tolerance` or the solve fails, and a level's own
-/// targets can be far from met where the level starts — a step that held the
-/// rows above at `CONSTRAINT_PENALTY`, where a contact starts, would trade
-/// them away for those targets. Held where a contact ends up, the first step
-/// leaves the rows above where their level left them and the level's own
-/// targets take what is left.
+/// The rows of the levels above are not held by a penalty — every step is
+/// projected into their null space and meets them exactly to first order —
+/// but by what the line search charges a row that drifts off them. A level's
+/// own targets can be far from met where the level starts, so the charge is
+/// large: at `CONSTRAINT_PENALTY`, where a contact starts, the merit would
+/// trade the rows above away for those targets.
 const HELD_PENALTY: f64 = 1.0e4;
 
 /// A numerical inverse-kinematics node, and a constraint solver.
@@ -252,11 +252,12 @@ const HELD_PENALTY: f64 = 1.0e4;
 /// priorities is solved from the highest one down: each level is the same
 /// program with the rows above held at what they reached — a target's joint
 /// where that level left it, a bound widened by the violation it left — as
-/// equality constraints, and starts from the pose the level above ended at.
-/// A held row is met within `tolerance` or the solve fails, so no level is
-/// paid for with a level above it. Each level is solved as the one solve is:
-/// the regularizer and the temporal prior sit in its loss and choose within
-/// what that level's rows leave.
+/// equality rows whose null space every step is projected into, and starts
+/// from the pose the level above ended at. A held row is met within
+/// `tolerance` or the solve fails, so no level is paid for with a level above
+/// it. Each level is solved as the one solve is: the regularizer and the
+/// temporal prior sit in its loss and choose within what that level's rows
+/// leave.
 ///
 /// Every sampled time is solved as its own program, and writes only components
 /// that changed, besides the bones it puts back. With `warm_start` on, a solve
@@ -842,6 +843,7 @@ impl IkGeneral {
         warm_weight: f32,
         initial: Option<Vec<f64>>,
         penalty: f64,
+        projected: bool,
     ) -> Problem<'a> {
         let mut problem = Problem {
             rig,
@@ -859,6 +861,7 @@ impl IkGeneral {
             warm,
             initial,
             penalty,
+            projected,
         };
         let mut start = 0;
         for parameter in &self.parameters {
@@ -924,12 +927,13 @@ impl IkGeneral {
     /// priority down. Each level is the same program with the rows of the
     /// levels above held: a position target's joint where that level left it,
     /// an orientation target's linear map as it left it, a soft bound widened
-    /// by the violation that level left — each an equality constraint on the
-    /// levels below, at `HELD_PENALTY` since those rows are met within
-    /// `tolerance` or the solve fails — and every level starts where the one
-    /// above ended. A level is solved as the node's one solve is: its own rows
-    /// in the loss, with the regularizer and the temporal prior beside them,
-    /// which choose within what those rows leave.
+    /// by the violation that level left — each an equality row of the levels
+    /// below, held by a null-space projection of the step (`projected_step`)
+    /// rather than by a penalty, so every sweep meets them exactly to first
+    /// order — and every level starts where the one above ended. A level is
+    /// solved as the node's one solve is: its own rows in the loss, with the
+    /// regularizer and the temporal prior beside them, which choose within
+    /// what those rows leave.
     fn solve_at(
         &self,
         rig: &Rig,
@@ -952,6 +956,7 @@ impl IkGeneral {
                 self.warm_weight,
                 None,
                 CONSTRAINT_PENALTY,
+                false,
             );
             let residuals = problem.residuals(&base.local, time)?;
             return Ok(SolveAnswer {
@@ -974,6 +979,7 @@ impl IkGeneral {
                 self.warm_weight,
                 None,
                 CONSTRAINT_PENALTY,
+                false,
             );
             return self.solve(&mut problem, time);
         }
@@ -1009,6 +1015,7 @@ impl IkGeneral {
                 self.warm_weight,
                 initial.clone(),
                 HELD_PENALTY,
+                true,
             );
             let solved = self.solve(&mut program, time)?;
             let world = compose_f64(rig, &solved.local)?;
@@ -1051,6 +1058,7 @@ impl IkGeneral {
             self.warm_weight,
             None,
             CONSTRAINT_PENALTY,
+            false,
         );
         let residuals = report.residuals(&answer.local, time)?;
         Ok(SolveAnswer {
@@ -1105,13 +1113,18 @@ impl IkGeneral {
         } else {
             tolerance / (10.0 * m as f64)
         };
-        let mut mu = (self.barrier as f64).max(floor);
+        let mut mu = if m == 0 {
+            0.0
+        } else {
+            (self.barrier as f64).max(floor)
+        };
         let mut damping = self.damping as f64;
         // The augmented Lagrangian: the equality constraints are carried by
         // multipliers `lambda` beside a penalty `rho`. The multipliers press a
         // contact home as they accumulate, so `rho` stays moderate instead of
         // climbing to infinity and taking the conditioning of the whole system
         // with it — the method of multipliers, MuJoCo's NoSlip primal loop.
+        let projected = problem.projected;
         let mut rho = problem.penalty;
         let mut lambda = vec![0.0; p];
         // The constraint violation when the penalty last rose: the penalty
@@ -1183,18 +1196,20 @@ impl IkGeneral {
             // definite and Cholesky-factorized: no pivoting, no singular saddle
             // system. `gradient` stays the loss gradient, for the KKT check.
             let mut g_total = gradient.clone();
-            for i in 0..n {
-                for j in 0..=i {
-                    let mut entry = normal[i][j];
-                    for k in 0..p {
-                        entry += rho * columns.equality[i][k] * columns.equality[j][k];
+            if !projected {
+                for i in 0..n {
+                    for j in 0..=i {
+                        let mut entry = normal[i][j];
+                        for k in 0..p {
+                            entry += rho * columns.equality[i][k] * columns.equality[j][k];
+                        }
+                        normal[i][j] = entry;
+                        normal[j][i] = entry;
                     }
-                    normal[i][j] = entry;
-                    normal[j][i] = entry;
-                }
-                for k in 0..p {
-                    g_total[i] +=
-                        columns.equality[i][k] * (lambda[k] + rho * evaluation.equality[k]);
+                    for k in 0..p {
+                        g_total[i] +=
+                            columns.equality[i][k] * (lambda[k] + rho * evaluation.equality[k]);
+                    }
                 }
             }
             for i in 0..n {
@@ -1205,10 +1220,27 @@ impl IkGeneral {
                 damping = (damping * 10.0).min(1.0e6);
                 continue;
             };
-            let neg_gradient: Vec<f64> = g_total.iter().map(|value| -value).collect();
-            let Some(step) = cholesky_solve(&h_factor, &neg_gradient) else {
-                damping = (damping * 10.0).min(1.0e6);
-                continue;
+            let step = if projected && p > 0 {
+                let Some((step, projected_lambda)) = projected_step(
+                    &h_factor,
+                    &gradient,
+                    &columns.equality,
+                    &evaluation.equality,
+                    n,
+                    p,
+                ) else {
+                    damping = (damping * 10.0).min(1.0e6);
+                    continue;
+                };
+                lambda = projected_lambda;
+                step
+            } else {
+                let neg_gradient: Vec<f64> = g_total.iter().map(|value| -value).collect();
+                let Some(step) = cholesky_solve(&h_factor, &neg_gradient) else {
+                    damping = (damping * 10.0).min(1.0e6);
+                    continue;
+                };
+                step
             };
             if !step.iter().all(|value| value.is_finite()) {
                 damping = (damping * 10.0).min(1.0e6);
@@ -1246,8 +1278,10 @@ impl IkGeneral {
                 // The multiplier update, read on the point the step landed on:
                 // λ⁺ = λ + ρ·c(x_new). This is what presses a contact home
                 // without the penalty having to climb.
-                for k in 0..p {
-                    lambda[k] += rho * evaluation.equality[k];
+                if !projected {
+                    for k in 0..p {
+                        lambda[k] += rho * evaluation.equality[k];
+                    }
                 }
                 if taken >= 1.0 {
                     damping = (damping / 3.0).max(self.damping as f64);
@@ -1294,7 +1328,7 @@ impl IkGeneral {
             // to a quarter of what it was, raise the penalty a decade. The
             // multipliers do the pressing; this keeps them from crawling.
             let eq_now = constraint_error(&solved.equality);
-            if p > 0 && eq_now > tolerance && eq_now > 0.25 * eq_at_rho {
+            if !projected && p > 0 && eq_now > tolerance && eq_now > 0.25 * eq_at_rho {
                 rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
             }
             eq_at_rho = eq_now;
@@ -1323,11 +1357,14 @@ impl IkGeneral {
                 if !constrained {
                     break;
                 }
-                if mu > floor {
+                if m > 0 && mu > floor {
                     mu = (mu / 10.0).max(floor);
                     stalled = 0;
-                } else if rho < CONTACT_WEIGHT_CEILING {
+                } else if !projected && rho < CONTACT_WEIGHT_CEILING {
                     rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
+                    stalled = 0;
+                } else if projected && damping < 1.0e6 {
+                    damping = (damping * 10.0).min(1.0e6);
                     stalled = 0;
                 } else {
                     break;
@@ -1635,6 +1672,13 @@ struct Problem<'a> {
     /// the levels above at a penalty of its own, because those rows are met
     /// within `tolerance` or the solve fails.
     penalty: f64,
+    /// Whether the equality rows are held by a null-space projection of every
+    /// step rather than by an augmented Lagrangian: the step solves
+    /// `H·δ + g + Jᵀ·λ = 0`, `J·δ = −c` exactly, so the rows are met to first
+    /// order by each sweep, with no penalty to escalate and no multiplier to
+    /// accumulate. A hierarchy's levels are projected; a node's one solve is
+    /// not.
+    projected: bool,
 }
 
 /// The program's rows at a point, and the poses they come from.
@@ -2256,6 +2300,86 @@ fn merit(
         .map(|(&row, &multiplier)| multiplier * row + 0.5 * rho * row * row)
         .sum::<f64>();
     loss + barrier + soft + constraints
+}
+
+/// The Gauss–Newton step with the equality rows held exactly: the minimizer
+/// of `½·δᵀ·H·δ + gᵀ·δ` over the directions that keep `J·δ = −c`, in the
+/// metric `H` — the null-space projection of the step, by the Schur
+/// complement.
+///
+/// With `W = H⁻¹·Jᵀ` (one `H`-solve per row) and `S = J·W`, the multipliers
+/// of the rows are `S·λ = c − J·H⁻¹·g` and the step is
+/// `δ = −H⁻¹·g − W·λ`. No penalty, no climbing `ρ`: the rows are met
+/// to first order by the step itself. Rows whose Jacobian is zero (a
+/// constraint on a joint no variable moves) are left out of `S`, which keeps
+/// it the size of the rows that act; a `S` that is still rank-deficient is
+/// factorized with a small jitter, so a redundant row costs a hair of
+/// constraint error instead of a singular solve.
+fn projected_step(
+    h: &[Vec<f64>],
+    gradient: &[f64],
+    equality: &[Vec<f64>],
+    residual: &[f64],
+    n: usize,
+    p: usize,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let u = cholesky_solve(h, gradient)?;
+    let rows: Vec<Vec<f64>> = (0..p)
+        .map(|k| (0..n).map(|i| equality[i][k]).collect())
+        .collect();
+    let kept: Vec<usize> = (0..p)
+        .filter(|&k| squared_norm(&rows[k]) > 1.0e-18)
+        .collect();
+    let mut lambda = vec![0.0; p];
+    if kept.is_empty() {
+        return Some((u.iter().map(|value| -value).collect(), lambda));
+    }
+    let q = kept.len();
+    let mut w: Vec<Vec<f64>> = Vec::with_capacity(q);
+    for &k in &kept {
+        w.push(cholesky_solve(h, &rows[k])?);
+    }
+    let mut s = vec![vec![0.0; q]; q];
+    let mut rhs = vec![0.0; q];
+    for (a, &ka) in kept.iter().enumerate() {
+        rhs[a] = residual[ka] - dot(&rows[ka], &u);
+        for (b, wb) in w.iter().enumerate() {
+            s[a][b] = dot(&rows[ka], wb);
+        }
+    }
+    let scale = (0..q)
+        .map(|a| s[a][a].abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let mut factor = None;
+    for attempt in 0..10 {
+        let mut trial = s.clone();
+        if attempt > 0 {
+            let eps = scale * 10.0_f64.powi(-11 + attempt as i32);
+            for a in 0..q {
+                trial[a][a] += eps;
+            }
+        }
+        if let Some(factorized) = cholesky(&trial) {
+            factor = Some(factorized);
+            break;
+        }
+    }
+    let factor = factor?;
+    let solution = cholesky_solve(&factor, &rhs)?;
+    for (a, &k) in kept.iter().enumerate() {
+        lambda[k] = solution[a];
+    }
+    let step: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut value = -u[i];
+            for (a, wk) in w.iter().enumerate() {
+                value -= wk[i] * solution[a];
+            }
+            value
+        })
+        .collect();
+    Some((step, lambda))
 }
 
 /// Cholesky factorization of a symmetric positive-definite matrix: the lower

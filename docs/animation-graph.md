@@ -117,8 +117,10 @@ solved as one program, exactly as described above. A node that sets priorities h
   node's constraints and strict limits — and ends at a pose.
 - The level below is the same program with the rows above **held** at what they reached: a position
   target's joint where that level left it, an orientation target's linear map as it left it, each
-  an equality constraint the solve meets within `tolerance` or fails on; and a soft bound widened
-  by the violation that level left, so the level below may sit as far past it but no further.
+  an equality row that every step of the level is projected into the null space of (so the row
+  stays put to first order and the level takes what is left of the null space for its own rows);
+  and a soft bound widened by the violation that level left, so the level below may sit as far past
+  it but no further.
 - Every level starts at the pose the level above ended at.
 
 So a target is never paid for with a higher one. A row at a higher priority is met first and kept;
@@ -129,11 +131,13 @@ swing-twist bounds at 1 and the limb targets at 0, the frame at 128 that ended 1
 authored hips keeps the body's orientation targets to 0.0000 rad and the bounds within 0.017 rad,
 and reports the limbs short instead — the toe tip 9.4 cm, the knee 7.3 cm, the foot 5.3 cm.
 
-Each level is solved the way the one solve is: the regularizer and the temporal prior sit in
-it, choosing within what that level's rows leave. The rows held from the levels above are met
-within `tolerance` or the solve fails, and their penalty starts where a contact ends up rather
-than where it starts (`HELD_PENALTY`): a level's own targets can be far from met when it starts,
-and a first step that held the rows above at a contact's penalty would trade them away.
+Each level is solved the way the one solve is: the regularizer and the temporal prior sit in it,
+choosing within what that level's rows leave. The rows held from the levels above are held by
+projection, not by a penalty (`projected_step`): the step each sweep takes is the Gauss–Newton
+step with `J·δ = −c` met exactly, taken in the metric `H` by the Schur complement of the level's
+own Cholesky solve, so the rows stay where their level left them to first order on every sweep
+— and `HELD_PENALTY` is only what the line search's merit charges a row that drifts off. The held
+rows are still met within `tolerance` or the solve fails.
 
 `crates/agent-animation-graph/examples/ik_general_rings.rs` is the case where the levels are the
 whole point: a character hanging by both hands from two rings, swinging its feet fore and aft. The
@@ -145,7 +149,10 @@ backward end 12.0 cm. At one priority the same pull splits: the hands come 5 cm 
 the feet are only 6.7 cm short.
 
 Cost: a level is one solve, so a graph with K priorities is solved K+1 times at each sampled time.
-Two or three levels are what this is meant for.
+With the rows above held by projection a level is not fighting a penalty that climbs: measured on
+the two examples, `ik_general_rings` over its 82 frames went from 76 s to 29 s and the trimmed
+backflip priority graph (118..132, three levels) from 55 s to 1.7 s, with the answers unchanged to
+the tolerance they are read at. Two or three levels are what this is meant for.
 
 `docs/task-priority.md` is the reading behind this section: the papers (lexicographic goal
 programming, null-space task priority, cascaded QP, the interior-point form IPM-HLSP), the
@@ -324,8 +331,11 @@ its multiplier rather than by a penalty climbing to infinity. `ρ` starts at 10 
 only while a violation has not fallen to a quarter of what it was. `μ` is lowered a decade every
 third sweep — and again when three sweeps stop paying — towards `tolerance / 10m`, where `m` is
 how many limit rows there are (`m·μ` bounds how far the answer can be from the constrained
-optimum). `iterations` bounds the number of sweeps, `barrier` is where `μ` starts, `tolerance` is
-how far a constraint may be from met (and the soft loss's residual when there is no constraint),
+optimum). With no strict limit rows there is no barrier at all: `μ` is zero from the first sweep,
+and the sweeps that stop paying go on to the penalty and then to the stop instead of decaying a
+`μ` whose floor is zero. `iterations` bounds the number of sweeps, `barrier` is where `μ` starts,
+`tolerance` is how far a constraint may be from met (and the soft loss's residual when there is no
+constraint),
 and `damping` regularizes the normal matrix, raised tenfold when a step is refused and lowered
 after a full one. The solve stops when the KKT residual — the gradient with `J_cᵀ·λ` in it, the
 constraint rows, the limit violation and `m·μ` — is within `tolerance` on two sweeps running, when
