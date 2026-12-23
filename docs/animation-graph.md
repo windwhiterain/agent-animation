@@ -129,10 +129,20 @@ swing-twist bounds at 1 and the limb targets at 0, the frame at 128 that ended 1
 authored hips keeps the body's orientation targets to 0.0000 rad and the bounds within 0.017 rad,
 and reports the limbs short instead — the toe tip 9.4 cm, the knee 7.3 cm, the foot 5.3 cm.
 
-The regularizer and the temporal prior are the last level: they only choose among the answers the
-hierarchy leaves equally good, and move nothing the levels above hold. Without priorities they are
-in the one loss, as the weight section describes; with them they are a level of their own at the
-end.
+Each level is solved the way the one solve is: the regularizer and the temporal prior sit in
+it, choosing within what that level's rows leave. The rows held from the levels above are met
+within `tolerance` or the solve fails, and their penalty starts where a contact ends up rather
+than where it starts (`HELD_PENALTY`): a level's own targets can be far from met when it starts,
+and a first step that held the rows above at a contact's penalty would trade them away.
+
+`crates/agent-animation-graph/examples/ik_general_rings.rs` is the case where the levels are the
+whole point: a character hanging by both hands from two rings, swinging its feet fore and aft. The
+hands on the rings are the level above, the swing the level below. The swing is met straight down
+and asks more than the body can reach towards its ends — a wrist on a ring, the arm, the torso,
+the leg is a chain of fixed length — and there the feet fall short while the hands stay on the
+rings: at the forward end the hands are 0.005 cm off their rings and the feet 9.9 cm short, the
+backward end 12.0 cm. At one priority the same pull splits: the hands come 5 cm off the rings and
+the feet are only 6.7 cm short.
 
 Cost: a level is one solve, so a graph with K priorities is solved K+1 times at each sampled time.
 Two or three levels are what this is meant for.

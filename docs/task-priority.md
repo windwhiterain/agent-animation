@@ -125,9 +125,10 @@ null( [ J_k ; A_active ] )  —  the same stack over every level above.
 Two loose ends the hierarchy leaves:
 
 - **the null space of all levels**: the levels leave a manifold of minimizers, and nothing in the
-  cascade picks among them. A regularizer (and a temporal prior) does — and so it is put **after**
-  all levels, not inside each level's loss, or it would compete with the rows it is only supposed
-  to break ties between.
+  cascade picks among them. A regularizer (and a temporal prior) does; how it is carried is a
+  numerical question as much as a semantic one — a level's loss needs some curvature on every
+  variable it may move, or its Gauss–Newton Hessian is singular — so in this repository it sits in
+  every level's loss (see "What this repository implements").
 - **rendering the optimum exact**: in floating point the higher levels' optimum has to be stored as
   a tolerance, not as a bit pattern; rows already within tolerance are dropped from the stack so
   they do not pin noise.
@@ -226,11 +227,17 @@ the node already runs (`ikgeneral.rs`):
    is what already makes a contact bind against a soft bound.
 3. Each level starts from the pose the level above ended at; the temporal warm start of the next
    sampled time is the hierarchy's final pose.
-4. The regularizer (`regularization`) and the temporal prior (`warm_weight`) are a **last level** of
-   their own when a hierarchy exists. They choose among the answers the hierarchy leaves equally
-   good and move nothing above (a prior inside level 1 would trade the body pose against smoothness
-   again — the thing the hierarchy is meant to prevent).
-5. Residuals are computed for every target and bound against the pose the hierarchy ended at, so
+4. Each level is solved as the node's one solve is: the regularizer (`regularization`) and the
+   temporal prior (`warm_weight`) sit in its loss beside that level's own rows. They are also what
+   keeps the level's Gauss–Newton Hessian well posed — a level may touch a dozen of the variables
+   and leave the rest with no curvature at all — and they choose within what the level's rows
+   leave. (Putting them in a level of their own, after all the others, was the first design; it
+   left every level's Hessian rank-deficient and the solve diverged on the first real graph.)
+5. The rows held from a level above start at a penalty of `HELD_PENALTY` (1e4) rather than
+   `CONSTRAINT_PENALTY` (10), where a node's own constraints start: a level's own targets can be
+   far from met where the level starts, and a first step that held the rows above at a contact's
+   penalty traded them away — the wrists left the rings by 23 cm on the first sweep.
+6. Residuals are computed for every target and bound against the pose the hierarchy ended at, so
    `layers` / `run` keep reporting what each row ended at.
 
 **Differences from IPM-HLSP.** The hierarchy is enforced by held equality constraints rather than
@@ -247,6 +254,14 @@ priority 2, swing-twist bounds at 1, limb targets at 0): the frame at 128 that p
 `orientation target Hips 1.1421 rad` now has the body's orientation targets at 0.0000 rad and the
 bounds within 0.017 rad, and reports the limbs short instead — toe tip 9.40 cm, knee 7.30 cm, foot
 5.28 cm (`LTip`, `LKnee`, `LFoot`).
+
+**Measured** (`ik_general_rings`: a character hanging by both hands from two rings, swinging its
+feet fore and aft; hands at priority 1 with the swing-twist bounds, the ankles at 0): the hands
+stay on the rings to 0.011 cm over the whole clip and the constraints to 0.0000 cm; the ankles are
+met straight down and fall short towards the ends of the `±50` cm swing — 9.9 cm at the forward
+end, 12.0 cm at the backward end. Flattened to one priority (same targets and weights, all at 0)
+the pull splits: at the forward end the hands come 4.98 / 4.40 cm off their rings and the feet are
+only 6.70 / 6.65 cm short.
 
 **Possible next steps**, if the per-level cost matters:
 

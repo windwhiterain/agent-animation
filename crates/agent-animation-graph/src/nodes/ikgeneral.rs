@@ -182,6 +182,16 @@ const CONSTRAINT_PENALTY: f64 = 10.0;
 
 const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 
+/// The penalty a level of a hierarchy holds the rows of the levels above at.
+///
+/// Those rows are met within `tolerance` or the solve fails, and a level's own
+/// targets can be far from met where the level starts — a step that held the
+/// rows above at `CONSTRAINT_PENALTY`, where a contact starts, would trade
+/// them away for those targets. Held where a contact ends up, the first step
+/// leaves the rows above where their level left them and the level's own
+/// targets take what is left.
+const HELD_PENALTY: f64 = 1.0e4;
+
 /// A numerical inverse-kinematics node, and a constraint solver.
 ///
 /// The program is a constrained least squares over the configured components
@@ -244,9 +254,9 @@ const CONTACT_WEIGHT_CEILING: f64 = 1.0e8;
 /// where that level left it, a bound widened by the violation it left — as
 /// equality constraints, and starts from the pose the level above ended at.
 /// A held row is met within `tolerance` or the solve fails, so no level is
-/// paid for with a level above it. The regularizer and the temporal prior are
-/// the last level: they choose among the answers the hierarchy leaves equally
-/// good and move nothing a level above holds.
+/// paid for with a level above it. Each level is solved as the one solve is:
+/// the regularizer and the temporal prior sit in its loss and choose within
+/// what that level's rows leave.
 ///
 /// Every sampled time is solved as its own program, and writes only components
 /// that changed, besides the bones it puts back. With `warm_start` on, a solve
@@ -831,6 +841,7 @@ impl IkGeneral {
         regularization: f32,
         warm_weight: f32,
         initial: Option<Vec<f64>>,
+        penalty: f64,
     ) -> Problem<'a> {
         let mut problem = Problem {
             rig,
@@ -847,6 +858,7 @@ impl IkGeneral {
             warm_weight,
             warm,
             initial,
+            penalty,
         };
         let mut start = 0;
         for parameter in &self.parameters {
@@ -913,11 +925,11 @@ impl IkGeneral {
     /// levels above held: a position target's joint where that level left it,
     /// an orientation target's linear map as it left it, a soft bound widened
     /// by the violation that level left — each an equality constraint on the
-    /// levels below — and every level starts where the one above ended. A row
-    /// held that way is met within `tolerance` or the solve fails, so no level
-    /// is paid for with a level above it. The regularizer and the temporal
-    /// prior are the last level: they choose among the answers the hierarchy
-    /// leaves equally good, and move nothing the levels above hold.
+    /// levels below, at `HELD_PENALTY` since those rows are met within
+    /// `tolerance` or the solve fails — and every level starts where the one
+    /// above ended. A level is solved as the node's one solve is: its own rows
+    /// in the loss, with the regularizer and the temporal prior beside them,
+    /// which choose within what those rows leave.
     fn solve_at(
         &self,
         rig: &Rig,
@@ -939,6 +951,7 @@ impl IkGeneral {
                 self.regularization,
                 self.warm_weight,
                 None,
+                CONSTRAINT_PENALTY,
             );
             let residuals = problem.residuals(&base.local, time)?;
             return Ok(SolveAnswer {
@@ -960,6 +973,7 @@ impl IkGeneral {
                 self.regularization,
                 self.warm_weight,
                 None,
+                CONSTRAINT_PENALTY,
             );
             return self.solve(&mut problem, time);
         }
@@ -991,9 +1005,10 @@ impl IkGeneral {
                 held.clone(),
                 program_soft,
                 warm,
-                0.0,
-                0.0,
+                self.regularization,
+                self.warm_weight,
                 initial.clone(),
+                HELD_PENALTY,
             );
             let solved = self.solve(&mut program, time)?;
             let world = compose_f64(rig, &solved.local)?;
@@ -1022,21 +1037,7 @@ impl IkGeneral {
             initial = Some(solved.delta.clone());
             answer = Some(solved);
         }
-        let mut answer = answer.expect("a hierarchy has a level");
-        if self.regularization > 0.0 || (self.warm_weight > 0.0 && warm.is_some()) {
-            let mut program = self.program(
-                rig,
-                base,
-                Vec::new(),
-                held,
-                loosed,
-                warm,
-                self.regularization,
-                self.warm_weight,
-                initial,
-            );
-            answer = self.solve(&mut program, time)?;
-        }
+        let answer = answer.expect("a hierarchy has a level");
         // Every target's residual and every bound's, against the pose the whole
         // hierarchy ended at.
         let report = self.program(
@@ -1049,6 +1050,7 @@ impl IkGeneral {
             self.regularization,
             self.warm_weight,
             None,
+            CONSTRAINT_PENALTY,
         );
         let residuals = report.residuals(&answer.local, time)?;
         Ok(SolveAnswer {
@@ -1110,7 +1112,7 @@ impl IkGeneral {
         // contact home as they accumulate, so `rho` stays moderate instead of
         // climbing to infinity and taking the conditioning of the whole system
         // with it — the method of multipliers, MuJoCo's NoSlip primal loop.
-        let mut rho = CONSTRAINT_PENALTY;
+        let mut rho = problem.penalty;
         let mut lambda = vec![0.0; p];
         // The constraint violation when the penalty last rose: the penalty
         // climbs again whenever the violation has not fallen to a quarter of
@@ -1628,6 +1630,11 @@ struct Problem<'a> {
     /// variables relative to this base. `None` for the first level, which
     /// starts where `warm` says.
     initial: Option<Vec<f64>>,
+    /// The penalty the equality constraints start at. A node's own constraints
+    /// start at `CONSTRAINT_PENALTY`; a level of a hierarchy holds the rows of
+    /// the levels above at a penalty of its own, because those rows are met
+    /// within `tolerance` or the solve fails.
+    penalty: f64,
 }
 
 /// The program's rows at a point, and the poses they come from.
