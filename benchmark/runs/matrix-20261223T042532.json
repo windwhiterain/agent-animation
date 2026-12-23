@@ -1,0 +1,44 @@
+{
+  "run_id": "20261223T042532",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261223T042532/step-5/backflip",
+      "status": "complete",
+      "started_at": "2026-12-23T04:25:32.906516+00:00",
+      "authoring_container": {
+        "remote": "whiting_main",
+        "replace_existing": true,
+        "original_runner": "/home/whting/.gongga/payload/55fd5abc83e5a289/gongga-runner runner",
+        "host": "whting@192.168.1.3",
+        "identity": "C:/Users/17124/.ssh/id_ed25519",
+        "wrapper": "/home/whting/bench-runners/bench-20261223t042532-step-5-backflip",
+        "host_runner_swap": true,
+        "runner_path": "/home/whting/.gongga/payload/55fd5abc83e5a289/gongga-runner",
+        "runner_bin": "/home/whting/bench-runners/runner-bin/bench-20261223t042532-step-5-backflip",
+        "container": "bench-20261223t042532-step-5-backflip",
+        "machine": "whiting_main",
+        "base": "/home/whting/animation-benchmark-src/agent-animation",
+        "root": "/home/whting/animation-benchmark-isolated/20261223T042532/step-5/backflip",
+        "workspace": "/home/whting/animation-benchmark-isolated/20261223T042532/step-5/backflip/workspace",
+        "source": "/home/whting/animation-benchmark-isolated/20261223T042532/step-5/backflip/source",
+        "source_relative": "benchmark/models/step-5/topics/backflip/source",
+        "session_cwd": "remote://whiting_main//workspace"
+      },
+      "authoring_finished_at": "2026-12-23T04:33:40.937100+00:00",
+      "benchmark_command": [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "whiting_main",
+        "bash",
+        "-s"
+      ],
+      "benchmark_exit": 0,
+      "log": "C:\\resource\\agent-animation\\benchmark\\runs\\matrix-20261223T042532-step-5-backflip.log",
+      "video": "C:\\resource\\agent-animation\\benchmark\\models\\step-5\\topics\\backflip\\video\\animation.mp4",
+      "finished_at": "2026-12-23T04:35:23.967851+00:00"
+    }
+  ]
+}

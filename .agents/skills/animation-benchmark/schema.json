@@ -1,0 +1,76 @@
+{
+  "functions": {
+    "plan": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        }
+      },
+      "harness_control": false
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        }
+      },
+      "harness_control": false
+    },
+    "start": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "keep_sessions": {
+          "type": "boolean"
+        }
+      },
+      "harness_control": true
+    },
+    "logs": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "integer"
+        }
+      },
+      "harness_control": false
+    },
+    "stop": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "harness_control": true
+    },
+    "verify": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        }
+      },
+      "harness_control": false
+    }
+  }
+}

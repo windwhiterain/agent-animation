@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "workspace": ".",
+  "models": [
+    { "id": "current-system", "display_name": "Current system" },
+    { "id": "step-5", "display_name": "StepFun Step 5", "model": "stepfun-plan/step-5", "thinking": "high" },
+    { "id": "MiniMax-M4", "display_name": "MiniMax M4 (minimax-cn-plan/MiniMax-M4, session: corruption)", "model": "minimax-cn-plan/MiniMax-M4", "thinking": "high" },
+    { "id": "legacy-import", "display_name": "Legacy .dev imports (archival, not a benchmark score)" }
+  ],
+  "topics": [
+    {
+      "id": "squat-pick",
+      "title": "Squat and pick",
+      "prompt": "Squat down, reach to the ground, close the hand as if picking something up, then stand back up while keeping both feet planted.",
+      "asset": "examples/HumanFemale.walk.usdc"
+    },
+    {
+      "id": "backflip",
+      "title": "Backflip landing",
+      "prompt": "Perform a backflip and land in a controlled three-point squat, then stand back up.",
+      "asset": "examples/HumanFemale.walk.usdc"
+    }
+  ],
+  "render": {
+    "width": 960,
+    "height": 720,
+    "yaw": 0.65,
+    "pitch": 0.25
+  },
+  "harness": {
+    "workspace": "remote://whiting_main//home/whting/animation-benchmark-src/agent-animation",
+    "session_prefix": "agent-animation/benchmark/matrix",
+    "executor": "docker",
+    "timeout_seconds": 1800,
+    "authoring_isolation": {
+      "enabled": true,
+      "root": "/home/whting/animation-benchmark-isolated",
+      "wrapper_root": "/home/whting/bench-runners",
+      "runner_payload": "/home/whting/.gongga/payload/55fd5abc83e5a289",
+      "image": "animation-benchmark:2026-12-22",
+      "identity": "C:/Users/17124/.ssh/id_ed25519",
+      "host": "whting@192.168.1.3",
+      "remove": [
+        "crates/agent-animation-graph/examples",
+        "DESIGN.md",
+        "README.md",
+        "docs/animation-graph.md",
+        "docs/agent-editing.md"
+      ]
+    }
+  }
+}

@@ -2,3 +2,8 @@
 .dev/
 /examples/HumanFemale.walk.usdc
 /examples/HumanFemale.squat_pick.usdc
+/benchmark/.staging/
+/benchmark/runs/*/
+/benchmark/**/video/*.mp4
+/.agents/skills/*/.venv/
+**/__pycache__/

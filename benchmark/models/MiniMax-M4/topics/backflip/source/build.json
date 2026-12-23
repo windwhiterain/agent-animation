@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "description": "Session-corruption backflip, authored by ik_general_backflip.rs and exported as backflip_limbs_coarse.json.",
+  "command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "{workspace}/Cargo.toml",
+    "-p",
+    "agent-animation-tool",
+    "--",
+    "run",
+    "{asset}",
+    "--graph",
+    "{source}/graph.json",
+    "--out",
+    "{work}/animation.usdc"
+  ]
+}

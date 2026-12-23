@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "description": "Legacy squat graph imported from .dev/ik_general_squat.json.",
+  "command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "{workspace}/Cargo.toml",
+    "-p",
+    "agent-animation-tool",
+    "--",
+    "run",
+    "{asset}",
+    "--graph",
+    "{source}/graph.json",
+    "--out",
+    "{work}/animation.usdc"
+  ]
+}

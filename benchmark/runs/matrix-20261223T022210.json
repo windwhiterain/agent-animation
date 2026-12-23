@@ -1,0 +1,28 @@
+{
+  "run_id": "20261223T022210",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261223T022210/step-5/backflip",
+      "status": "failed",
+      "started_at": "2026-12-23T02:22:10.980548+00:00",
+      "authoring_container": {
+        "remote": "bench-20261223t022210-step-5-backflip",
+        "host": "whting@192.168.1.3",
+        "identity": "C:/Users/17124/.ssh/id_ed25519",
+        "wrapper": "/home/whting/bench-runners/bench-20261223t022210-step-5-backflip",
+        "container": "bench-20261223t022210-step-5-backflip",
+        "machine": "whiting_main",
+        "base": "/home/whting/animation-benchmark-src/agent-animation",
+        "root": "/home/whting/animation-benchmark-isolated/20261223T022210/step-5/backflip",
+        "workspace": "/home/whting/animation-benchmark-isolated/20261223T022210/step-5/backflip/workspace",
+        "source": "/home/whting/animation-benchmark-isolated/20261223T022210/step-5/backflip/source",
+        "source_relative": "benchmark/models/step-5/topics/backflip/source",
+        "session_cwd": "remote://bench-20261223t022210-step-5-backflip//workspace"
+      },
+      "error": "remote \"bench-20261223t022210-step-5-backflip\" did not answer about /workspace",
+      "finished_at": "2026-12-23T02:22:12.905993+00:00"
+    }
+  ]
+}

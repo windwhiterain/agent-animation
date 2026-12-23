@@ -72,6 +72,21 @@ USD is a file format here, not an evaluator. Import reads each array at the time
 
 The host is single-threaded because the OpenUSD `Stage` is `Rc`-backed. The GPU pipeline supports classic linear skinning with 4, 8 or 16 influences per vertex (one pipeline per tier, chosen per mesh) and 256 joints per skeleton. Dual-quaternion skinning is rejected with a diagnostic; a mesh with more than 16 influences keeps the 16 heaviest, renormalised, with a diagnostic.
 
+## Animation benchmark
+
+Each model's answer to each topic has a fixed home: model-authored source in
+`benchmark/models/<model>/topics/<topic>/source/`, and the latest successful
+render in the adjacent `video/animation.mp4`. `benchmark/index.html` is the
+generated review gallery; `python scripts/animation_benchmark.py latest` prints
+the absolute video paths. See [benchmark/README.md](benchmark/README.md) for the
+source contract, rendering workflow and import command.
+
+```powershell
+python scripts/animation_benchmark.py new --model current-system --topic squat-pick
+python scripts/animation_benchmark.py run --model current-system --topic squat-pick
+python scripts/animation_benchmark.py latest
+```
+
 ## Reference
 
 The project depends on `openusd` (patched to `../Rusd/vendor/openusd`) and `openusd-schemas`. It no longer depends on the `rusd-*` crates; `C:/resource/Rusd` is kept as a reference implementation only. `DESIGN.md` records the architecture, the decisions behind it, and the measured results.

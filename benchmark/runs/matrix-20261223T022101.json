@@ -1,0 +1,14 @@
+{
+  "run_id": "20261223T022101",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261223T022101/step-5/backflip",
+      "status": "failed",
+      "started_at": "2026-12-23T02:21:01.246914+00:00",
+      "error": "[Errno 13] Permission denied: 'C:\\\\Users\\\\17124\\\\.agents\\\\.remotes-_kasosax.toml'",
+      "finished_at": "2026-12-23T02:21:01.763114+00:00"
+    }
+  ]
+}

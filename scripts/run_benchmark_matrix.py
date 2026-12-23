@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Run the model x topic benchmark matrix through gongga sessions.
+
+A model session only authors source. After it becomes idle, this runner invokes
+animation_benchmark.py with the Docker executor and records the matrix outcome.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+from urllib.parse import urlparse
+
+from animation_benchmark import Benchmark, BenchmarkError, write_json
+import isolated_authoring
+
+
+def gongga_client():
+    home = Path(os.environ.get("GONGGA_HOME", str(Path.home() / ".gongga")))
+    library = home / "ship" / "skills" / "harness-python"
+    if not (library / "gongga.py").is_file():
+        raise BenchmarkError(f"gongga Python client not found under {library}")
+    sys.path.insert(0, str(library))
+    import gongga
+    return gongga
+
+
+def session_rows(server, prefix: str) -> list[dict]:
+    reply = server.ls_session(path=prefix)
+    reply.raise_for_status()
+    return json.loads(reply.message)
+
+
+def remote_parts(workspace: str) -> tuple[str | None, str]:
+    if workspace.startswith("remote://"):
+        parsed = urlparse(workspace)
+        if not parsed.netloc or not parsed.path:
+            raise BenchmarkError(f"invalid remote workspace: {workspace}")
+        return parsed.netloc, "/" + parsed.path.lstrip("/")
+    return None, workspace
+
+
+def benchmark_command(benchmark: Benchmark, model: str, topic: str) -> tuple[list[str], str, str | None]:
+    harness = benchmark.config.get("harness", {})
+    workspace = harness.get("workspace", str(benchmark.workspace))
+    machine, path = remote_parts(workspace)
+    executor = harness.get("executor", "host")
+    arguments = [
+        sys.executable if not machine else "python3",
+        "scripts/animation_benchmark.py",
+    ]
+    if executor != "host":
+        arguments.extend(["--executor", executor])
+    arguments.extend(["run", "--model", model, "--topic", topic])
+    cwd = Path(path) if not machine else None
+    if machine:
+        script = "cd " + shlex.quote(path) + " && " + shlex.join(arguments) + "\n"
+        return ["ssh", "-o", "BatchMode=yes", machine, "bash", "-s"], "", script
+    return arguments, str(cwd), None
+
+
+def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str) -> str:
+    source = Path("benchmark") / "models" / model / "topics" / topic / "source"
+    asset = benchmark.topics[topic]["asset"]
+    values = {
+        "model": model,
+        "topic": topic,
+        "task": benchmark.topics[topic]["prompt"],
+        "source": source.as_posix(),
+        "asset": asset,
+        "workspace": str(benchmark.workspace),
+        "work": "{work}",
+        "video": "{video}",
+        "root": "{root}",
+        "run": "{run}",
+    }
+    result = template
+    for key, value in values.items():
+        result = result.replace("{" + key + "}", value)
+    return result
+
+
+def plan(benchmark: Benchmark, model: str | None, topic: str | None) -> list[tuple[str, str]]:
+    pairs = []
+    for model_id, entry in benchmark.models.items():
+        if model and model_id != model:
+            continue
+        if not entry.get("model"):
+            continue
+        for topic_id in benchmark.topics:
+            if topic and topic_id != topic:
+                continue
+            pairs.append((model_id, topic_id))
+    if not pairs:
+        raise BenchmarkError("no runnable model/topic pairs; add a provider/model to the model registry")
+    return pairs
+
+
+def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str,
+             run_id: str, timeout: int, keep_session: bool) -> dict:
+    harness = benchmark.config.get("harness", {})
+    model_config = benchmark.models[model]
+    workspace = harness.get("workspace", str(benchmark.workspace))
+    prefix = harness.get("session_prefix", "agent-animation/benchmark/matrix").rstrip("/")
+    session = f"{prefix}/{run_id}/{model}/{topic}"
+    prompt = render_prompt(template, benchmark, model, topic)
+    result = {
+        "model": model, "topic": topic, "session": session,
+        "status": "starting", "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    isolation = {}
+    remote_added = False
+    server = gongga.connect()
+    config = {
+        "model_config": {
+            "model": model_config["model"],
+            "thinking": model_config.get("thinking", "high"),
+        },
+        "workspace": {"cwd": workspace},
+    }
+    try:
+        if harness.get("authoring_isolation", {}).get("enabled"):
+            isolation = isolated_authoring.prepare(benchmark, model, topic, run_id)
+            if not isolation.get("host_runner_swap"):
+                isolated_authoring.add_remote(isolation, server)
+                remote_added = True
+                server.update_remotes().raise_for_status()
+            workspace = isolation["session_cwd"]
+            config["workspace"]["cwd"] = workspace
+            config["harness_control"] = False
+            result["authoring_container"] = isolation
+        server.new_session(id=session, config=config).raise_for_status()
+        server.send_message(session=session, message=prompt).raise_for_status()
+        result["status"] = "authoring"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                rows = session_rows(server, session)
+            except Exception:
+                try:
+                    server.close()
+                except Exception:
+                    pass
+                server = gongga.connect()
+                time.sleep(2)
+                continue
+            row = next((row for row in rows if row["name"] == session), None)
+            if row and row.get("status") == "Idle":
+                break
+            time.sleep(5)
+        else:
+            server.interrupt_session(session=session)
+            raise BenchmarkError(f"model session timed out after {timeout}s")
+        result["authoring_finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        isolated_authoring.collect(benchmark, isolation, model, topic)
+        copies = isolated_authoring.reference_copies(benchmark, isolation, model, topic)
+        if copies:
+            result["status"] = "invalid_reference_copy"
+            result["reference_copies"] = copies
+            raise BenchmarkError(f"source exactly matches repository reference code: {copies}")
+        result["status"] = "building"
+        command, cwd, remote_script = benchmark_command(benchmark, model, topic)
+        result["benchmark_command"] = command
+        log = benchmark.directory / "runs" / f"matrix-{run_id}-{model}-{topic}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("w", encoding="utf-8", newline="\n") as stream:
+            completed = subprocess.run(command, cwd=cwd or None,
+                                       input=remote_script.encode("utf-8") if remote_script else None,
+                                       stdout=stream, stderr=subprocess.STDOUT, check=False)
+        result["benchmark_exit"] = completed.returncode
+        result["log"] = str(log)
+        if completed.returncode:
+            raise BenchmarkError(f"benchmark command exited {completed.returncode}; see {log}")
+        result["status"] = "complete"
+        result["video"] = str(benchmark.slot(model, topic) / "video" / "animation.mp4")
+    except Exception as error:
+        if result.get("status") != "invalid_reference_copy":
+            result["status"] = "failed"
+        result["error"] = str(error)
+    finally:
+        result["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        if not keep_session:
+            try:
+                server.del_session(path=session)
+            except Exception:
+                try:
+                    server.close()
+                    server = gongga.connect()
+                    server.del_session(path=session)
+                except Exception:
+                    result["session_cleanup_error"] = True
+            if remote_added:
+                try:
+                    isolated_authoring.remove_remote(isolation, server)
+                    server.update_remotes().raise_for_status()
+                except Exception:
+                    pass
+            try:
+                isolated_authoring.cleanup(isolation)
+            except Exception as error:
+                result["cleanup_error"] = str(error)
+        try:
+            server.close()
+        except Exception:
+            pass
+    return result
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--model")
+    parser.add_argument("--topic")
+    parser.add_argument("--timeout", type=int, help="seconds allowed for each model authoring session")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--keep-sessions", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        benchmark = Benchmark(args.root, args.config)
+        pairs = plan(benchmark, args.model, args.topic)
+        harness = benchmark.config.get("harness", {})
+        timeout = args.timeout or int(harness.get("timeout_seconds", 1800))
+        run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
+        template = (benchmark.directory / "HARNESS_PROMPT.md").read_text(encoding="utf-8")
+        if args.dry_run:
+            for model, topic in pairs:
+                command, cwd, remote_script = benchmark_command(benchmark, model, topic)
+                print(f"{model}/{topic}\n  session: {harness.get('session_prefix', 'agent-animation/benchmark/matrix')}/{run_id}/{model}/{topic}")
+                print(f"  workspace: {harness.get('workspace', str(benchmark.workspace))}")
+                if harness.get("authoring_isolation", {}).get("enabled"):
+                    print("  authoring: dedicated container + sanitized read-only checkout + private source mount")
+                print(f"  benchmark: {shlex.join(command)} (cwd={cwd})")
+                if remote_script:
+                    print(f"  remote script: {remote_script.strip()}")
+            return 0
+        gongga = gongga_client()
+        results = []
+        for model, topic in pairs:
+            print(f"=== {model}/{topic} ===", flush=True)
+            result = run_pair(gongga, benchmark, template, model, topic, run_id,
+                              timeout, args.keep_sessions)
+            results.append(result)
+            print(f"{result['status']}: {result.get('video', result.get('error', ''))}", flush=True)
+        report = benchmark.directory / "runs" / f"matrix-{run_id}.json"
+        write_json(report, {"run_id": run_id, "results": results})
+        print(f"Matrix report: {report}")
+        return 0 if all(result["status"] == "complete" for result in results) else 1
+    except (BenchmarkError, OSError, KeyError, ImportError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

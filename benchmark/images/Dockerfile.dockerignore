@@ -1,0 +1,5 @@
+**/target
+**/.git
+**/.dev
+**/video/*.mp4
+**/__pycache__

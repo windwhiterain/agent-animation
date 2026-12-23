@@ -1,0 +1,19 @@
+{
+  "run_id": "20261222T171016",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261222T171016/step-5/backflip",
+      "status": "complete",
+      "started_at": "2026-12-22T17:10:16.620527+00:00",
+      "finished_at": "2026-12-22T17:13:02.744627+00:00",
+      "video": "benchmark/models/step-5/topics/backflip/video/animation.mp4"
+    }
+  ],
+  "recovery": {
+    "status": "complete",
+    "note": "Matrix polling connection dropped after model session started; session was retained, then benchmark build/render was run manually to completion.",
+    "video": "benchmark/models/step-5/topics/backflip/video/animation.mp4"
+  }
+}

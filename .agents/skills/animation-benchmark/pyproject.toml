@@ -1,0 +1,6 @@
+[project]
+name = "gongga-animation-benchmark-skill"
+version = "0.1.0"
+description = "Control the agent-animation benchmark matrix from a gongga agent"
+requires-python = ">=3.9"
+dependencies = []

@@ -1,0 +1,34 @@
+{
+  "run_id": "20261223T022803",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261223T022803/step-5/backflip",
+      "status": "failed",
+      "started_at": "2026-12-23T02:28:03.976453+00:00",
+      "authoring_container": {
+        "remote": "whiting_main",
+        "replace_existing": true,
+        "original_runner": "/home/whting/.gongga/payload/55fd5abc83e5a289/gongga-runner runner",
+        "host": "whting@192.168.1.3",
+        "identity": "C:/Users/17124/.ssh/id_ed25519",
+        "wrapper": "/home/whting/bench-runners/bench-20261223t022803-step-5-backflip",
+        "host_runner_swap": true,
+        "runner_path": "/home/whting/.gongga/payload/55fd5abc83e5a289/gongga-runner",
+        "runner_bin": "/home/whting/bench-runners/runner-bin/bench-20261223t022803-step-5-backflip",
+        "container": "bench-20261223t022803-step-5-backflip",
+        "machine": "whiting_main",
+        "base": "/home/whting/animation-benchmark-src/agent-animation",
+        "root": "/home/whting/animation-benchmark-isolated/20261223T022803/step-5/backflip",
+        "workspace": "/home/whting/animation-benchmark-isolated/20261223T022803/step-5/backflip/workspace",
+        "source": "/home/whting/animation-benchmark-isolated/20261223T022803/step-5/backflip/source",
+        "source_relative": "benchmark/models/step-5/topics/backflip/source",
+        "session_cwd": "remote://whiting_main//workspace"
+      },
+      "error": "--cwd /workspace does not exist on remote \"whiting_main\"",
+      "finished_at": "2026-12-23T02:28:05.205293+00:00",
+      "session_cleanup_error": true
+    }
+  ]
+}

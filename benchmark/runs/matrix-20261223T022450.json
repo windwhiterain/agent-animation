@@ -1,0 +1,14 @@
+{
+  "run_id": "20261223T022450",
+  "results": [
+    {
+      "model": "step-5",
+      "topic": "backflip",
+      "session": "agent-animation/benchmark/matrix/20261223T022450/step-5/backflip",
+      "status": "failed",
+      "started_at": "2026-12-23T02:24:50.625588+00:00",
+      "error": "remote isolation command exited 1: 66ede47af8902d52ea757bc63ca6b24c05e6a7185eac4173ec835da0d9c3819e\nbash: line 33: /home/whting/.gongga/payload/55fd5abc83e5a289/gongga-runner: Text file busy",
+      "finished_at": "2026-12-23T02:24:51.097781+00:00"
+    }
+  ]
+}
