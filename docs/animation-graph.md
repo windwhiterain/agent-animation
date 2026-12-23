@@ -137,6 +137,10 @@ end.
 Cost: a level is one solve, so a graph with K priorities is solved K+1 times at each sampled time.
 Two or three levels are what this is meant for.
 
+`docs/task-priority.md` is the reading behind this section: the papers (lexicographic goal
+programming, null-space task priority, cascaded QP, the interior-point form IPM-HLSP), the
+mathematics of holding a level, and what of all that this repository implements and leaves out.
+
 ## Controllers
 
 Controllers are `agent-editor`'s, unchanged: a handle is one joint's own R3 and SO3 after the node
