@@ -1154,8 +1154,20 @@ impl IkGeneral {
             .flat_map(|limit| std::iter::repeat_n(limit.weight, ROWS_PER_SOFT_LIMIT))
             .collect();
         let mut normal = vec![0.0_f64; n * n];
+        let mut h_factor = vec![0.0_f64; n * n];
         let mut gradient = vec![0.0_f64; n];
         let mut curve = vec![0.0_f64; n];
+        let mut slack = vec![0.0_f64; m];
+        let mut z = vec![0.0_f64; m];
+        let mut h_barrier = vec![0.0_f64; m];
+        let mut soft_coeffs = vec![0.0_f64; evaluation.soft.len()];
+        let mut g_total = vec![0.0_f64; n];
+        let mut eq_coeffs = vec![0.0_f64; p];
+        let mut stat = vec![0.0_f64; n];
+        let mut step_buf = vec![0.0_f64; n];
+        let mut trial = vec![0.0_f64; n];
+        let mut trial_eval = problem.evaluate(&x)?;
+        let mut chain = vec![DMat4::IDENTITY; evaluation.world.len()];
         let mut schur = SchurWorkspace::default();
         let mut previous = f64::INFINITY;
         let mut stalled = 0;
@@ -1171,8 +1183,12 @@ impl IkGeneral {
             // constraint rows enter the global system below, coupled across
             // every bone they touch.
             let columns = problem.columns(&x, &evaluation);
-            let slack: Vec<f64> = evaluation.inequality.iter().map(|&row| -row).collect();
-            let z: Vec<f64> = slack.iter().map(|&s| mu / s.max(SLACK)).collect();
+            for (s, &row) in slack.iter_mut().zip(&evaluation.inequality) {
+                *s = -row;
+            }
+            for k in 0..m {
+                z[k] = mu / slack[k].max(SLACK);
+            }
             // The Gauss–Newton Hessian `H` (upper triangle accumulated, then
             // mirrored) of the loss, the barrier and the soft limits, and its
             // gradient `g`. Only nonzero Jacobian entries contribute, so a
@@ -1185,16 +1201,14 @@ impl IkGeneral {
                 curve[i] = normal[i * n + i];
             }
             let scale = curve.iter().copied().fold(0.0_f64, f64::max);
-            let h_barrier: Vec<f64> = (0..m)
-                .map(|k| z[k] / slack[k].max(SLACK))
-                .collect();
+            for k in 0..m {
+                h_barrier[k] = z[k] / slack[k].max(SLACK);
+            }
             add_sparse_gradient(&columns.inequality, &z, &mut gradient);
             add_sparse_hessian(&columns.inequality, n, Some(&h_barrier), &mut normal);
-            let soft_coeffs: Vec<f64> = soft_weight
-                .iter()
-                .zip(&evaluation.soft)
-                .map(|(&weight, &row)| weight * row)
-                .collect();
+            for (sc, (&weight, &row)) in soft_coeffs.iter_mut().zip(soft_weight.iter().zip(&evaluation.soft)) {
+                *sc = weight * row;
+            }
             add_sparse_gradient(&columns.soft, &soft_coeffs, &mut gradient);
             add_sparse_hessian(&columns.soft, n, Some(&soft_weight), &mut normal);
             // The constraint Jacobian enters the global Hessian and gradient:
@@ -1220,11 +1234,12 @@ impl IkGeneral {
             for i in 0..n {
                 normal[i * n + i] += damping * curve[i] + scale * 1.0e-9 + 1.0e-9;
             }
-            let Some(h_factor) = cholesky(&normal, n) else {
+            h_factor.copy_from_slice(&normal);
+            if !cholesky_inplace(&mut h_factor, n) {
                 damping = (damping * 10.0).min(1.0e6);
                 continue;
-            };
-            let step = if projected && p > 0 {
+            }
+            let step: &[f64] = if projected && p > 0 {
                 let Some((step, projected_lambda)) = projected_step(
                     &h_factor,
                     n,
@@ -1237,22 +1252,24 @@ impl IkGeneral {
                     damping = (damping * 10.0).min(1.0e6);
                     continue;
                 };
-                lambda = projected_lambda;
+                lambda.copy_from_slice(projected_lambda);
                 step
             } else {
-                let mut g_total = gradient.clone();
+                g_total.copy_from_slice(&gradient);
                 if !projected {
-                    let eq_coeffs: Vec<f64> = (0..p)
-                        .map(|k| lambda[k] + rho * evaluation.equality[k])
-                        .collect();
+                    for k in 0..p {
+                        eq_coeffs[k] = lambda[k] + rho * evaluation.equality[k];
+                    }
                     add_sparse_gradient(&columns.equality, &eq_coeffs, &mut g_total);
                 }
-                let mut neg_gradient: Vec<f64> = g_total.iter().map(|value| -value).collect();
-                if !cholesky_solve_inplace(&h_factor, n, &mut neg_gradient) {
+                for i in 0..n {
+                    step_buf[i] = -g_total[i];
+                }
+                if !cholesky_solve_inplace(&h_factor, n, &mut step_buf) {
                     damping = (damping * 10.0).min(1.0e6);
                     continue;
                 }
-                neg_gradient
+                &mut step_buf
             };
             if !step.iter().all(|value| value.is_finite()) {
                 damping = (damping * 10.0).min(1.0e6);
@@ -1268,25 +1285,27 @@ impl IkGeneral {
                 }
             }
             let before = merit(&evaluation, mu, &soft_weight, &lambda, rho);
-            let mut accepted = None;
+            let mut accepted: Option<f64> = None;
             if alpha > 0.0 {
                 for _ in 0..24 {
-                    let trial: Vec<f64> = (0..n).map(|i| x[i] + alpha * step[i]).collect();
-                    let Ok(tried) = problem.evaluate(&trial) else {
+                    for i in 0..n {
+                        trial[i] = x[i] + alpha * step[i];
+                    }
+                    if problem.evaluate_into(&trial, &mut trial_eval, &mut chain).is_err() {
                         alpha *= 0.5;
                         continue;
-                    };
-                    let after = merit(&tried, mu, &soft_weight, &lambda, rho);
+                    }
+                    let after = merit(&trial_eval, mu, &soft_weight, &lambda, rho);
                     if after.is_finite() && after < before {
-                        accepted = Some((trial, tried, alpha));
+                        std::mem::swap(&mut evaluation, &mut trial_eval);
+                        accepted = Some(alpha);
                         break;
                     }
                     alpha *= 0.5;
                 }
             }
-            if let Some((trial, tried, taken)) = accepted {
-                x = trial;
-                evaluation = tried;
+            if let Some(taken) = accepted {
+                x.copy_from_slice(&trial);
                 // The multiplier update, read on the point the step landed on:
                 // λ⁺ = λ + ρ·c(x_new). This is what presses a contact home
                 // without the penalty having to climb.
@@ -1315,7 +1334,7 @@ impl IkGeneral {
             let stationarity = if p == 0 {
                 gradient.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
             } else {
-                let mut stat = gradient.clone();
+                stat.copy_from_slice(&gradient);
                 for k in 0..p {
                     let lam = lambda[k];
                     let (cols, vals) = columns.equality.row(k);
@@ -1845,6 +1864,9 @@ struct SchurWorkspace {
     s: Vec<f64>,
     rhs: Vec<f64>,
     trial: Vec<f64>,
+    u: Vec<f64>,
+    kept: Vec<usize>,
+    lambda: Vec<f64>,
 }
 
 /// The iterate a solve last accepted: its rows.
@@ -1943,7 +1965,14 @@ impl Problem<'_> {
 
     /// The local poses at `x`: the animation's, moved by the variables.
     fn poses(&self, x: &[f64]) -> Vec<JointPose> {
-        let mut local = self.base.local.clone();
+        let mut local = Vec::with_capacity(self.base.local.len());
+        self.poses_into(x, &mut local);
+        local
+    }
+
+    fn poses_into(&self, x: &[f64], local: &mut Vec<JointPose>) {
+        local.clear();
+        local.extend_from_slice(&self.base.local);
         for &(joint, component, start) in &self.starts_flat {
             match component {
                 IkComponent::Translation => {
@@ -1964,13 +1993,18 @@ impl Problem<'_> {
                 }
             }
         }
-        local
     }
 
     /// The loss's rows: the weighted target residuals and the weighted
     /// difference of every moved parameter from the animation.
     fn loss(&self, x: &[f64], local: &[JointPose], world: &[DMat4]) -> Vec<f64> {
         let mut rows = Vec::new();
+        self.loss_into(x, local, world, &mut rows);
+        rows
+    }
+
+    fn loss_into(&self, x: &[f64], local: &[JointPose], world: &[DMat4], rows: &mut Vec<f64>) {
+        rows.clear();
         for target in &self.targets {
             match *target {
                 ResolvedTarget::Position {
@@ -2055,12 +2089,17 @@ impl Problem<'_> {
                 }
             }
         }
-        rows
     }
 
     /// The equality rows: what each constraint is away from being met.
     fn equality_rows(&self, local: &[JointPose], world: &[DMat4]) -> Result<Vec<f64>, GraphError> {
         let mut rows = Vec::new();
+        self.equality_rows_into(local, world, &mut rows)?;
+        Ok(rows)
+    }
+
+    fn equality_rows_into(&self, local: &[JointPose], world: &[DMat4], rows: &mut Vec<f64>) -> Result<(), GraphError> {
+        rows.clear();
         for constraint in &self.equalities {
             match *constraint {
                 ResolvedConstraint::Position { joint, point } => {
@@ -2078,13 +2117,19 @@ impl Problem<'_> {
                 }
             }
         }
-        Ok(rows)
+        Ok(())
     }
 
     /// The inequality rows, each to be kept at zero or below: a lower bound
     /// first, then an upper.
     fn inequality_rows(&self, x: &[f64], local: &[JointPose]) -> Vec<f64> {
         let mut rows = Vec::new();
+        self.inequality_rows_into(x, local, &mut rows);
+        rows
+    }
+
+    fn inequality_rows_into(&self, x: &[f64], local: &[JointPose], rows: &mut Vec<f64>) {
+        rows.clear();
         for limit in &self.limits {
             let (value, min, max) = match *limit {
                 ResolvedLimit::Axis {
@@ -2111,7 +2156,6 @@ impl Problem<'_> {
                 rows.push(value - max);
             }
         }
-        rows
     }
 
     /// The soft limit rows: how far each is from being inside its bound. A
@@ -2122,10 +2166,15 @@ impl Problem<'_> {
     /// the joint's axis: the twist about the axis and the swing off it.
     fn soft_rows(&self, local: &[JointPose]) -> Vec<f64> {
         let mut rows = Vec::with_capacity(self.soft.len() * ROWS_PER_SOFT_LIMIT);
+        self.soft_rows_into(local, &mut rows);
+        rows
+    }
+
+    fn soft_rows_into(&self, local: &[JointPose], rows: &mut Vec<f64>) {
+        rows.clear();
         for limit in &self.soft {
             rows.extend(soft_rows_of(limit, local));
         }
-        rows
     }
 
     fn evaluate(&self, x: &[f64]) -> Result<Evaluation, GraphError> {
@@ -2143,6 +2192,17 @@ impl Problem<'_> {
             inequality,
             soft,
         })
+    }
+
+    /// Same evaluation as `evaluate`, writing into `out`'s existing buffers.
+    fn evaluate_into(&self, x: &[f64], out: &mut Evaluation, chain: &mut Vec<DMat4>) -> Result<(), GraphError> {
+        self.poses_into(x, &mut out.local);
+        compose_f64_into(self.rig, &out.local, chain, &mut out.world)?;
+        self.equality_rows_into(&out.local, &out.world, &mut out.equality)?;
+        self.inequality_rows_into(x, &out.local, &mut out.inequality);
+        self.soft_rows_into(&out.local, &mut out.soft);
+        self.loss_into(x, &out.local, &out.world, &mut out.loss);
+        Ok(())
     }
 
     /// What the program asked for at `local` and how far that pose ended from
@@ -2693,6 +2753,28 @@ fn compose_f64(rig: &Rig, local: &[JointPose]) -> Result<Vec<DMat4>, GraphError>
     })
 }
 
+fn compose_f64_into(rig: &Rig, local: &[JointPose], chain: &mut Vec<DMat4>, world: &mut Vec<DMat4>) -> Result<(), GraphError> {
+    let definition = rig.skeleton();
+    let to_world = dmat4(definition.to_world);
+    chain.clear();
+    chain.resize(local.len(), DMat4::IDENTITY);
+    for joint in 0..local.len() {
+        let matrix = dpose_matrix(&local[joint]);
+        chain[joint] = match usize::try_from(definition.parents[joint]) {
+            Ok(parent) if parent < joint => chain[parent] * matrix,
+            _ => matrix,
+        };
+    }
+    world.clear();
+    world.extend(chain.iter().map(|matrix| to_world * *matrix));
+    if world.iter().any(|matrix| !matrix.is_finite()) {
+        return Err(GraphError::Config(
+            "ik_general produced a non-finite joint transform".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `joint` is `target` or one of its ancestors.
 fn affects(rig: &Rig, joint: usize, target: usize) -> bool {
     let mut current = Some(target);
@@ -2832,32 +2914,37 @@ fn merit(
 /// `S = J·W`, `S·λ = c − J·H⁻¹·g` and `δ = −H⁻¹·g − W·λ`. Rows whose Jacobian
 /// is zero are left out of `S`; a `S` that is still rank-deficient is
 /// factorized with a small jitter.
-fn projected_step(
+fn projected_step<'a>(
     h_factor: &[f64],
     n: usize,
     gradient: &[f64],
     equality: &SparseRows,
     residual: &[f64],
     p: usize,
-    ws: &mut SchurWorkspace,
-) -> Option<(Vec<f64>, Vec<f64>)> {
-    let mut u = gradient.to_vec();
-    if !cholesky_solve_inplace(h_factor, n, &mut u) {
+    ws: &'a mut SchurWorkspace,
+) -> Option<(&'a [f64], &'a [f64])> {
+    ws.u.clear();
+    ws.u.extend_from_slice(gradient);
+    if !cholesky_solve_inplace(h_factor, n, &mut ws.u) {
         return None;
     }
-    let kept: Vec<usize> = (0..p)
-        .filter(|&k| squared_norm(equality.row(k).1) > 1.0e-18)
-        .collect();
-    let mut lambda = vec![0.0; p];
-    if kept.is_empty() {
-        return Some((u.iter().map(|value| -value).collect(), lambda));
+    ws.kept.clear();
+    ws.kept.extend((0..p).filter(|&k| squared_norm(equality.row(k).1) > 1.0e-18));
+    ws.lambda.clear();
+    ws.lambda.resize(p, 0.0);
+    ws.lambda.fill(0.0);
+    if ws.kept.is_empty() {
+        for value in &mut ws.u {
+            *value = -*value;
+        }
+        return Some((&ws.u, &ws.lambda));
     }
-    let q = kept.len();
+    let q = ws.kept.len();
     // Row `a` of `w` is `H⁻¹` applied to kept row `a` of `J` (one column of
     // `W = H⁻¹·Jᵀ`, stored contiguously).
     ws.w.clear();
     ws.w.resize(q * n, 0.0);
-    for (a, &k) in kept.iter().enumerate() {
+    for (a, &k) in ws.kept.iter().enumerate() {
         let wa = &mut ws.w[a * n..(a + 1) * n];
         let (cols, vals) = equality.row(k);
         for (&c, &v) in cols.iter().zip(vals) {
@@ -2869,7 +2956,7 @@ fn projected_step(
     }
     ws.s.clear();
     ws.s.resize(q * q, 0.0);
-    for (a, &ka) in kept.iter().enumerate() {
+    for (a, &ka) in ws.kept.iter().enumerate() {
         let (cols, vals) = equality.row(ka);
         for b in 0..q {
             ws.s[a * q + b] = dot_sparse(cols, vals, &ws.w[b * n..(b + 1) * n]);
@@ -2877,8 +2964,8 @@ fn projected_step(
     }
     ws.rhs.clear();
     ws.rhs.resize(q, 0.0);
-    for (a, &ka) in kept.iter().enumerate() {
-        ws.rhs[a] = residual[ka] - equality.dot(ka, &u);
+    for (a, &ka) in ws.kept.iter().enumerate() {
+        ws.rhs[a] = residual[ka] - equality.dot(ka, &ws.u);
     }
     let scale = (0..q)
         .map(|a| ws.s[a * q + a].abs())
@@ -2906,21 +2993,20 @@ fn projected_step(
     if !factored || !cholesky_solve_inplace(trial, q, rhs) {
         return None;
     }
-    for (a, &k) in kept.iter().enumerate() {
-        lambda[k] = rhs[a];
+    for (a, &k) in ws.kept.iter().enumerate() {
+        ws.lambda[k] = rhs[a];
     }
-    let mut step = u;
-    for i in 0..n {
-        step[i] = -step[i];
+    for value in &mut ws.u {
+        *value = -*value;
     }
-    for (a, _) in kept.iter().enumerate() {
+    for a in 0..ws.kept.len() {
         let coef = rhs[a];
         let wa = &w[a * n..(a + 1) * n];
         for i in 0..n {
-            step[i] -= wa[i] * coef;
+            ws.u[i] -= wa[i] * coef;
         }
     }
-    Some((step, lambda))
+    Some((&ws.u, &ws.lambda))
 }
 
 /// Cholesky factorization of a symmetric positive-definite row-major
@@ -2928,15 +3014,6 @@ fn projected_step(
 /// over the lower triangle. MuJoCo's Newton solver factorizes its SPD Hessian
 /// this way: an SPD system needs no pivoting, which is what keeps the
 /// factorization stable on an ill-conditioned system.
-fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut l = a.to_vec();
-    if cholesky_inplace(&mut l, n) {
-        Some(l)
-    } else {
-        None
-    }
-}
-
 /// In-place lower-triangle Cholesky: `l` starts as the row-major `A` and its
 /// lower triangle ends as `L`. `false` when a pivot is non-positive or not
 /// finite.
