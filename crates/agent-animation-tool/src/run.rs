@@ -1,50 +1,26 @@
-//! `run`: compose a graph written as JSON, and bake it into a copy of the
-//! asset when one is asked for. Each layer is reported as `layers` reports it:
-//! what it wrote, how far it moved it, the corner it added, and what its solve
-//! asked for and did not get.
+//! `run`: compose a graph written as JSON, and bake it into a copy of an
+//! imported asset's scene when `--out` is given. Each layer is reported as
+//! `layers` reports it.
 
 use agent_animation::MainAxes;
-use agent_animation_graph::{Graph, bake, world_position};
+use agent_animation_graph::{Flow, Graph, bake, world_position};
+use agent_usd::{CharacterScene, Stage};
 
 use crate::arguments::Arguments;
-use crate::asset::{Asset, read_graph};
+use crate::asset::read_graph;
 use crate::report::{self, json_extreme, json_residual};
 
 pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    let source = arguments.first().ok_or("run wants an asset")?;
     let graph_path = arguments.value("--graph").ok_or("run wants --graph <file|->")?;
     let text = read_graph(graph_path)?;
-
-    // The source is never written to: with `--out` everything happens in a
-    // copy of it, sidecar and all.
-    let target = match arguments.value("--out") {
-        Some(output) => {
-            std::fs::copy(source, output)?;
-            if let Some(sidecar) = MainAxes::beside(source) {
-                std::fs::copy(&sidecar, MainAxes::sidecar(output))?;
-            }
-            output
-        }
-        None => source,
-    };
-    let mut asset = Asset::open(target, arguments.value("--skeleton"))?;
-    let rig = asset.rig();
-    let base = asset.animation();
-    let graph = Graph::from_json(&text, &rig)?;
-    let stack = graph.compose(&rig, &base)?;
-    let times = graph.times(&base)?;
+    let graph = Graph::from_json(&text)?;
+    let stack = graph.compose()?;
+    let times = stack.times();
     let range = stack.animation().range();
-    let summaries = report::summarize(&rig, &base, &stack, &graph, &times, None);
+    let summaries = report::summarize(&stack, times, None);
 
-    let report = match arguments.value("--out") {
-        Some(_) => {
-            let report = bake(&mut asset.scene, &asset.stage, asset.skeleton, &rig, stack.animation())?;
-            if let Some((start, end)) = range {
-                asset.stage.set_time_range(start, end)?;
-            }
-            asset.scene.save(&asset.stage)?;
-            Some(report)
-        }
+    let bake_report = match arguments.value("--out") {
+        Some(output) => Some(bake_out(&stack, arguments.value("--skeleton"), output, range)?),
         None => None,
     };
 
@@ -52,19 +28,20 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         let layers = stack
             .layers()
             .iter()
-            .zip(graph.nodes())
             .zip(&summaries)
-            .map(|((layer, node), summary)| {
+            .map(|(layer, summary)| {
+                let rig = stack.layer_rig(summary.index);
                 serde_json::json!({
-                    "kind": node.kind(),
+                    "id": stack.ids().get(summary.index),
+                    "kind": summary.kind,
                     "keys": layer.delta.key_count(),
                     "joints": layer.delta.joints().map(|(joint, _)| rig.name(joint)).collect::<Vec<_>>(),
                     "controllers": layer.controllers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-                    "moved": summary.moved.map(|extreme| json_extreme(&rig, extreme)),
-                    "turned": summary.turned.map(|extreme| json_extreme(&rig, extreme)),
-                    "corner": summary.corner.map(|extreme| json_extreme(&rig, extreme)),
-                    "unmet": summary.unmet.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
-                    "held": summary.held.iter().map(|residual| json_residual(&rig, residual)).collect::<Vec<_>>(),
+                    "moved": summary.moved.map(|extreme| json_extreme(rig, extreme)),
+                    "turned": summary.turned.map(|extreme| json_extreme(rig, extreme)),
+                    "corner": summary.corner.map(|extreme| json_extreme(rig, extreme)),
+                    "unmet": summary.unmet.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
+                    "held": summary.held.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();
@@ -84,7 +61,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 (name.to_owned(), serde_json::json!(at))
             })
             .collect::<serde_json::Map<String, serde_json::Value>>();
-        let bake = report.map(|report| {
+        let bake = bake_report.map(|report| {
             serde_json::json!({
                 "times": report.times,
                 "keys": report.keys,
@@ -104,9 +81,8 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let (first, last) = match (times.first(), times.last()) {
-        (Some(first), Some(last)) => (*first, *last),
-        _ => return Err("the graph samples no time".into()),
+    let (Some(first), Some(last)) = (times.first(), times.last()) else {
+        return Err("the graph samples no time".into());
     };
     println!(
         "composed {} layers over {} times {first}..{last}; the animation plays {range:?}",
@@ -115,10 +91,11 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     );
     for summary in &summaries {
         let layer = &stack.layers()[summary.index];
+        let layer_rig = stack.layer_rig(summary.index);
         let joints = layer
             .delta
             .joints()
-            .map(|(joint, _)| rig.name(joint))
+            .map(|(joint, _)| layer_rig.name(joint))
             .collect::<Vec<_>>();
         let handles = layer
             .controllers
@@ -135,13 +112,13 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 format!("  -> {}", handles.join(", "))
             },
-            report::motion(&rig, summary),
+            report::motion(layer_rig, summary),
             index = summary.index,
         );
-        if let Some(unmet) = report::unmet(&rig, summary) {
+        if let Some(unmet) = report::unmet(layer_rig, summary) {
             println!("      unmet: {unmet}");
         }
-        if let Some(held) = report::held(&rig, summary) {
+        if let Some(held) = report::held(layer_rig, summary) {
             println!("      held:  {held}");
         }
     }
@@ -156,11 +133,12 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         };
         println!(
             "  handle {name}: {} at {first}, {} at {last}",
-            at(first),
-            at(last)
+            at(*first),
+            at(*last)
         );
     }
-    if let Some(report) = report {
+    if let Some(report) = bake_report {
+        let target = arguments.value("--out").unwrap_or("");
         println!(
             "baked {} keys at {} times into {target}; the stage plays {range:?}",
             report.keys, report.times
@@ -170,4 +148,57 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Bake the final animation into a copy of the graph's imported scene: the
+/// import whose skeleton `--skeleton` names, or the first import otherwise.
+/// Extra joints from a merged rig are reported in `BakeReport::skipped`.
+fn bake_out(
+    stack: &agent_animation_graph::Stack,
+    skeleton_filter: Option<&str>,
+    output: &str,
+    range: Option<(f64, f64)>,
+) -> Result<agent_animation_graph::BakeReport, Box<dyn std::error::Error>> {
+    let chosen: Option<(&String, &String, &Flow, usize)> = stack
+        .imports()
+        .iter()
+        .find_map(|(id, asset, flow)| {
+            let index = match skeleton_filter {
+                Some(path) => flow
+                    .scene
+                    .skeletons
+                    .iter()
+                    .position(|definition| definition.path == path)?,
+                None => flow.skeleton,
+            };
+            Some((id, asset, flow, index))
+        })
+        .or_else(|| {
+            let (id, asset, flow) = stack.imports().first()?;
+            Some((id, asset, flow, flow.skeleton))
+        });
+
+    let Some((_id, asset, _flow, skeleton)) = chosen else {
+        return Err("run --out wants an import node in the graph to bake into".into());
+    };
+
+    // The source asset is never written to: everything happens in a copy.
+    std::fs::copy(asset, output)?;
+    if let Some(sidecar) = MainAxes::beside(asset) {
+        std::fs::copy(&sidecar, MainAxes::sidecar(output))?;
+    }
+    let stage = Stage::open(output)?;
+    let mut scene = CharacterScene::import(&stage)?;
+    let report = bake(
+        &mut scene,
+        &stage,
+        skeleton,
+        stack.rig(),
+        stack.animation(),
+    )?;
+    if let Some((start, end)) = range {
+        stage.set_time_range(start, end)?;
+    }
+    scene.save(&stage)?;
+    Ok(report)
 }

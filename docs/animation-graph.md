@@ -2,23 +2,34 @@
 
 `SPEC.md` asks for an animation graph: a node reads an animation, its own configuration and the
 controllers the nodes before it handed on, and answers an animation delta and the controllers it
-hands on; a compose stack layers those deltas. This file records the shape `crates/agent-animation-graph`
-gives that, and why. `docs/agent-editing.md` is the record of the ad-hoc tools it replaces.
+hands on; the nodes are a DAG with explicit inputs, and `import` and `merge` bring scenes into it.
+This file records the shape `crates/agent-animation-graph` gives that, and why.
+`docs/agent-editing.md` is the record of the ad-hoc tools it replaces.
 
 ## The model
 
 A node is a pure step: `apply(Input) -> Output`, with nothing kept between times, so what it writes at
 one time depends on that time alone.
 
-- **Input**: the rig, the animation as the layers before it left it, the same animation with every
-  placement left out, the handles the layers before it handed on, and the times the graph samples.
+- **Input**: the flow its `input` names — the rig, the animation as its input left it, the same
+  animation with every placement left out, and the handles that input handed on — and the times
+  the graph samples.
 - **Output**: a `Delta` — the keys it writes, by joint and component, and nothing else — the
   handles it hands on, and its residuals: what it asked for and how far its answer ended from it.
 
-`Graph::compose` runs the nodes in order at the times the configuration asks for, applying each
-layer's delta before the next node reads the animation, so the last layer sees everything before it.
-The `Stack` it answers holds every layer — its delta, its handles and its residuals — and the
-animation they add up to; `bake` writes that animation into the clip it came from.
+The graph is a DAG. Every node has a unique `id`; an `import` node brings one asset's scene in
+(its skeleton, the named prim path or the first animated skeleton, its clip and the axis rules
+beside the asset) and has no input; a `merge` node takes two `inputs` and joins two flows into
+one skeleton and one animation; every other node takes one `input` naming the node it reads. A
+missing id, a missing input or an input naming no node is an error.
+
+What travels along an edge is a `Flow`: the scene and its skeleton index, the rig, the animation,
+the same animation without placements, and the controllers. `Graph::compose` runs the nodes in
+topological order, builds each step node against its input flow's rig, applies its delta to that
+flow and records one `Layer` — its delta, its handles and its residuals. The `Stack` it answers
+holds every layer, the final flow, and the times resolved from the final flow's animation; `bake`
+writes that animation into the clip it came from. `Graph::compose_with` lets a caller supply an
+in-memory scene for an `import` node by id instead of opening its asset file.
 
 The animation at a node's boundary is a whole clip: every joint's three components, each keyed on
 its own times and joined by `agent_usd::spline`. A node that needs a pose evaluates one; a node that
@@ -192,6 +203,8 @@ the limb it solves.
 
 | Node | What it does |
 |---|---|
+| `import` | Brings one asset's scene into the graph: its skeleton (the named prim path, or the first animated skeleton), its clip animation, and the axis rules beside the asset. The only node that names an asset path. |
+| `merge` | Merges two scene flows into one: the first input's joints followed by the second's (the second skeleton's `to_world` folded into its roots), one animation holding both inputs' tracks and the union of their ranges. |
 | `freeze` | Keys every joint, at every sampled time, with the pose the animation has at one time. What a motion is built on when it starts from a stand rather than from the clip's own movement. |
 | `move` | Places a joint at a world position plus an offset over time. |
 | `turn` | Turns a joint by an angle about an axis in the world or in the joint's own frame. Relative: from where the joint is. |
@@ -202,7 +215,8 @@ the limb it solves.
 | `ik_general` | Optimizes configured joint-local translation, rotation and scale components against weighted world targets, subject to world constraints and joint limits, by an interior-point method. A parameter may be one joint or a chain of adjacent joints moved as one rigid unit. |
 
 An anchor is a fixed world point, a world point over time, a place in a joint's own frame, a joint of
-the animation the node reads, or a handle a previous node handed on. A world point over time is
+the animation the node reads, or a handle a previous node handed on. Every node but `import` writes
+its `input` — `inputs` for `merge` — and every node writes an `id`. A world point over time is
 `path`, written like any other track: the bare point, or its `[time, point]` keys. A place in a
 joint's frame is `frame` — the joint's world transform applied to an offset — so a target written in
 the pelvis' axes turns with the body through a flip and stays put relative to it. A joint of the
@@ -389,16 +403,19 @@ at a sampled time is absent from that time's loss.
 ## Writing a graph as JSON
 
 `GraphConfig` is the whole graph as data: the times to sample and a list of nodes, each tagged by
-`type`. `Graph::from_json` reads one against a rig, and every joint it names is looked up when the
-graph is built rather than while it runs.
+`type`. Every node has a unique `id`; an `import` node has an `asset` (and optionally a `skeleton`
+prim path) and no input; a `merge` node has `inputs`; every other node has `input`, naming the
+node whose flow it reads. `Graph::from_json` reads one without a rig in hand: a joint a node
+names is looked up when that node is built, against its input flow's rig.
 
 ```json
 {
   "times": { "start": 101.0, "end": 173.0, "step": 1.0 },
   "nodes": [
-    { "type": "freeze", "at": 0.0 },
-    { "type": "move", "joint": "Hips", "to": [0.0, 8.0, 73.0], "emit": "hips" },
-    { "type": "ik_2bone", "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+    { "id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc" },
+    { "id": "hold", "type": "freeze", "input": "char", "at": 0.0 },
+    { "id": "hips", "type": "move", "input": "hold", "joint": "Hips", "to": [0.0, 8.0, 73.0], "emit": "hips" },
+    { "id": "leg", "type": "ik_2bone", "input": "hips", "root": "LLeg", "middle": "LKnee", "end": "LFoot",
       "target": { "point": [6.5, 0.4, 10.5] },
       "pole": { "direction": [-0.7, -0.7, 0.0] } }
   ]
@@ -413,7 +430,11 @@ down, each the child of the one before it:
 ```json
 {
   "times": { "start": 101.0, "end": 129.0, "step": 1.0 },
-  "nodes": [{
+  "nodes": [
+    { "id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc" },
+    {
+    "id": "solve",
+    "input": "char",
     "type": "ik_general",
     "parameters": [
       "Hips",
@@ -513,7 +534,10 @@ it; the backflip below keeps the body out of the coarse layer for that reason.
 {
   "times": { "start": 0.0, "end": 24.0, "step": 1.0 },
   "nodes": [
+    { "id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc" },
     {
+      "id": "coarse",
+      "input": "char",
       "type": "ik_general",
       "parameters": [
         { "chain": ["RArm", "RElbow", "RHand"], "components": ["rotation"] }
@@ -524,6 +548,8 @@ it; the backflip below keeps the body out of the coarse layer for that reason.
       "regularization": 0.02
     },
     {
+      "id": "fine",
+      "input": "coarse",
       "type": "ik_general",
       "parameters": [
         { "joint": "RArm", "components": ["rotation"] },
@@ -551,9 +577,9 @@ refinement of the first's pose, not a fresh independent solve.
 ```powershell
 cargo run -p agent-animation-tool -- describe examples/HumanFemale.walk.usdc
 cargo run -p agent-animation-tool -- measure examples/HumanFemale.squat_pick.usdc --height Hips:0 --angle LLeg:LKnee:LFoot
-cargo run -p agent-animation-tool -- run examples/HumanFemale.walk.usdc --graph squat.json --out copy.usdc
-cargo run -p agent-animation-tool -- paths examples/HumanFemale.walk.usdc --graph squat.json --layer 14 --joint LFoot --out paths.png
-cargo run -p agent-animation-tool -- layers examples/HumanFemale.walk.usdc --graph squat.json --at 131
+cargo run -p agent-animation-tool -- run --graph squat.json --out copy.usdc
+cargo run -p agent-animation-tool -- paths --graph squat.json --layer 14 --joint LFoot --out paths.png
+cargo run -p agent-animation-tool -- layers --graph squat.json --at 131
 ```
 
 `describe` prints what a graph has to be written against: joints and their parents, where they sit
@@ -561,15 +587,18 @@ at rest and in the bind pose, how long their bones are, the axis rules' stick fo
 keys and the stretch that plays, and the stage's rate. `measure` prints numbers over a stretch of a
 clip: a joint's height above a ground level, its distance from a point, the distance between two
 joints, the angle at a joint between two others. `run` composes a graph and, with `--out`, bakes it
-into a copy of the asset — the source is never written to. It prints a line per layer the way
-`layers` does: the keys it wrote, the joints, how far it moved and turned them, the corner it
-added, and what its solve asked for and did not get — so a graph says what it moved and what it
-missed before it is kept. Each command takes `--json`.
+into a copy of the asset the graph's own `import` brought in — the source is never written to. It
+prints a line per layer the way `layers` does: the keys it wrote, the joints, how far it moved and
+turned them, the corner it added, and what its solve asked for and did not get — so a graph says
+what it moved and what it missed before it is kept. `--skeleton <path>` names a skeleton prim path
+among the imported scenes: for `run --out` it picks the import whose scene to bake into (the first
+import otherwise). `layers`, `run` and `paths` take no `<asset>` — the graph imports its own.
+Each command takes `--json`.
 
 `paths` traces where something is at every sampled time: a joint (`--joint`), or a handle a node
-emitted (`--controller`). It reads the asset's own clip, a graph's whole stack (`--graph`), or —
-with `--layer N` — the animation and the handles as the layers before node `N` left them, which is
-what that node's anchors read. It prints the largest step between two consecutive samples and the
+emitted (`--controller`). It reads a graph's final flow (`--graph`), or — with `--layer N` — the
+animation and the handles as the layers before step layer `N` (in topological order) left them,
+which is what that layer's anchors read. It prints the largest step between two consecutive samples and the
 times it is between, so a jump names itself, and with `--out` it draws every trajectory into one
 picture: a dot per sample, joined by lines, in a view (`--view side|front|top|xy|xz|yz`) whose
 horizontal and vertical directions are taken from the character's root joint.
@@ -589,7 +618,7 @@ H.264 file through a camera fixed on the whole motion.
 ## The squat and pick example
 
 `crates/agent-animation-graph/examples/squat_pick.rs` writes the clip the ad-hoc example used to
-write, as a graph of 36 nodes: the feet are planted and turned out, the hips descend and pitch, the
+write, as a graph of an import node and 36 step nodes: the feet are planted and turned out, the hips descend and pitch, the
 spine and head lean, each leg is solved to its planted foot, the right arm reaches a point on the
 ground and the fingers close. What it reads from the asset is the stance — which way the character
 faces, where the ground is, how long the legs are, the world orientation a flat foot lies in — and
@@ -642,7 +671,7 @@ knee can reach from a hip 16 cm above its ankle; the solve compromised, the ankl
 the `pin` after it stretched the shin to make up the distance.
 
 ```powershell
-cargo run -p agent-animation-tool -- run examples/HumanFemale.walk.usdc `
+cargo run -p agent-animation-tool -- run `
   --graph crates/agent-animation-graph/examples/ik_general_squat.json `
   --out .dev/HumanFemale.ik_general_squat.usdc
 

@@ -173,7 +173,7 @@ class Benchmark:
             "command": [
                 "cargo", "run", "--release", "--quiet", "--manifest-path", "{workspace}/Cargo.toml",
                 "-p", "agent-animation-tool", "--", "run",
-                "{asset}", "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc",
+                "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc",
             ],
         }
         if source.exists():

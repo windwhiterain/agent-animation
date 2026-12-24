@@ -40,7 +40,8 @@ pub fn bake(
     let definition = scene
         .skeletons
         .get(skeleton)
-        .ok_or(ImportError::SkeletonIndex(skeleton))?;
+        .ok_or(ImportError::SkeletonIndex(skeleton))?
+        .clone();
     let names = definition.joints.clone();
     let animated = scene
         .clip_maps
@@ -58,13 +59,37 @@ pub fn bake(
         let mut updates = BTreeMap::new();
         let mut keyed = Vec::new();
         for joint in animation.keyed_joints(time) {
-            let Some(name) = names.get(joint) else {
-                continue;
+            // The animation may belong to a merged rig with more joints than
+            // the target skeleton (or in another order). Match by name where
+            // the index does not line up, and report joints the target
+            // skeleton or its clip does not have rather than panicking.
+            let target_joint = match names.get(joint) {
+                Some(name) if rig.skeleton().joints.get(joint) == Some(name) => joint,
+                _ => {
+                    let rig_name = rig.name(joint);
+                    match definition.joint_index(rig_name) {
+                        Some(target) if animated.get(target).copied().unwrap_or(false) => {
+                            let Some(name) = names.get(target) else {
+                                continue;
+                            };
+                            keyed.push(animation.keyed_components(joint, time));
+                            updates.insert(name.clone(), animation.local(rig, joint, time));
+                            continue;
+                        }
+                        _ => {
+                            report.skipped.push(rig_name.to_owned());
+                            continue;
+                        }
+                    }
+                }
             };
-            if !animated.get(joint).copied().unwrap_or(false) {
-                report.skipped.push(name.clone());
+            if !animated.get(target_joint).copied().unwrap_or(false) {
+                report.skipped.push(rig.name(joint).to_owned());
                 continue;
             }
+            let Some(name) = names.get(target_joint) else {
+                continue;
+            };
             keyed.push(animation.keyed_components(joint, time));
             updates.insert(name.clone(), animation.local(rig, joint, time));
         }

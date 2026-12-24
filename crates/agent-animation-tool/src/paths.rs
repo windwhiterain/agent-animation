@@ -1,15 +1,15 @@
 //! `paths`: where a joint, a handle, or a bone as a layer left it is at every
 //! time — as numbers an agent can read, and as a picture it can look at.
 //!
-//! A trajectory is read from the asset's own clip, from a graph's whole
-//! stack, or — with `--layer` — from the animation as the layers before one
-//! node left it, which is what that node's anchors are.
+//! A trajectory is read from a graph's final flow (`--graph`), or — with
+//! `--layer N` — from the flow and handles before layer `N` in topological
+//! order left them, which is what that layer's anchors are.
 
 use agent_animation_graph::{Animation, Controllers, Graph, Rig, Times, world_position};
 use glam::{Mat3, Vec3};
 
 use crate::arguments::Arguments;
-use crate::asset::{Asset, read_graph};
+use crate::asset::read_graph;
 use crate::png::Canvas;
 
 /// One trajectory: what it is called, and where it is at every sampled time.
@@ -31,50 +31,34 @@ const COLORS: [[u8; 3]; 8] = [
 ];
 
 pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    let source = arguments.first().ok_or("paths wants an asset")?;
-    let asset = Asset::open(source, arguments.value("--skeleton"))?;
-    let rig = asset.rig();
-    let base = asset.animation();
+    let path = arguments
+        .value("--graph")
+        .ok_or("paths wants --graph <file|-> (the graph imports its asset)")?;
+    let graph = Graph::from_json(&read_graph(path)?)?;
+    let stack = graph.compose()?;
 
-    // What the trajectories are read from: the clip itself, a graph's whole
-    // stack, or — with `--layer` — the animation and the handles as the layers
-    // before one node left them, which is what that node reads.
-    let mut span = base.range();
-    let (animation, handles) = match arguments.value("--graph") {
-        Some(path) => {
-            let graph = Graph::from_json(&read_graph(path)?, &rig)?;
-            let stack = graph.compose(&rig, &base)?;
-            let sampled = graph.times(&base)?;
-            if let (Some(first), Some(last)) = (sampled.first(), sampled.last()) {
-                span = Some((*first, *last));
-            }
-            let layers = stack.layers();
-            let index = match arguments.value("--layer") {
-                Some(layer) => layer.parse()?,
-                None => layers.len(),
-            };
-            if index > layers.len() {
-                return Err(format!(
-                    "--layer {index} is past the last layer, {}",
-                    layers.len()
-                )
-                .into());
-            }
-            let mut animation = base.clone();
-            let mut handles = Controllers::new();
-            for layer in &layers[..index] {
-                animation.apply(&layer.delta);
-                handles.extend(&layer.controllers);
-            }
-            (animation, Some(handles))
-        }
-        None => {
-            if arguments.value("--layer").is_some() {
-                return Err("--layer wants --graph".into());
-            }
-            (base.clone(), None)
-        }
+    let layers = stack.layers();
+    let index: usize = match arguments.value("--layer") {
+        Some(layer) => layer.parse()?,
+        None => layers.len(),
     };
+    if index > layers.len() {
+        return Err(format!("--layer {index} is past the last layer, {}", layers.len()).into());
+    }
+    let (animation, rig, handles): (Animation, &Rig, Controllers) = if index == layers.len() {
+        (stack.animation().clone(), stack.rig(), stack.controllers())
+    } else {
+        (
+            stack.layer_before(index).clone(),
+            stack.layer_rig(index),
+            stack.layer_controllers_before(index).clone(),
+        )
+    };
+    let mut span = animation.range();
+    let sampled = graph.times(&animation)?;
+    if let (Some(first), Some(last)) = (sampled.first(), sampled.last()) {
+        span = Some((*first, *last));
+    }
 
     let times = times(arguments, &animation, span)?;
     let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
@@ -89,12 +73,11 @@ pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             name: name.to_owned(),
             samples: times
                 .iter()
-                .map(|&time| (time, animation.pose(&rig, time).world[joint].w_axis.truncate()))
+                .map(|&time| (time, animation.pose(rig, time).world[joint].w_axis.truncate()))
                 .collect(),
         });
     }
     for name in arguments.values("--controller") {
-        let handles = handles.as_ref().ok_or("--controller wants --graph")?;
         let samples = times
             .iter()
             .map(|&time| {
@@ -115,7 +98,7 @@ pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let view = arguments.value("--view").unwrap_or("side");
-    let (right, up) = axes(view, &rig, &animation, first)?;
+    let (right, up) = axes(view, rig, &animation, first)?;
     if arguments.flag("--json") {
         let json = serde_json::json!({
             "view": view,

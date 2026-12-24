@@ -352,7 +352,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    let config = graph(&stand);
+    let config = graph(&stand, &source);
     if json {
         println!("{}", config.to_json()?);
         return Ok(());
@@ -364,7 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (-stand.frame.left.x).atan2(-stand.frame.left.y),
         stand.frame.forward.x.atan2(stand.frame.forward.y),
     );
-    report_reach(&rig, &scene, skeleton, &stand)?;
+    report_reach(&source, &stand)?;
 
     std::fs::copy(&source, &output)?;
     if let Some(sidecar) = MainAxes::beside(&source) {
@@ -372,10 +372,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let stage = Stage::open(&output)?;
     let mut scene = CharacterScene::import(&stage)?;
-    let before = Animation::of(&scene, skeleton);
-    let stack = config.build(&rig)?.compose(&rig, &before)?;
+    let stack = config.build()?.compose()?;
     let solved = stack.animation();
-    let report = bake(&mut scene, &stage, skeleton, &rig, solved)?;
+    let report = bake(&mut scene, &stage, skeleton, stack.rig(), solved)?;
     stage.set_time_range(FIRST, LAST)?;
     scene.save(&stage)?;
     println!(
@@ -398,19 +397,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// and that lean is the solve's rather than the motion's — so it is said
 /// before the solve is asked for it, with how far short the pose is.
 fn report_reach(
-    rig: &Rig,
-    scene: &CharacterScene,
-    skeleton: usize,
+    source: &str,
     stand: &Stand,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut authored_nodes = authored_nodes(stand);
+    authored_nodes.insert(
+        0,
+        NodeConfig::Import {
+            id: "char".to_owned(),
+            asset: source.to_owned(),
+            skeleton: None,
+        },
+    );
     let authored = GraphConfig {
         times: times(),
-        nodes: authored_nodes(stand),
+        nodes: authored_nodes,
     };
-    let stack = authored
-        .build(rig)?
-        .compose(rig, &Animation::of(scene, skeleton))?;
+    let stack = authored.build()?.compose()?;
     let animation = stack.animation();
+    let rig = stack.rig();
     let contacts: [(&str, &str, f32, Box<dyn Fn(f64) -> Vec3>, &[(f64, f64)]); 3] = [
         (
             "LFoot",
@@ -1066,6 +1071,34 @@ fn times() -> Times {
 /// The nodes that write the motion's trend: the body, and nothing else. The
 /// pose they add up to is what the two solves start from, and what the
 /// contacts are checked against before the graph is composed.
+macro_rules! push_chain {
+    ($nodes:ident, $variant:ident { $($field:tt)* }) => {{
+        let input = $nodes
+            .last()
+            .map(|node: &NodeConfig| node.id().to_owned())
+            .unwrap_or_else(|| "char".to_owned());
+        let id = format!("n{}", $nodes.len());
+        $nodes.push(NodeConfig::$variant {
+            id,
+            input,
+            $($field)*
+        });
+    }};
+}
+
+/// Give the linear chain an import node to read from.
+fn with_char_import(mut nodes: Vec<NodeConfig>, source: &str) -> Vec<NodeConfig> {
+    nodes.insert(
+        0,
+        NodeConfig::Import {
+            id: "char".to_owned(),
+            asset: source.to_owned(),
+            skeleton: None,
+        },
+    );
+    nodes
+}
+
 fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
     let frame = &stand.frame;
     // The axis the body flips around. A turn about it is the same turn
@@ -1076,11 +1109,11 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
     // stance is measured in. Held at any other time, the body starts out
     // facing another way than the feet are put in, and the solve turns the
     // hips to square them up: the character stands sideways to its own stance.
-    let mut nodes = vec![NodeConfig::Freeze { at: FIRST }];
+    let mut nodes = vec![NodeConfig::Freeze { id: "freeze".to_owned(), input: "char".to_owned(), at: FIRST }];
 
     // The hips follow the jump: down into the crouch, up off the toes, a
     // parabola in the air, down into the squat, and back up.
-    nodes.push(NodeConfig::Move {
+    push_chain!(nodes, Move {
         joint: "Hips".to_owned(),
         to: Some(stand.hips.to_array()),
         by: Some(every_time(|time| {
@@ -1089,14 +1122,14 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
         })),
         emit: None,
     });
-    nodes.push(NodeConfig::Turn {
+    push_chain!(nodes, Turn {
         joint: "Hips".to_owned(),
         axis: axis.clone(),
         angle: every_time(|time| degrees(keyed(PELVIS_PITCH, time) - keyed(FLIP, time))),
         emit: None,
     });
     for (joint, share) in ["Torso", "Chest", "UpChest"].into_iter().zip(SPINE_SHARES) {
-        nodes.push(NodeConfig::Turn {
+        push_chain!(nodes, Turn {
             joint: joint.to_owned(),
             axis: axis.clone(),
             angle: every_time(|time| degrees(keyed(SPINE_PITCH, time) * share)),
@@ -1104,7 +1137,7 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
         });
     }
     for (joint, share) in [("Neck", 0.45), ("Head", 0.55)] {
-        nodes.push(NodeConfig::Turn {
+        push_chain!(nodes, Turn {
             joint: joint.to_owned(),
             axis: axis.clone(),
             angle: every_time(|time| degrees(keyed(HEAD_PITCH, time) * share)),
@@ -1118,7 +1151,7 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
     // the leg otherwise — a foot pinned to the world would leave the whole
     // turn of the leg to the ankle, and the ankle is not built for that.
     for side in [LEFT, RIGHT] {
-        nodes.push(NodeConfig::Turn {
+        push_chain!(nodes, Turn {
             joint: ["LFoot", "RFoot"][side].to_owned(),
             axis: AxisConfig::World(heel_axis(&stand.frame).to_array()),
             angle: every_time(|time| toe_lift(time)),
@@ -1129,10 +1162,18 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
 }
 
 /// The backflip as a graph: one node per thing the motion does.
-fn graph(stand: &Stand) -> GraphConfig {
+fn graph(stand: &Stand, source: &str) -> GraphConfig {
     let mut nodes = authored_nodes(stand);
-    nodes.push(coarse_body(stand));
-    nodes.push(fine_body(stand));
+    let last_input = nodes
+        .last()
+        .map(|node| node.id().to_owned())
+        .unwrap_or_else(|| "char".to_owned());
+    nodes.push(coarse_body(stand, "coarse".to_owned(), last_input));
+    let coarse_id = nodes
+        .last()
+        .map(|node| node.id().to_owned())
+        .unwrap_or_else(|| "coarse".to_owned());
+    nodes.push(fine_body(stand, "fine".to_owned(), coarse_id));
     // The right hand closes into a fist as it comes down to the ground.
     for (index, joint) in [
         "RIndex", "RIndexMid", "RIndexTip", "RMiddle", "RMiddleMid", "RMiddleTip", "RRing",
@@ -1141,7 +1182,7 @@ fn graph(stand: &Stand) -> GraphConfig {
     .iter()
     .enumerate()
     {
-        nodes.push(NodeConfig::Turn {
+        push_chain!(nodes, Turn {
             joint: (*joint).to_owned(),
             axis: AxisConfig::Local(Vec3::X.to_array()),
             angle: Track::through([
@@ -1156,7 +1197,7 @@ fn graph(stand: &Stand) -> GraphConfig {
 
     GraphConfig {
         times: times(),
-        nodes,
+        nodes: with_char_import(nodes, source),
     }
 }
 
@@ -1371,6 +1412,8 @@ fn fine_parameters() -> Vec<IkParameterConfig> {
 }
 
 fn body_node(
+    id: String,
+    input: String,
     stand: &Stand,
     parameters: Vec<IkParameterConfig>,
     targets: Vec<IkTargetConfig>,
@@ -1383,6 +1426,8 @@ fn body_node(
     }
     let limits = body_limits(&parameters);
     NodeConfig::IkGeneral {
+        id,
+        input,
         parameters,
         targets,
         constraints,
@@ -1402,8 +1447,10 @@ fn body_node(
 /// The coarse solve: the limbs, with fewer degrees of freedom. It carries the
 /// same temporal prior as the fine layer so the folds it finds are continuous
 /// across times, not a fresh answer to every frame.
-fn coarse_body(stand: &Stand) -> NodeConfig {
+fn coarse_body(stand: &Stand, id: String, input: String) -> NodeConfig {
     body_node(
+        id,
+        input,
         stand,
         coarse_parameters(),
         body_targets(stand, false),
@@ -1417,7 +1464,7 @@ fn coarse_body(stand: &Stand) -> NodeConfig {
 /// and the loss prefers this time's delta to stay near it. The body joints are
 /// held to the world orientation the nodes wrote by targets, so the fine motion
 /// refines the contacts and limbs rather than inventing a new trend.
-fn fine_body(stand: &Stand) -> NodeConfig {
+fn fine_body(stand: &Stand, id: String, input: String) -> NodeConfig {
     let mut targets = body_targets(stand, true);
     // An orientation target that names the joint itself reads the animation
     // this node is handed, and the coarse layer before it left the body where
@@ -1432,6 +1479,8 @@ fn fine_body(stand: &Stand) -> NodeConfig {
         });
     }
     body_node(
+        id,
+        input,
         stand,
         fine_parameters(),
         targets,

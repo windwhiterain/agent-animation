@@ -16,13 +16,15 @@
 //!   go up and the body hangs from the rings — and what it reached is held for
 //!   the level below: the wrists stay where that level left them as a
 //!   constraint the solve meets within `tolerance` or fails on.
-//! - **priority 0, below it: the swing.** Each ankle is drawn along a
-//!   fore-and-aft line at the depth it hangs at, `SWING` centimetres to either
-//!   side of straight down. What holds the body is the rings: a wrist on a
-//!   ring, the arm, the torso, the leg — the chain from a ring to an ankle is
-//!   at most `chain` long, and the line the ankle is drawn along leaves that
-//!   reach at its ends. There the ankle falls short. The shortfall is the
-//!   ankle's residual; the wrists stay on the rings to the tolerance.
+//! - **priority 0, below it: the swing.** Each ankle is drawn to a target
+//!   joint (`Swing_L`, `Swing_R`) on a second skeleton imported from
+//!   `examples/swing_targets.usda` and merged into the character's skeleton.
+//!   That skeleton's animation holds the swing curve, so the curve lives in
+//!   the asset rather than in the graph. What holds the body is the rings: a
+//!   wrist on a ring, the arm, the torso, the leg — the chain from a ring to
+//!   an ankle is at most `chain` long, and the swing line leaves that reach at
+//!   its ends. There the ankle falls short. The shortfall is the ankle's
+//!   residual; the wrists stay on the rings to the tolerance.
 //!
 //! At one priority the same pull would split between the two: with the same
 //! targets and weights all at 0, the hands come 4.98 and 4.40 cm off their
@@ -37,12 +39,12 @@
 
 use agent_animation::MainAxes;
 use agent_animation_graph::{
-    AnchorConfig, Animation, Curve, GraphConfig, IkComponentConfig, IkConstraintConfig,
-    IkLimitConfig, IkParameterConfig, IkTargetConfig, NodeConfig, ResidualKind, Rig, Spans, Times,
-    Track, animated_skeleton, bake,
+    AnchorConfig, GraphConfig, IkComponentConfig, IkConstraintConfig, IkLimitConfig,
+    IkParameterConfig, IkTargetConfig, NodeConfig, ResidualKind, Rig, Spans, Times, Track,
+    animated_skeleton, bake,
 };
 use agent_usd::{CharacterScene, Stage};
-use glam::{Mat3, Vec3};
+use glam::Vec3;
 
 /// The first and last time code of the authored clip.
 const FIRST: f64 = 101.0;
@@ -53,12 +55,12 @@ const LIFT: f32 = 60.0;
 /// Where a ring sits above its shoulder, as a fraction of the arm's length:
 /// short of the whole reach, so the arm has room to bend.
 const RING: f32 = 0.97;
-/// How deep the swing line hangs below the rings, as a fraction of the chain
-/// from a ring to an ankle: short of the whole chain, so the swing is met
-/// straight down and falls short at its ends.
-const DROP: f32 = 0.97;
-/// How far either side of straight down an ankle is drawn, in cm.
+/// How far either side of straight down the swing line goes, in cm: the curve
+/// is in `examples/swing_targets.usda` and the report prints what it came to.
 const SWING: f32 = 50.0;
+
+/// The asset that holds the swing curve on two target joints.
+const SWING_ASSET: &str = "examples/swing_targets.usda";
 
 /// How hard a level's targets are drawn: within a level that is the one
 /// weighted loss, so it decides what a level pays for with what.
@@ -103,20 +105,15 @@ const LIMIT_ROOMS: &[(&str, Limit)] = &[
     ("RFoot", Limit { axis: None, swing: Some(1.75), twist: (-1.1, 1.1) }),
 ];
 
-/// Where the body hangs and what the swing is measured against: everything
-/// the graph's configuration needs that has to be read from the asset.
+/// Where the body hangs and where the rings are: everything the graph's
+/// configuration needs that has to be read from the character asset.
 struct Body {
-    /// Which way the character faces, horizontally.
-    forward: Vec3,
     /// Where the hips are lifted to.
     hips: Vec3,
     /// Where each ring is, and the longest the chain from it to an ankle can
     /// be: wrist to ring, shoulder, hip joint, ankle, all in a line.
     ring: [Vec3; 2],
     chain: [f32; 2],
-    /// Where an ankle hangs: straight under its hip joint, at the depth the
-    /// swing line is drawn at.
-    hang: [Vec3; 2],
     /// Every joint that has a parent: the bones the solve keeps rigid.
     bones: Vec<String>,
 }
@@ -134,13 +131,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stage = Stage::open(&source)?;
     let scene = CharacterScene::import(&stage)?;
     let skeleton = animated_skeleton(&scene).ok_or("the asset has no animated skeleton")?;
-    let axes = match MainAxes::beside(&source) {
-        Some(sidecar) => MainAxes::load(&sidecar)?,
-        None => MainAxes::default(),
-    };
-    let rig = Rig::new(scene.skeletons[skeleton].clone(), axes);
     let body = Body::new(&scene, skeleton);
-    let config = graph(&body);
+    let config = graph(&body, &source);
     if json {
         println!("{}", config.to_json()?);
         return Ok(());
@@ -159,9 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let stage = Stage::open(&output)?;
     let mut scene = CharacterScene::import(&stage)?;
-    let before = Animation::of(&scene, skeleton);
-    let stack = config.build(&rig)?.compose(&rig, &before)?;
-    let report = bake(&mut scene, &stage, skeleton, &rig, stack.animation())?;
+    let stack = config.build()?.compose()?;
+    let report = bake(&mut scene, &stage, skeleton, stack.rig(), stack.animation())?;
     stage.set_time_range(FIRST, LAST)?;
     scene.save(&stage)?;
     println!(
@@ -169,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.keys, report.times
     );
 
-    report_swing(&rig, &body, &stack)?;
+    report_swing(stack.rig(), &body, &stack)?;
     Ok(())
 }
 
@@ -186,14 +177,9 @@ impl Body {
         let up = Vec3::Z;
         let lift = up * LIFT;
         let hips = at("Hips") + lift;
-        // The way the character faces: the hips' own Y axis, laid flat.
-        let hips_frame = Mat3::from_mat4(pose.world[definition.joint_index("Hips").expect("Hips")]);
-        let facing = hips_frame * Vec3::Y;
-        let forward = Vec3::new(facing.x, facing.y, 0.0).normalize_or_zero();
 
         let mut ring = [Vec3::ZERO; 2];
         let mut chain = [0.0_f32; 2];
-        let mut hang = [Vec3::ZERO; 2];
         for side in [LEFT, RIGHT] {
             let names = [
                 ["LArm", "LElbow", "LHand", "LLeg", "LKnee", "LFoot"],
@@ -211,18 +197,11 @@ impl Body {
             let leg = (knee - hip_joint).length() + (ankle - knee).length();
             ring[side] = arm + up * (RING * reach);
             chain[side] = reach + (hip_joint - arm).length() + leg;
-            hang[side] = Vec3::new(
-                hip_joint.x,
-                hip_joint.y,
-                ring[side].z - DROP * chain[side],
-            );
         }
         Self {
-            forward,
             hips,
             ring,
             chain,
-            hang,
             bones: definition
                 .joints
                 .iter()
@@ -231,12 +210,6 @@ impl Body {
                 .map(|(name, _)| name.clone())
                 .collect(),
         }
-    }
-
-    /// Where the ankle is drawn at `time`: `the hang` swung `SWING` centimetres
-    /// forward or back, one whole swing over the clip.
-    fn ankle_at(&self, side: usize, time: f64) -> Vec3 {
-        self.hang[side] + self.forward * (SWING * self.swing(time))
     }
 
     /// How far into the swing `time` is: zero straight down, ±1 at its ends.
@@ -248,7 +221,7 @@ impl Body {
 
 /// The rings and the swing as a graph: a frozen pose lifted clear of the
 /// ground, and one solve with the hands above the feet.
-fn graph(body: &Body) -> GraphConfig {
+fn graph(body: &Body, source: &str) -> GraphConfig {
     let mut parameters = vec![IkParameterConfig::Joint("Hips".to_owned())];
     for name in [
         "LArm", "LElbow", "LHand", "RArm", "RElbow", "RHand", "LLeg", "LKnee", "LFoot", "RLeg",
@@ -270,11 +243,12 @@ fn graph(body: &Body) -> GraphConfig {
             priority: HANDS,
         });
     }
-    // The level below: each ankle along the swing.
+    // The level below: each ankle drawn to its swing target joint, whose
+    // curve comes from the imported swing skeleton's animation.
     for side in [LEFT, RIGHT] {
         targets.push(IkTargetConfig::Position {
             joint: ["LFoot", "RFoot"][side].to_owned(),
-            position: AnchorConfig::Path(every_time(|time| body.ankle_at(side, time).to_array())),
+            position: AnchorConfig::Joint(["Swing_L", "Swing_R"][side].to_owned()),
             weight: Track::held(FOOT_DRAW),
             priority: FEET,
         });
@@ -313,14 +287,36 @@ fn graph(body: &Body) -> GraphConfig {
             step: Some(1.0),
         },
         nodes: vec![
-            NodeConfig::Freeze { at: FIRST },
+            NodeConfig::Import {
+                id: "char".to_owned(),
+                asset: source.to_owned(),
+                skeleton: None,
+            },
+            NodeConfig::Import {
+                id: "swing".to_owned(),
+                asset: SWING_ASSET.to_owned(),
+                skeleton: None,
+            },
+            NodeConfig::Freeze {
+                id: "freeze".to_owned(),
+                input: "char".to_owned(),
+                at: FIRST,
+            },
             NodeConfig::Move {
+                id: "lift".to_owned(),
+                input: "freeze".to_owned(),
                 joint: "Hips".to_owned(),
                 to: Some(body.hips.to_array()),
                 by: None,
                 emit: None,
             },
+            NodeConfig::Merge {
+                id: "rig".to_owned(),
+                inputs: vec!["lift".to_owned(), "swing".to_owned()],
+            },
             NodeConfig::IkGeneral {
+                id: "solve".to_owned(),
+                input: "rig".to_owned(),
                 parameters,
                 targets,
                 constraints,
@@ -337,16 +333,6 @@ fn graph(body: &Body) -> GraphConfig {
             },
         ],
     }
-}
-
-/// The bones the skeleton has: each joint and its parent, in the order the rig
-/// has them. Read once from the rig the solve runs against.
-fn every_time<V: Curve>(value: impl Fn(f64) -> V) -> Track<V> {
-    Track::through(
-        (FIRST as i64..=LAST as i64)
-            .map(|time| (time as f64, value(time as f64)))
-            .collect::<Vec<_>>(),
-    )
 }
 
 /// What a frame of the swing came to: the feet's shortfall against the hands'

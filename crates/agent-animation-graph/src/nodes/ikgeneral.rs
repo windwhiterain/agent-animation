@@ -3850,10 +3850,14 @@ mod tests {
     #[test]
     fn a_path_anchor_moves_with_time() {
         let (rig, animation) = clipped(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
-        let graph = GraphConfig::from_json(
+        let config = GraphConfig::from_json(
             r#"{
               "times": { "start": 0, "end": 2, "step": 2 },
-              "nodes": [{
+              "nodes": [
+              { "id": "src", "type": "import", "asset": "unused.usda" },
+              {
+                "id": "solve",
+                "input": "src",
                 "type": "ik_general",
                 "parameters": [{ "joint": "J0", "components": ["rotation"] }],
                 "targets": [{
@@ -3865,10 +3869,8 @@ mod tests {
               }]
             }"#,
         )
-        .unwrap()
-        .build(&rig)
         .unwrap();
-        let node = &graph.nodes()[0];
+        let node = config.nodes[1].build(&rig).unwrap();
         for (time, point) in [(0.0, Vec3::Y), (2.0, Vec3::X)] {
             let output = node
                 .apply(Input {
@@ -4124,7 +4126,11 @@ mod tests {
         let config = GraphConfig::from_json(
             r#"{
               "times": { "start": 0, "end": 0, "step": 1 },
-              "nodes": [{
+              "nodes": [
+              { "id": "src", "type": "import", "asset": "unused.usda" },
+              {
+                "id": "solve",
+                "input": "src",
                 "type": "ik_general",
                 "parameters": [{ "joint": "J0", "components": ["rotation"] }],
                 "targets": [],
@@ -4135,10 +4141,9 @@ mod tests {
               }]
             }"#,
         )
-        .unwrap()
-        .build(&rig)
         .unwrap();
-        let output = config.nodes()[0]
+        let node = config.nodes[1].build(&rig).unwrap();
+        let output = node
             .apply(Input {
                 rig: &rig,
                 animation: &animation,
@@ -4170,7 +4175,11 @@ mod tests {
         let config = GraphConfig::from_json(
             r#"{
               "times": {"start": 0, "end": 2, "step": 1},
-              "nodes": [{
+              "nodes": [
+              { "id": "src", "type": "import", "asset": "unused.usda" },
+              {
+                "id": "solve",
+                "input": "src",
                 "type": "ik_general",
                 "parameters": [
                   "J0",
@@ -4187,8 +4196,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let graph = config.build(&rig).unwrap();
-        assert_eq!(graph.nodes()[0].kind(), "ik_general");
+        let graph = config.build().unwrap();
+        assert_eq!(config.nodes[1].kind(), "ik_general");
         assert_eq!(
             graph.times(&Animation::default()).unwrap(),
             vec![0.0, 1.0, 2.0]

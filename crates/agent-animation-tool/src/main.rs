@@ -6,28 +6,27 @@
 //! agent-animation-tool measure  <asset> [--skeleton <path>] [--from T] [--to T] [--step S] [--json]
 //!     (--distance <joint>:<x>,<y>,<z> | --height <joint>:<ground>
 //!      | --between <a>:<b> | --angle <a>:<b>:<c>)...
-//! agent-animation-tool run      <asset> --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
-//! agent-animation-tool paths    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
-//!     [--graph <file|-> [--layer N]] [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
+//! agent-animation-tool run      --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
+//! agent-animation-tool paths    --graph <file|-> [--layer N] [--from T] [--to T] [--step S]
+//!     [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
 //!     (--joint <joint> | --controller <handle>)...
 //! agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
 //!     [--threshold N] [--json]
-//! agent-animation-tool layers   <asset> [--skeleton <path>] --graph <file|->
-//!     [--layer N] [--at T] [--json]
+//! agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--skeleton <path>] [--json]
 //! ```
 //!
 //! `describe` prints what a graph has to be written against: joints and their
 //! parents, where they sit and how long their bones are, the axis rules' stick
 //! for each, the clip's keys and the stretch that plays, and the stage's rate.
 //! `measure` prints numbers over a stretch of a clip. `run` composes a graph
-//! written as JSON and, with `--out`, bakes it into a copy of the asset.
-//! `paths` prints where a joint or a handle is at every sampled time, and with
-//! `--out` draws the trajectories into a picture. `jumps` prints every joint
-//! whose speed changes abruptly between two steps — the corners in the
-//! trajectories `paths` draws — sharpest first. `layers` prints what each layer
-//! of a graph wrote, moved, turned and added, and what each solve asked for
-//! and did not get: worst first over the clip, or every residual of one
-//! sampled time with `--at`.
+//! written as JSON — whose scenes come from its own `import` nodes — and, with
+//! `--out`, bakes it into a copy of the imported scene. `paths` prints where a
+//! joint or a handle is at every sampled time, and with `--out` draws the
+//! trajectories into a picture. `jumps` prints every joint whose speed changes
+//! abruptly between two steps — the corners in the trajectories `paths` draws
+//! — sharpest first. `layers` prints what each layer of a graph wrote, moved,
+//! turned and added, and what each solve asked for and did not get: worst
+//! first over the clip, or every residual of one sampled time with `--at`.
 
 mod arguments;
 mod asset;
@@ -50,11 +49,10 @@ const USAGE: &str = "usage:
        | --between <a>:<b> | --angle <a>:<b>:<c>)...
   agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
       [--threshold N] [--json]
-  agent-animation-tool layers   <asset> [--skeleton <path>] --graph <file|->
-      [--layer N] [--at T] [--json]
-  agent-animation-tool run      <asset> --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
-  agent-animation-tool paths    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
-      [--graph <file|-> [--layer N]] [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
+  agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--skeleton <path>] [--json]
+  agent-animation-tool run      --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
+  agent-animation-tool paths    --graph <file|-> [--layer N] [--from T] [--to T] [--step S]
+      [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
       (--joint <joint> | --controller <handle>)...";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

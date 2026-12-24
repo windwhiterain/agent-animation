@@ -1,11 +1,13 @@
-//! An animation graph: a stack of nodes over a clip.
+//! An animation graph: a DAG of nodes over imported scenes.
 //!
-//! A node reads the animation composed so far, its own configuration and the
-//! controllers the nodes before it handed on, and answers a sparse delta — the
-//! keys it changes, and nothing else — together with the controllers it hands
-//! on. A [`Graph`] is a stack of such nodes: each layer's delta is applied to
-//! the animation the next node reads, so a node sees everything before it. The
-//! [`Stack`] a graph composes is the result.
+//! An `import` node brings a scene in from an asset (or an in-memory override
+//! passed to [`Graph::compose_with`]) and a `merge` node joins two flows into
+//! one skeleton and animation. Every other node names its `input` flow, reads
+//! that flow's rig, animation and controllers, and answers a sparse delta —
+//! the keys it changes, and nothing else — together with the controllers it
+//! hands on. The graph runs in topological order, applying each layer's delta
+//! to its flow. The [`Stack`] a graph composes holds the layers and the final
+//! flow.
 //!
 //! The animation at a node's boundary is a whole clip: every joint's three
 //! components keyed on their own times and joined by `agent_usd::spline`. A
@@ -30,6 +32,7 @@ mod controllers;
 mod delta;
 mod describe;
 mod graph;
+mod merge;
 mod measure;
 mod node;
 mod nodes;
@@ -52,7 +55,7 @@ pub use delta::{Delta, JointDelta};
 pub use describe::{
     ClipDescription, Description, JointDescription, SkeletonDescription, describe,
 };
-pub use graph::{Graph, Layer, Stack};
+pub use graph::{Flow, Graph, Layer, Stack};
 pub use measure::{Measure, Measurement, ground, measure};
 pub use node::{GraphError, Input, Node, Output};
 pub use nodes::{

@@ -4,17 +4,20 @@
 //! {
 //!   "times": { "start": 101, "end": 173, "step": 1 },
 //!   "nodes": [
-//!     { "type": "freeze", "at": 0 },
-//!     { "type": "ik_2bone", "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+//!     { "id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc" },
+//!     { "id": "hold", "type": "freeze", "input": "char", "at": 0 },
+//!     { "type": "ik_2bone", "id": "leg", "input": "hold", "root": "LLeg",
+//!       "middle": "LKnee", "end": "LFoot",
 //!       "target": { "controller": "foot.L" }, "pole": { "direction": [0, -1, 0] },
 //!       "weight": [[105, 0], [131, 1]] }
 //!   ]
 //! }
 //! ```
 //!
-//! A node that turns or pushes needs an axis or a direction, and a graph that
-//! reads a file needs the joints it names to be in the rig; both are settled
-//! when the configuration is built, not while it runs.
+//! The graph is a DAG: every node has a unique `id`, an `import` node brings an
+//! asset's scene in and has no `input`, a `merge` node takes `inputs` and every
+//! other node takes one `input`. A step node is built against its input flow's
+//! rig, so the joints it names are settled against the rig it actually reads.
 
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -97,14 +100,34 @@ impl Times {
     }
 }
 
-/// One node, by kind.
+/// One node, by kind. `id` is unique in the graph; `input` (or `inputs` on
+/// `merge`) names the node whose flow this one reads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeConfig {
-    /// Hold the animation at the pose of one time.
-    Freeze { at: f64 },
+    /// Bring an asset's scene into the graph: its skeleton (the named prim
+    /// path, or the first animated skeleton), its clip animation and the axis
+    /// rules beside the asset. The only node that names an asset path.
+    Import {
+        id: String,
+        asset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skeleton: Option<String>,
+    },
+    /// Merge two scene flows into one: the first input's joints followed by
+    /// the second's, one animation holding both inputs' tracks and the union
+    /// of their ranges.
+    Merge {
+        id: String,
+        inputs: Vec<String>,
+    },
+    Freeze {
+        id: String,
+        input: String, at: f64 },
     /// Move a joint to a world position, plus an offset over time.
     Move {
+        id: String,
+        input: String,
         joint: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<[f32; 3]>,
@@ -115,6 +138,8 @@ pub enum NodeConfig {
     },
     /// Turn a joint about an axis by an angle over time.
     Turn {
+        id: String,
+        input: String,
         joint: String,
         axis: AxisConfig,
         angle: Track<f32>,
@@ -124,6 +149,8 @@ pub enum NodeConfig {
     /// Turn a joint's whole world transform about a point by an angle over
     /// time.
     Pivot {
+        id: String,
+        input: String,
         joint: String,
         about: AnchorConfig,
         axis: [f32; 3],
@@ -133,6 +160,8 @@ pub enum NodeConfig {
     },
     /// Hold a joint's world position, its world orientation, or both.
     Pin {
+        id: String,
+        input: String,
         joint: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position: Option<AnchorConfig>,
@@ -143,6 +172,8 @@ pub enum NodeConfig {
     },
     /// Swing a joint's stick toward a direction over time.
     Aim {
+        id: String,
+        input: String,
         joint: String,
         direction: Track<[f32; 3]>,
         #[serde(default = "full")]
@@ -153,6 +184,8 @@ pub enum NodeConfig {
     /// Solve a two-bone limb toward a target.
     #[serde(rename = "ik_2bone")]
     Ik2Bone {
+        id: String,
+        input: String,
         root: String,
         middle: String,
         end: String,
@@ -167,6 +200,8 @@ pub enum NodeConfig {
     /// subject to constraints and limits.
     #[serde(rename = "ik_general")]
     IkGeneral {
+        id: String,
+        input: String,
         parameters: Vec<IkParameterConfig>,
         targets: Vec<IkTargetConfig>,
         /// What the solve must meet exactly.
@@ -531,16 +566,72 @@ impl PoleConfig {
 }
 
 impl NodeConfig {
-    /// Build the node this configuration describes for `rig`.
+    /// The node's unique id.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Import { id, .. }
+            | Self::Merge { id, .. }
+            | Self::Freeze { id, .. }
+            | Self::Move { id, .. }
+            | Self::Turn { id, .. }
+            | Self::Pivot { id, .. }
+            | Self::Pin { id, .. }
+            | Self::Aim { id, .. }
+            | Self::Ik2Bone { id, .. }
+            | Self::IkGeneral { id, .. } => id,
+        }
+    }
+
+    /// The id of the node this step reads, or `None` for an `import` or
+    /// `merge` node (a merge's inputs are its `inputs` list).
+    pub fn input(&self) -> Option<&str> {
+        match self {
+            Self::Import { .. } | Self::Merge { .. } => None,
+            Self::Freeze { input, .. }
+            | Self::Move { input, .. }
+            | Self::Turn { input, .. }
+            | Self::Pivot { input, .. }
+            | Self::Pin { input, .. }
+            | Self::Aim { input, .. }
+            | Self::Ik2Bone { input, .. }
+            | Self::IkGeneral { input, .. } => Some(input),
+        }
+    }
+
+    /// What the node is called in a configuration file.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Import { .. } => "import",
+            Self::Merge { .. } => "merge",
+            Self::Freeze { .. } => "freeze",
+            Self::Move { .. } => "move",
+            Self::Turn { .. } => "turn",
+            Self::Pivot { .. } => "pivot",
+            Self::Pin { .. } => "pin",
+            Self::Aim { .. } => "aim",
+            Self::Ik2Bone { .. } => "ik_2bone",
+            Self::IkGeneral { .. } => "ik_general",
+        }
+    }
+
+    /// Build a step node for `rig`. `import` and `merge` change which flow a
+    /// step reads rather than writing a delta, so the graph runs them itself.
     pub fn build(&self, rig: &Rig) -> Result<Box<dyn Node>, GraphError> {
         Ok(match self {
-            Self::Freeze { at } => Box::new(Freeze { at: *at }),
+            Self::Import { .. } | Self::Merge { .. } => {
+                return Err(GraphError::Config(format!(
+                    "{} node {} does not build against one rig",
+                    self.kind(),
+                    self.id()
+                )));
+            }
+            Self::Freeze { at, .. } => Box::new(Freeze { at: *at }),
             Self::Move {
                 joint: name,
                 to,
                 by,
                 emit,
-            } => Box::new(Move {
+                .. } => Box::new(Move {
                 joint: joint(rig, name)?,
                 to: to.map(Vec3::from_array),
                 by: by.clone(),
@@ -551,7 +642,7 @@ impl NodeConfig {
                 axis: axis_config,
                 angle,
                 emit,
-            } => Box::new(Turn {
+                .. } => Box::new(Turn {
                 joint: joint(rig, name)?,
                 axis: match axis_config {
                     AxisConfig::World(axis) => Axis::World(direction(*axis)?),
@@ -566,7 +657,7 @@ impl NodeConfig {
                 axis,
                 angle,
                 emit,
-            } => Box::new(Pivot {
+                .. } => Box::new(Pivot {
                 joint: joint(rig, name)?,
                 about: about.resolve(rig)?,
                 axis: direction(*axis)?,
@@ -578,7 +669,7 @@ impl NodeConfig {
                 position,
                 orientation,
                 emit,
-            } => Box::new(Pin {
+                .. } => Box::new(Pin {
                 joint: joint(rig, name)?,
                 position: position
                     .as_ref()
@@ -595,7 +686,7 @@ impl NodeConfig {
                 direction: aim,
                 weight,
                 emit,
-            } => Box::new(Aim {
+                .. } => Box::new(Aim {
                 joint: joint(rig, name)?,
                 direction: aim.clone(),
                 weight: weight.clone(),
@@ -609,7 +700,7 @@ impl NodeConfig {
                 pole,
                 weight,
                 emit,
-            } => Box::new(Ik2Bone {
+                .. } => Box::new(Ik2Bone {
                 root: joint(rig, root)?,
                 middle: joint(rig, middle)?,
                 end: joint(rig, end)?,
@@ -632,7 +723,7 @@ impl NodeConfig {
                 warm_weight,
                 recenter,
                 emit,
-            } => Box::new(IkGeneral {
+                .. } => Box::new(IkGeneral {
                 parameters: parameters
                     .iter()
                     .map(|parameter| parameter.resolve(rig))
@@ -746,9 +837,12 @@ impl OrientationConfig {
 }
 
 impl GraphConfig {
-    /// Read a graph from JSON.
+    /// Read a graph from JSON, checking that its ids and inputs form a DAG.
     pub fn from_json(text: &str) -> Result<Self, GraphError> {
-        serde_json::from_str(text).map_err(|error| GraphError::Config(error.to_string()))
+        let config: Self = serde_json::from_str(text)
+            .map_err(|error| GraphError::Config(error.to_string()))?;
+        crate::graph::topological_order(&config.nodes)?;
+        Ok(config)
     }
 
     /// The graph as JSON.
@@ -756,21 +850,17 @@ impl GraphConfig {
         serde_json::to_string_pretty(self).map_err(|error| GraphError::Config(error.to_string()))
     }
 
-    /// Build the graph for `rig`: every joint it names is looked up here.
-    pub fn build(&self, rig: &Rig) -> Result<Graph, GraphError> {
-        let nodes = self
-            .nodes
-            .iter()
-            .map(|node| node.build(rig))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Graph::new(self.times.clone(), nodes))
+    /// Build the DAG: every joint reference is looked up when the graph
+    /// runs, against the rig of the flow that node reads.
+    pub fn build(&self) -> Result<Graph, GraphError> {
+        Graph::new(self.times.clone(), self.nodes.clone())
     }
 }
 
 impl Graph {
-    /// Read a graph from JSON and build it for `rig`.
-    pub fn from_json(text: &str, rig: &Rig) -> Result<Self, GraphError> {
-        GraphConfig::from_json(text)?.build(rig)
+    /// Read a graph from JSON.
+    pub fn from_json(text: &str) -> Result<Self, GraphError> {
+        GraphConfig::from_json(text)?.build()
     }
 }
 

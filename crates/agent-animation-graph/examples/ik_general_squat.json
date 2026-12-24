@@ -1,15 +1,16 @@
 {
   "times": { "start": 101.0, "end": 173.0, "step": 1.0 },
   "nodes": [
-    { "type": "freeze", "at": 0.0 },
+    { "id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc" },
+    { "id": "n0", "input": "char", "type": "freeze", "at": 0.0 },
 
-    { "type": "move", "joint": "LFoot", "to": [6.4661508, 0.3682146, 10.530884], "emit": "foot.L" },
-    { "type": "pin", "joint": "LFoot", "orientation": "reference", "emit": "foot.L" },
-    { "type": "move", "joint": "RFoot", "to": [-7.1256194, 16.376457, 10.530884], "emit": "foot.R" },
-    { "type": "pin", "joint": "RFoot", "orientation": "reference", "emit": "foot.R" },
+    { "id": "n1", "input": "n0", "type": "move", "joint": "LFoot", "to": [6.4661508, 0.3682146, 10.530884], "emit": "foot.L" },
+    { "id": "n2", "input": "n1", "type": "pin", "joint": "LFoot", "orientation": "reference", "emit": "foot.L" },
+    { "id": "n3", "input": "n2", "type": "move", "joint": "RFoot", "to": [-7.1256194, 16.376457, 10.530884], "emit": "foot.R" },
+    { "id": "n4", "input": "n3", "type": "pin", "joint": "RFoot", "orientation": "reference", "emit": "foot.R" },
 
     {
-      "type": "move",
+      "id": "n5", "input": "n4", "type": "move",
       "joint": "Hips",
       "to": [-0.9876913, 7.9630103, 73.04714],
       "by": [[105.0, [0.0, 0.0, 0.0]], [131.0, [6.8715577, 5.8122015, -44.0]], [143.0, [6.8715577, 5.8122015, -44.0]], [167.0, [0.0, 0.0, 0.0]]],
@@ -17,7 +18,7 @@
     },
 
     {
-      "type": "ik_general",
+      "id": "n6", "input": "n5", "type": "ik_general",
       "parameters": [
         { "joint": "LLeg", "components": ["rotation"] },
         { "joint": "LKnee", "components": ["rotation"] },
@@ -54,7 +55,7 @@
     },
 
     {
-      "type": "ik_general",
+      "id": "n7", "input": "n6", "type": "ik_general",
       "parameters": [
         { "joint": "RLeg", "components": ["rotation"] },
         { "joint": "RKnee", "components": ["rotation"] },
@@ -91,7 +92,7 @@
     },
 
     {
-      "type": "ik_general",
+      "id": "n8", "input": "n7", "type": "ik_general",
       "parameters": [
         { "joint": "RArm", "components": ["rotation"] },
         { "joint": "RElbow", "components": ["rotation"] },
@@ -111,17 +112,17 @@
       "emit": "solved.hand.R"
     },
 
-    { "type": "turn", "joint": "RIndex", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
-    { "type": "turn", "joint": "RIndexMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
-    { "type": "turn", "joint": "RIndexTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
-    { "type": "turn", "joint": "RMiddle", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
-    { "type": "turn", "joint": "RMiddleMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
-    { "type": "turn", "joint": "RMiddleTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
-    { "type": "turn", "joint": "RRing", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
-    { "type": "turn", "joint": "RRingMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
-    { "type": "turn", "joint": "RRingTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
-    { "type": "turn", "joint": "RPinky", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
-    { "type": "turn", "joint": "RPinkyMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
-    { "type": "turn", "joint": "RPinkyTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] }
+    { "id": "n9", "input": "n8", "type": "turn", "joint": "RIndex", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
+    { "id": "n10", "input": "n9", "type": "turn", "joint": "RIndexMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
+    { "id": "n11", "input": "n10", "type": "turn", "joint": "RIndexTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
+    { "id": "n12", "input": "n11", "type": "turn", "joint": "RMiddle", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
+    { "id": "n13", "input": "n12", "type": "turn", "joint": "RMiddleMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
+    { "id": "n14", "input": "n13", "type": "turn", "joint": "RMiddleTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
+    { "id": "n15", "input": "n14", "type": "turn", "joint": "RRing", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
+    { "id": "n16", "input": "n15", "type": "turn", "joint": "RRingMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
+    { "id": "n17", "input": "n16", "type": "turn", "joint": "RRingTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] },
+    { "id": "n18", "input": "n17", "type": "turn", "joint": "RPinky", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.8726646]] },
+    { "id": "n19", "input": "n18", "type": "turn", "joint": "RPinkyMid", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 1.0471976]] },
+    { "id": "n20", "input": "n19", "type": "turn", "joint": "RPinkyTip", "axis": { "local": [1.0, 0.0, 0.0] }, "angle": [[129.0, 0.0], [137.0, 0.6981317]] }
   ]
 }

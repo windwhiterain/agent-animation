@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use agent_animation_graph::{Animation, Graph, Layer, Residual, ResidualKind, Rig, Stack};
+use agent_animation_graph::{Animation, Layer, Residual, ResidualKind, Rig, Stack};
 use glam::{Mat3, Vec3};
 
 use crate::corner::corners;
@@ -45,36 +45,30 @@ pub struct Summary {
     pub held: Vec<Residual>,
 }
 
-/// Every layer's summary, or only the one `selected` names. The stack is
-/// replayed delta by delta, because how far a layer moved a joint is the
-/// distance between the animation it read and the one it wrote, and both
-/// poses have to be evaluated to know it.
-pub fn summarize(
-    rig: &Rig,
-    base: &Animation,
-    stack: &Stack,
-    graph: &Graph,
-    times: &[f64],
-    selected: Option<usize>,
-) -> Vec<Summary> {
-    let mut animation = base.clone();
+/// Every layer's summary, or only the one `selected` names. Each layer is
+/// compared against the animation and rig of its own input flow, so a layer
+/// in a DAG branch is measured against what it really read.
+pub fn summarize(stack: &Stack, times: &[f64], selected: Option<usize>) -> Vec<Summary> {
     let mut summaries = Vec::new();
-    for (index, (layer, node)) in stack.layers().iter().zip(graph.nodes()).enumerate() {
-        let wanted = selected.is_none_or(|only| only == index);
-        let before = wanted.then(|| trace(rig, &animation, times));
-        animation.apply(&layer.delta);
-        if let Some(before) = before {
-            let after = trace(rig, &animation, times);
-            summaries.push(summarize_layer(
-                index,
-                node.kind(),
-                layer,
-                rig,
-                times,
-                &before,
-                &after,
-            ));
+    for (index, layer) in stack.layers().iter().enumerate() {
+        if selected.is_some_and(|only| only != index) {
+            continue;
         }
+        let rig = stack.layer_rig(index);
+        let before_animation = stack.layer_before(index);
+        let mut after_animation = before_animation.clone();
+        after_animation.apply(&layer.delta);
+        let before = trace(rig, before_animation, times);
+        let after = trace(rig, &after_animation, times);
+        summaries.push(summarize_layer(
+            index,
+            stack.kinds().get(index).copied().unwrap_or("node"),
+            layer,
+            rig,
+            times,
+            &before,
+            &after,
+        ));
     }
     summaries
 }
@@ -266,6 +260,9 @@ fn summarize_layer(
     let mut moved = None;
     let mut turned = None;
     for &joint in &written {
+        if joint >= before.places.len() {
+            continue;
+        }
         for (sample, &time) in times.iter().enumerate() {
             moved = keep(
                 moved,

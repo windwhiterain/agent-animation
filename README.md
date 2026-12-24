@@ -124,7 +124,7 @@ cargo run -p agent-animation-graph --example squat_pick
 ```powershell
 cargo run -p agent-animation-tool -- describe examples/HumanFemale.walk.usdc
 cargo run -p agent-animation-tool -- measure examples/HumanFemale.squat_pick.usdc --height Hips:0 --angle LLeg:LKnee:LFoot
-cargo run -p agent-animation-tool -- run examples/HumanFemale.walk.usdc --graph squat.json --out copy.usdc
+cargo run -p agent-animation-tool -- run --graph squat.json --out copy.usdc
 ```
 
 `docs/animation-graph.md` records the graph's shape and the reasons for it; `docs/agent-editing.md` records what authoring this clip took before it, and what the editor would have to offer for an agent to do it by asking instead of solving.

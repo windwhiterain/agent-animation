@@ -54,6 +54,12 @@ impl Animation {
         }
     }
 
+    /// An animation from tracks and a playback range, without re-reading a
+    /// scene: how `merge` keeps the exact union range of its inputs.
+    pub(crate) fn from_parts(tracks: Vec<JointTrack>, range: Option<(f64, f64)>) -> Self {
+        Self { tracks, range }
+    }
+
     /// The keys, one track per joint of the rig the animation was built for.
     pub fn tracks(&self) -> &[JointTrack] {
         &self.tracks
