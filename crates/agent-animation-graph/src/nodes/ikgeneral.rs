@@ -19,8 +19,7 @@ use crate::residual::{Residual, ResidualKind};
 use crate::rig::Rig;
 use crate::numeric::{
     dcompose, dmat4, dpose_matrix, dquat, dexponential, drotation_vector, dswing_twist, dusd,
-    left_jacobian_inverse, limit_rotation_jacobian, linear_rotation_jacobian,
-    position_rotation_jacobian, prior_rotation_jacobian, swing_twist_jacobian,
+    left_jacobian, left_jacobian_inverse, skew, swing_twist_jacobian,
 };
 use crate::span::Spans;
 use crate::track::Track;
@@ -863,6 +862,11 @@ impl IkGeneral {
             starts: BTreeMap::new(),
             starts_flat: Vec::new(),
             groups: Vec::new(),
+            target_groups: Vec::new(),
+            eq_groups: Vec::new(),
+            eq_basis_inv: Vec::new(),
+            base_rot_conj: Vec::new(),
+            warm_exp: Vec::new(),
             targets,
             equalities,
             limits: Vec::new(),
@@ -933,6 +937,51 @@ impl IkGeneral {
             .collect();
         problem.groups = problem.starts_flat.clone();
         problem.groups.sort_unstable_by_key(|group| group.2);
+        problem.target_groups = problem
+            .targets
+            .iter()
+            .map(|target| {
+                let k = match *target {
+                    ResolvedTarget::Position { joint, .. } | ResolvedTarget::Orientation { joint, .. } => joint,
+                };
+                problem.groups.iter().copied().filter(|&(joint, _, _)| affects(rig, joint, k)).collect()
+            })
+            .collect();
+        problem.eq_groups = problem
+            .equalities
+            .iter()
+            .map(|constraint| {
+                let k = match *constraint {
+                    ResolvedConstraint::Position { joint, .. }
+                    | ResolvedConstraint::Orientation { joint, .. }
+                    | ResolvedConstraint::Bone { joint, .. } => joint,
+                };
+                problem.groups.iter().copied().filter(|&(joint, _, _)| affects(rig, joint, k)).collect()
+            })
+            .collect();
+        problem.eq_basis_inv = problem
+            .equalities
+            .iter()
+            .map(|constraint| match *constraint {
+                ResolvedConstraint::Orientation { basis, .. } => Some(basis.as_dmat3().inverse()),
+                _ => None,
+            })
+            .collect();
+        problem.base_rot_conj = base.local.iter().map(|pose| dquat(pose.rotation).conjugate()).collect();
+        let n_vars = problem.variables.len();
+        problem.warm_exp = problem
+            .starts_flat
+            .iter()
+            .map(|&(joint, component, start)| {
+                if component == IkComponent::Rotation && warm_weight > 0.0 {
+                    if let Some(warm) = warm.filter(|w| w.len() == n_vars) {
+                        let _ = joint;
+                        return dexponential(DVec3::new(warm[start], warm[start + 1], warm[start + 2]));
+                    }
+                }
+                DQuat::IDENTITY
+            })
+            .collect();
         problem
     }
 
@@ -1693,6 +1742,16 @@ struct Problem<'a> {
     /// `starts_flat` sorted by `start`, so sparse Jacobian columns are
     /// emitted in ascending order.
     groups: Vec<(usize, IkComponent, usize)>,
+    /// For each target and equality constraint, the `groups` entries that can
+    /// affect it (in ascending `start` order). Static across a problem's solve.
+    target_groups: Vec<Vec<(usize, IkComponent, usize)>>,
+    eq_groups: Vec<Vec<(usize, IkComponent, usize)>>,
+    /// Precomputed `basis.inverse()` per Orientation equality constraint.
+    eq_basis_inv: Vec<Option<DMat3>>,
+    /// `dquat(base.rotation).conjugate()` per joint.
+    base_rot_conj: Vec<DQuat>,
+    /// `exp(warm_theta)` per `starts_flat` entry (identity when not a warm rotation).
+    warm_exp: Vec<DQuat>,
     targets: Vec<ResolvedTarget>,
     equalities: Vec<ResolvedConstraint>,
     limits: Vec<ResolvedLimit>,
@@ -1864,6 +1923,7 @@ struct ColumnWorkspace {
     local_quat: Vec<DQuat>,
     local_r3: Vec<DMat3>,
     local_m4: Vec<DMat4>,
+    jl: Vec<DMat3>,
     after_path: Vec<usize>,
     blocks_pos: Vec<(usize, [f64; 9])>,
     blocks_lin: Vec<(usize, [[f64; 9]; 3])>,
@@ -2061,9 +2121,9 @@ impl Problem<'_> {
                             local[joint].scale[axis] - self.base.local[joint].scale[axis]
                         }
                         IkComponent::Rotation => {
-                            let before = dquat(self.base.local[joint].rotation);
+                            let before_conj = self.base_rot_conj[joint];
                             let after = dquat(local[joint].rotation);
-                            drotation_vector(after * before.conjugate())[axis]
+                            drotation_vector(after * before_conj)[axis]
                         }
                     };
                     rows.push(delta * weight);
@@ -2073,7 +2133,7 @@ impl Problem<'_> {
         if self.warm_weight > 0.0 {
             if let Some(warm) = self.warm.filter(|warm| warm.len() == x.len()) {
                 let weight = (self.warm_weight as f64).sqrt();
-                for &(joint, component, start) in &self.starts_flat {
+                for (&(joint, component, start), &before) in self.starts_flat.iter().zip(&self.warm_exp) {
                     match component {
                         IkComponent::Translation | IkComponent::Scale => {
                             for axis in 0..3 {
@@ -2085,12 +2145,7 @@ impl Problem<'_> {
                             // change from the animation), so re-centering the chart
                             // does not move what the prior measures.
                             let now = dquat(local[joint].rotation)
-                                * dquat(self.base.local[joint].rotation).conjugate();
-                            let before = dexponential(DVec3::new(
-                                warm[start],
-                                warm[start + 1],
-                                warm[start + 2],
-                            ));
+                                * self.base_rot_conj[joint];
                             let delta = drotation_vector(now * before.conjugate());
                             rows.extend(
                                 delta
@@ -2113,14 +2168,15 @@ impl Problem<'_> {
 
     fn equality_rows_into(&self, local: &[JointPose], world: &[DMat4], rows: &mut Vec<f64>) -> Result<(), GraphError> {
         rows.clear();
-        for constraint in &self.equalities {
+        for (ci, constraint) in self.equalities.iter().enumerate() {
             match *constraint {
                 ResolvedConstraint::Position { joint, point } => {
                     let delta = world[joint].w_axis.truncate() - point.as_dvec3();
                     rows.extend(delta.to_array());
                 }
-                ResolvedConstraint::Orientation { joint, basis } => {
-                    let error = orientation_error(world[joint], basis.as_dmat3())
+                ResolvedConstraint::Orientation { joint, .. } => {
+                    let basis_inv = self.eq_basis_inv[ci].unwrap();
+                    let error = orientation_error_with_inv(world[joint], basis_inv)
                         .ok_or_else(|| GraphError::NotUniform(self.rig.name(joint).to_owned()))?;
                     rows.extend(error.to_array());
                 }
@@ -2353,6 +2409,14 @@ impl Problem<'_> {
         ws.local_r3.extend(ws.local_quat.iter().map(|&q| DMat3::from_quat(q)));
         ws.local_m4.clear();
         ws.local_m4.extend(local.iter().map(dpose_matrix));
+        ws.jl.clear();
+        ws.jl.resize(x.len(), DMat3::IDENTITY);
+        for &(_, component, start) in &self.groups {
+            if component == IkComponent::Rotation {
+                ws.jl[start] = left_jacobian(DVec3::new(x[start], x[start + 1], x[start + 2]));
+            }
+        }
+        let jl = &ws.jl;
         let parent_linear = &ws.parent_linear;
         let local_quat = &ws.local_quat;
         let local_r3 = &ws.local_r3;
@@ -2361,7 +2425,8 @@ impl Problem<'_> {
         // Loss rows: targets, regularizer, temporal prior.
         let loss_len = evaluation.loss.len();
         let mut lb = SparseBuilder::begin(&mut ws.loss);
-        for target in &self.targets {
+        for (ti, target) in self.targets.iter().enumerate() {
+            let t_groups = &self.target_groups[ti];
             match *target {
                 ResolvedTarget::Position {
                     joint: k, weight, ..
@@ -2369,9 +2434,9 @@ impl Problem<'_> {
                     let weight = f64::from(weight);
                     let blocks = &mut ws.blocks_pos;
                     blocks.clear();
-                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                    for &(joint, component, start) in t_groups.iter() {
                         let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).to_cols_array()));
+                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).to_cols_array()));
                     }
                     for r in 0..3 {
                         for &(start, cols) in blocks.iter() {
@@ -2390,7 +2455,7 @@ impl Problem<'_> {
                     blocks.clear();
                     for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
                         let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).map(|m| m.to_cols_array())));
+                        blocks.push((start, linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).map(|m| m.to_cols_array())));
                     }
                     for r in 0..9 {
                         for &(start, ref cols) in blocks.iter() {
@@ -2407,10 +2472,8 @@ impl Problem<'_> {
         if reg_weight > 0.0 {
             for &(joint, component, start) in &self.starts_flat {
                 if component == IkComponent::Rotation {
-                    let base_rot = dquat(self.base.local[joint].rotation);
-                    let phi = drotation_vector(local_quat[joint] * base_rot.conjugate());
-                    let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                    let cols = (prior_rotation_jacobian(phi, theta) * reg_weight).to_cols_array();
+                    let phi = drotation_vector(local_quat[joint] * self.base_rot_conj[joint]);
+                    let cols = ((left_jacobian_inverse(phi) * jl[start]) * reg_weight).to_cols_array();
                     for r in 0..3 {
                         for a in 0..3 {
                             lb.push(start + a, cols[a * 3 + r]);
@@ -2426,20 +2489,13 @@ impl Problem<'_> {
             }
         }
         if self.warm_weight > 0.0 {
-            if let Some(warm) = self.warm.filter(|warm| warm.len() == x.len()) {
+            if self.warm.is_some_and(|warm| warm.len() == x.len()) {
                 let weight = (self.warm_weight as f64).sqrt();
-                for &(joint, component, start) in &self.starts_flat {
+                for (&(joint, component, start), &before) in self.starts_flat.iter().zip(&self.warm_exp) {
                     if component == IkComponent::Rotation {
-                        let base_rot = dquat(self.base.local[joint].rotation);
-                        let before = dexponential(DVec3::new(
-                            warm[start],
-                            warm[start + 1],
-                            warm[start + 2],
-                        ));
-                        let now = local_quat[joint] * base_rot.conjugate();
+                        let now = local_quat[joint] * self.base_rot_conj[joint];
                         let phi = drotation_vector(now * before.conjugate());
-                        let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                        let cols = (prior_rotation_jacobian(phi, theta) * weight).to_cols_array();
+                        let cols = ((left_jacobian_inverse(phi) * jl[start]) * weight).to_cols_array();
                         for r in 0..3 {
                             for a in 0..3 {
                                 lb.push(start + a, cols[a * 3 + r]);
@@ -2460,14 +2516,15 @@ impl Problem<'_> {
         // Equality rows: position, orientation and bone offsets.
         let equality_len = evaluation.equality.len();
         let mut eb = SparseBuilder::begin(&mut ws.equality);
-        for constraint in &self.equalities {
+        for (ci, constraint) in self.equalities.iter().enumerate() {
+            let c_groups = &self.eq_groups[ci];
             match *constraint {
                 ResolvedConstraint::Position { joint: k, .. } => {
                     let blocks = &mut ws.blocks_pos;
                     blocks.clear();
-                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                    for &(joint, component, start) in c_groups.iter() {
                         let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).to_cols_array()));
+                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).to_cols_array()));
                     }
                     for r in 0..3 {
                         for &(start, cols) in blocks.iter() {
@@ -2478,17 +2535,17 @@ impl Problem<'_> {
                         eb.end_row();
                     }
                 }
-                ResolvedConstraint::Orientation { joint: k, basis } => {
-                    let basis_inv = basis.as_dmat3().inverse();
+                ResolvedConstraint::Orientation { joint: k, .. } => {
+                    let basis_inv = self.eq_basis_inv[ci].unwrap();
                     let change = DMat3::from_mat4(world[k]) * basis_inv;
                     let rotation = DQuat::from_mat3(&change).normalize();
                     let phi = drotation_vector(rotation);
                     let r_c_t = DMat3::from_quat(rotation).transpose();
                     let j_inv = left_jacobian_inverse(phi);
                     ws.blocks_ori.clear();
-                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                    for &(joint, component, start) in c_groups.iter() {
                         let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        let lin = linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component);
+                        let lin = linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component);
                         let mut dphi_cols = [[0.0; 3]; 3];
                         for a in 0..3 {
                             let m = (lin[a] * basis_inv * r_c_t).to_cols_array();
@@ -2546,10 +2603,8 @@ impl Problem<'_> {
                         .starts
                         .get(&(joint, IkComponent::Rotation))
                         .map(|&start| {
-                            let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
                             let phi = drotation_vector(rest.conjugate() * local_quat[joint]);
-                            let cols =
-                                limit_rotation_jacobian(phi, rest, theta).to_cols_array();
+                            let cols = (left_jacobian_inverse(phi) * DMat3::from_quat(rest).transpose() * jl[start]).to_cols_array();
                             (start, [cols[axis], cols[3 + axis], cols[6 + axis]])
                         });
                     if min.is_some() {
@@ -2584,8 +2639,7 @@ impl Problem<'_> {
             let compute = |start: usize| -> (DVec3, DVec3) {
                 let change = limit.rest.conjugate() * local_quat[limit.joint];
                 let phi = drotation_vector(change);
-                let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                let j_phi_t = limit_rotation_jacobian(phi, limit.rest, theta).transpose();
+                let j_phi_t = (left_jacobian_inverse(phi) * DMat3::from_quat(limit.rest).transpose() * jl[start]).transpose();
                 let (d_swing, d_twist) = swing_twist_jacobian(phi, limit.axis);
                 (j_phi_t * d_swing, j_phi_t * d_twist)
             };
@@ -2699,7 +2753,7 @@ fn position_jac_of(
     local_r3_j: DMat3,
     scale_arr: [f64; 3],
     after: DMat4,
-    theta: DVec3,
+    jl: DMat3,
     component: IkComponent,
 ) -> DMat3 {
     match component {
@@ -2713,7 +2767,7 @@ fn position_jac_of(
             let c = after.w_axis.truncate();
             let scale = DVec3::from_array(scale_arr);
             let lever = local_r3_j * (scale * c);
-            position_rotation_jacobian(parent_linear_j, lever, theta)
+            -parent_linear_j * skew(lever) * jl
         }
     }
 }
@@ -2723,7 +2777,7 @@ fn linear_jac_of(
     local_r3_j: DMat3,
     scale_arr: [f64; 3],
     after: DMat4,
-    theta: DVec3,
+    jl: DMat3,
     component: IkComponent,
 ) -> [DMat3; 3] {
     match component {
@@ -2740,8 +2794,12 @@ fn linear_jac_of(
         IkComponent::Rotation => {
             let m_after = DMat3::from_mat4(after);
             let scale = DVec3::from_array(scale_arr);
-            let m_arg = (local_r3_j * DMat3::from_diagonal(scale)) * m_after;
-            linear_rotation_jacobian(parent_linear_j, m_arg, theta)
+            let m = (local_r3_j * DMat3::from_diagonal(scale)) * m_after;
+            [
+                parent_linear_j * skew(jl.x_axis) * m,
+                parent_linear_j * skew(jl.y_axis) * m,
+                parent_linear_j * skew(jl.z_axis) * m,
+            ]
         }
     }
 }
@@ -2821,7 +2879,11 @@ fn affects(rig: &Rig, joint: usize, target: usize) -> bool {
 /// not a rotation of the basis — a chain that scales or mirrors cannot carry
 /// the constraint at all.
 fn orientation_error(world: DMat4, basis: DMat3) -> Option<DVec3> {
-    let change = DMat3::from_mat4(world) * basis.inverse();
+    orientation_error_with_inv(world, basis.inverse())
+}
+
+fn orientation_error_with_inv(world: DMat4, basis_inv: DMat3) -> Option<DVec3> {
+    let change = DMat3::from_mat4(world) * basis_inv;
     let columns = change.to_cols_array();
     if !columns.iter().all(|value| value.is_finite()) || change.determinant() <= 0.0 {
         return None;

@@ -158,6 +158,7 @@ pub fn dcompose(
 ///
 /// `parent_linear` is the parent's world linear map and `local_lever` the
 /// vector `R(θ)·S·offset_below`, in the joint's own frame.
+#[allow(dead_code)] // also used by numeric unit tests
 pub fn position_rotation_jacobian(
     parent_linear: DMat3,
     local_lever: DVec3,
@@ -182,6 +183,7 @@ pub fn position_rotation_jacobian(
 /// This is what the nine rows of an orientation target differentiate to; `M`
 /// is `L_parent⁻¹·L`, so a caller holding the world transforms has it without
 /// walking the chain again.
+#[allow(dead_code)] // also used by numeric unit tests
 pub fn linear_rotation_jacobian(
     parent_linear: DMat3,
     m: DMat3,
@@ -261,6 +263,7 @@ pub fn left_jacobian_inverse(theta: DVec3) -> DMat3 {
 ///
 /// `φ` is carried in rather than recomputed: the row's own value is already
 /// it, and the caller has it.
+#[allow(dead_code)] // also used by numeric unit tests
 pub fn prior_rotation_jacobian(phi: DVec3, theta: DVec3) -> DMat3 {
     left_jacobian_inverse(phi) * left_jacobian(theta)
 }
@@ -292,6 +295,7 @@ pub fn regularization_rotation_jacobian() -> DMat3 {
 /// The conjugation is the whole difference from [`prior_rotation_jacobian`],
 /// which measures the same kind of residual against another delta rather than
 /// against the joint's rest pose.
+#[allow(dead_code)] // also used by numeric unit tests
 pub fn limit_rotation_jacobian(phi: DVec3, rest: DQuat, theta: DVec3) -> DMat3 {
     left_jacobian_inverse(phi) * DMat3::from_quat(rest).transpose() * left_jacobian(theta)
 }
