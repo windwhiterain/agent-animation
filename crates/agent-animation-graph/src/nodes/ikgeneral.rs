@@ -1169,6 +1169,7 @@ impl IkGeneral {
         let mut trial_eval = problem.evaluate(&x)?;
         let mut chain = vec![DMat4::IDENTITY; evaluation.world.len()];
         let mut schur = SchurWorkspace::default();
+        let mut col_ws = ColumnWorkspace::default();
         let mut previous = f64::INFINITY;
         let mut stalled = 0;
         let mut inside = 0;
@@ -1182,7 +1183,7 @@ impl IkGeneral {
             // The global Jacobian at `x` in closed form, sparse by row. The
             // constraint rows enter the global system below, coupled across
             // every bone they touch.
-            let columns = problem.columns(&x, &evaluation);
+            problem.columns_into(&x, &evaluation, &mut col_ws);
             for (s, &row) in slack.iter_mut().zip(&evaluation.inequality) {
                 *s = -row;
             }
@@ -1195,8 +1196,8 @@ impl IkGeneral {
             // row that moves three variables is a 3×3 update, not `n×n`.
             normal.fill(0.0);
             gradient.fill(0.0);
-            add_sparse_gradient(&columns.loss, &evaluation.loss, &mut gradient);
-            add_sparse_hessian(&columns.loss, n, None, &mut normal);
+            add_sparse_gradient(&col_ws.loss, &evaluation.loss, &mut gradient);
+            add_sparse_hessian(&col_ws.loss, n, None, &mut normal);
             for i in 0..n {
                 curve[i] = normal[i * n + i];
             }
@@ -1204,20 +1205,20 @@ impl IkGeneral {
             for k in 0..m {
                 h_barrier[k] = z[k] / slack[k].max(SLACK);
             }
-            add_sparse_gradient(&columns.inequality, &z, &mut gradient);
-            add_sparse_hessian(&columns.inequality, n, Some(&h_barrier), &mut normal);
+            add_sparse_gradient(&col_ws.inequality, &z, &mut gradient);
+            add_sparse_hessian(&col_ws.inequality, n, Some(&h_barrier), &mut normal);
             for (sc, (&weight, &row)) in soft_coeffs.iter_mut().zip(soft_weight.iter().zip(&evaluation.soft)) {
                 *sc = weight * row;
             }
-            add_sparse_gradient(&columns.soft, &soft_coeffs, &mut gradient);
-            add_sparse_hessian(&columns.soft, n, Some(&soft_weight), &mut normal);
+            add_sparse_gradient(&col_ws.soft, &soft_coeffs, &mut gradient);
+            add_sparse_hessian(&col_ws.soft, n, Some(&soft_weight), &mut normal);
             // The constraint Jacobian enters the global Hessian and gradient:
             // `H = J_rᵀ·J_r + ρ·J_cᵀ·J_c`, `g = J_rᵀ·r + J_cᵀ·(λ + ρ·c)`. This
             // is MuJoCo's Newton Hessian `M̂ + Jᵀ·D·J` with the constraint weight
             // `D = ρ`. `gradient` stays the loss gradient, for the KKT check.
             if !projected {
                 for k in 0..p {
-                    let (cols, vals) = columns.equality.row(k);
+                    let (cols, vals) = col_ws.equality.row(k);
                     for (a, &ci) in cols.iter().enumerate() {
                         let scaled = rho * vals[a];
                         for (&cj, &vj) in cols[a..].iter().zip(&vals[a..]) {
@@ -1244,7 +1245,7 @@ impl IkGeneral {
                     &h_factor,
                     n,
                     &gradient,
-                    &columns.equality,
+                    &col_ws.equality,
                     &evaluation.equality,
                     p,
                     &mut schur,
@@ -1260,7 +1261,7 @@ impl IkGeneral {
                     for k in 0..p {
                         eq_coeffs[k] = lambda[k] + rho * evaluation.equality[k];
                     }
-                    add_sparse_gradient(&columns.equality, &eq_coeffs, &mut g_total);
+                    add_sparse_gradient(&col_ws.equality, &eq_coeffs, &mut g_total);
                 }
                 for i in 0..n {
                     step_buf[i] = -g_total[i];
@@ -1279,7 +1280,7 @@ impl IkGeneral {
             // merit falls.
             let mut alpha = 1.0_f64;
             for k in 0..m {
-                let change = columns.inequality.dot(k, &step);
+                let change = col_ws.inequality.dot(k, &step);
                 if change > 0.0 {
                     alpha = alpha.min(TO_BOUNDARY * slack[k].max(0.0) / change);
                 }
@@ -1337,7 +1338,7 @@ impl IkGeneral {
                 stat.copy_from_slice(&gradient);
                 for k in 0..p {
                     let lam = lambda[k];
-                    let (cols, vals) = columns.equality.row(k);
+                    let (cols, vals) = col_ws.equality.row(k);
                     for (&c, &v) in cols.iter().zip(vals) {
                         stat[c] += v * lam;
                     }
@@ -1737,6 +1738,7 @@ struct Evaluation {
 /// with columns in ascending order and exact-zero entries omitted. Most
 /// rows of the program touch only one joint or one chain of three variables,
 /// so a sweep's Hessian and Schur products only visit the entries that exist.
+#[derive(Default)]
 struct SparseRows {
     row_ptr: Vec<usize>,
     cols: Vec<usize>,
@@ -1804,57 +1806,68 @@ fn add_sparse_gradient(block: &SparseRows, coeffs: &[f64], gradient: &mut [f64])
 }
 
 /// Row-by-row builder for [`SparseRows`].
-struct SparseBuilder {
-    row_ptr: Vec<usize>,
-    cols: Vec<usize>,
-    values: Vec<f64>,
+/// Reusable row-by-row writer into a [`SparseRows`] buffer.
+struct SparseBuilder<'a> {
+    rows: &'a mut SparseRows,
 }
 
-impl SparseBuilder {
-    fn with_capacity(rows: usize) -> Self {
-        let mut row_ptr = Vec::with_capacity(rows + 1);
-        row_ptr.push(0);
-        Self {
-            row_ptr,
-            cols: Vec::with_capacity(rows * 4),
-            values: Vec::with_capacity(rows * 4),
-        }
+impl<'a> SparseBuilder<'a> {
+    fn begin(rows: &'a mut SparseRows) -> Self {
+        rows.row_ptr.clear();
+        rows.row_ptr.push(0);
+        rows.cols.clear();
+        rows.values.clear();
+        Self { rows }
     }
 
     #[inline]
     fn push(&mut self, col: usize, value: f64) {
         if value != 0.0 {
-            self.cols.push(col);
-            self.values.push(value);
+            self.rows.cols.push(col);
+            self.rows.values.push(value);
         }
     }
 
     fn end_row(&mut self) {
-        if let Some(&start) = self.row_ptr.last() {
+        if let Some(&start) = self.rows.row_ptr.last() {
             debug_assert!(
-                self.cols[start..].windows(2).all(|w| w[0] < w[1]),
+                self.rows.cols[start..].windows(2).all(|w| w[0] < w[1]),
                 "sparse Jacobian row columns must be strictly ascending"
             );
         }
-        self.row_ptr.push(self.values.len());
+        self.rows.row_ptr.push(self.rows.values.len());
     }
-    fn finish(self, rows: usize) -> SparseRows {
-        debug_assert_eq!(self.cols.len(), self.values.len());
-        debug_assert_eq!(self.row_ptr.len(), rows + 1);
-        SparseRows {
-            row_ptr: self.row_ptr,
-            cols: self.cols,
-            values: self.values,
-        }
+
+    fn finish(self, row_count: usize) {
+        debug_assert_eq!(self.rows.cols.len(), self.rows.values.len());
+        debug_assert_eq!(self.rows.row_ptr.len(), row_count + 1);
     }
 }
 
 /// The rows' exact Jacobians at a point, sparse by row.
+#[cfg(test)]
 struct Columns {
     loss: SparseRows,
     equality: SparseRows,
     inequality: SparseRows,
     soft: SparseRows,
+}
+
+/// Buffers for building and holding one sweep's sparse Jacobian blocks.
+#[derive(Default)]
+struct ColumnWorkspace {
+    loss: SparseRows,
+    equality: SparseRows,
+    inequality: SparseRows,
+    soft: SparseRows,
+    parent_linear: Vec<DMat3>,
+    local_quat: Vec<DQuat>,
+    local_r3: Vec<DMat3>,
+    local_m4: Vec<DMat4>,
+    after_path: Vec<usize>,
+    blocks_pos: Vec<(usize, [f64; 9])>,
+    blocks_lin: Vec<(usize, [[f64; 9]; 3])>,
+    blocks_ori: Vec<(usize, [[f64; 3]; 3])>,
 }
 
 /// Reusable buffers for `projected_step`'s Schur complement.
@@ -2312,99 +2325,56 @@ impl Problem<'_> {
     /// `soft_rows`. Derivatives that can only touch one joint or the chain
     /// below a joint are written only into those columns, leaving the rest
     /// at zero.
+    #[cfg(test)]
     fn columns(&self, x: &[f64], evaluation: &Evaluation) -> Columns {
+        let mut ws = ColumnWorkspace::default();
+        self.columns_into(x, evaluation, &mut ws);
+        Columns {
+            loss: std::mem::take(&mut ws.loss),
+            equality: std::mem::take(&mut ws.equality),
+            inequality: std::mem::take(&mut ws.inequality),
+            soft: std::mem::take(&mut ws.soft),
+        }
+    }
+
+    fn columns_into(&self, x: &[f64], evaluation: &Evaluation, ws: &mut ColumnWorkspace) {
         let local = &evaluation.local;
         let world = &evaluation.world;
         let parents = &self.rig.skeleton().parents;
         let to_world_linear = DMat3::from_mat4(dmat4(self.rig.skeleton().to_world));
-        let parent_linear: Vec<DMat3> = (0..local.len())
-            .map(|joint| match usize::try_from(parents[joint]) {
-                Ok(parent) if parent < joint => DMat3::from_mat4(world[parent]),
-                _ => to_world_linear,
-            })
-            .collect();
-        let local_quat: Vec<DQuat> = local.iter().map(|pose| dquat(pose.rotation)).collect();
-        let local_r3: Vec<DMat3> = local_quat.iter().map(|&q| DMat3::from_quat(q)).collect();
-        let local_m4: Vec<DMat4> = local.iter().map(dpose_matrix).collect();
+        ws.parent_linear.clear();
+        ws.parent_linear.extend((0..local.len()).map(|joint| match usize::try_from(parents[joint]) {
+            Ok(parent) if parent < joint => DMat3::from_mat4(world[parent]),
+            _ => to_world_linear,
+        }));
+        ws.local_quat.clear();
+        ws.local_quat.extend(local.iter().map(|pose| dquat(pose.rotation)));
+        ws.local_r3.clear();
+        ws.local_r3.extend(ws.local_quat.iter().map(|&q| DMat3::from_quat(q)));
+        ws.local_m4.clear();
+        ws.local_m4.extend(local.iter().map(dpose_matrix));
+        let parent_linear = &ws.parent_linear;
+        let local_quat = &ws.local_quat;
+        let local_r3 = &ws.local_r3;
+        let local_m4 = &ws.local_m4;
         let groups = &self.groups;
-
-        // `L_after`: the product of the local matrices strictly below `joint`
-        // down to `k` (identity when `k == joint`).
-        let after_of = |joint: usize, k: usize| -> DMat4 {
-            let mut path = Vec::new();
-            let mut node = k;
-            while node != joint {
-                path.push(node);
-                match usize::try_from(parents[node]) {
-                    Ok(parent) if parent < node => node = parent,
-                    _ => break,
-                }
-            }
-            let mut after = DMat4::IDENTITY;
-            for &node in path.iter().rev() {
-                after *= local_m4[node];
-            }
-            after
-        };
-        let position_jac = |joint: usize, k: usize, component: IkComponent, start: usize| -> DMat3 {
-            match component {
-                IkComponent::Translation => parent_linear[joint],
-                IkComponent::Scale => {
-                    let after = after_of(joint, k);
-                    let c = after.w_axis.truncate();
-                    let p = parent_linear[joint] * local_r3[joint];
-                    DMat3::from_cols(p.x_axis * c.x, p.y_axis * c.y, p.z_axis * c.z)
-                }
-                IkComponent::Rotation => {
-                    let c = after_of(joint, k).w_axis.truncate();
-                    let scale = DVec3::from_array(local[joint].scale);
-                    let lever = local_r3[joint] * (scale * c);
-                    let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                    position_rotation_jacobian(parent_linear[joint], lever, theta)
-                }
-            }
-        };
-        let linear_jac =
-            |joint: usize, k: usize, component: IkComponent, start: usize| -> [DMat3; 3] {
-                match component {
-                    IkComponent::Translation => [DMat3::ZERO; 3],
-                    IkComponent::Scale => {
-                        let m_after = DMat3::from_mat4(after_of(joint, k));
-                        let p = parent_linear[joint] * local_r3[joint];
-                        let m = m_after.to_cols_array();
-                        let make = |pcol: DVec3, a: usize| {
-                            DMat3::from_cols(pcol * m[a], pcol * m[3 + a], pcol * m[6 + a])
-                        };
-                        [make(p.x_axis, 0), make(p.y_axis, 1), make(p.z_axis, 2)]
-                    }
-                    IkComponent::Rotation => {
-                        let m_after = DMat3::from_mat4(after_of(joint, k));
-                        let scale = DVec3::from_array(local[joint].scale);
-                        let m_arg = (local_r3[joint] * DMat3::from_diagonal(scale)) * m_after;
-                        let theta = DVec3::new(x[start], x[start + 1], x[start + 2]);
-                        linear_rotation_jacobian(parent_linear[joint], m_arg, theta)
-                    }
-                }
-            };
-
         // Loss rows: targets, regularizer, temporal prior.
         let loss_len = evaluation.loss.len();
-        let mut lb = SparseBuilder::with_capacity(loss_len);
+        let mut lb = SparseBuilder::begin(&mut ws.loss);
         for target in &self.targets {
             match *target {
                 ResolvedTarget::Position {
                     joint: k, weight, ..
                 } => {
                     let weight = f64::from(weight);
-                    let blocks: Vec<(usize, [f64; 9])> = groups
-                        .iter()
-                        .filter(|&&(joint, _, _)| affects(self.rig, joint, k))
-                        .map(|&(joint, component, start)| {
-                            (start, position_jac(joint, k, component, start).to_cols_array())
-                        })
-                        .collect();
+                    let blocks = &mut ws.blocks_pos;
+                    blocks.clear();
+                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
+                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).to_cols_array()));
+                    }
                     for r in 0..3 {
-                        for &(start, cols) in &blocks {
+                        for &(start, cols) in blocks.iter() {
                             for a in 0..3 {
                                 lb.push(start + a, cols[a * 3 + r] * weight);
                             }
@@ -2416,15 +2386,14 @@ impl Problem<'_> {
                     joint: k, weight, ..
                 } => {
                     let weight = f64::from(weight);
-                    let blocks: Vec<(usize, [[f64; 9]; 3])> = groups
-                        .iter()
-                        .filter(|&&(joint, _, _)| affects(self.rig, joint, k))
-                        .map(|&(joint, component, start)| {
-                            (start, linear_jac(joint, k, component, start).map(|m| m.to_cols_array()))
-                        })
-                        .collect();
+                    let blocks = &mut ws.blocks_lin;
+                    blocks.clear();
+                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
+                        blocks.push((start, linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).map(|m| m.to_cols_array())));
+                    }
                     for r in 0..9 {
-                        for &(start, ref cols) in &blocks {
+                        for &(start, ref cols) in blocks.iter() {
                             for a in 0..3 {
                                 lb.push(start + a, cols[a][r] * weight);
                             }
@@ -2486,23 +2455,22 @@ impl Problem<'_> {
                 }
             }
         }
-        let loss = lb.finish(loss_len);
+        lb.finish(loss_len);
 
         // Equality rows: position, orientation and bone offsets.
         let equality_len = evaluation.equality.len();
-        let mut eb = SparseBuilder::with_capacity(equality_len);
+        let mut eb = SparseBuilder::begin(&mut ws.equality);
         for constraint in &self.equalities {
             match *constraint {
                 ResolvedConstraint::Position { joint: k, .. } => {
-                    let blocks: Vec<(usize, [f64; 9])> = groups
-                        .iter()
-                        .filter(|&&(joint, _, _)| affects(self.rig, joint, k))
-                        .map(|&(joint, component, start)| {
-                            (start, position_jac(joint, k, component, start).to_cols_array())
-                        })
-                        .collect();
+                    let blocks = &mut ws.blocks_pos;
+                    blocks.clear();
+                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
+                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component).to_cols_array()));
+                    }
                     for r in 0..3 {
-                        for &(start, cols) in &blocks {
+                        for &(start, cols) in blocks.iter() {
                             for a in 0..3 {
                                 eb.push(start + a, cols[a * 3 + r]);
                             }
@@ -2517,23 +2485,21 @@ impl Problem<'_> {
                     let phi = drotation_vector(rotation);
                     let r_c_t = DMat3::from_quat(rotation).transpose();
                     let j_inv = left_jacobian_inverse(phi);
-                    let blocks: Vec<(usize, [[f64; 3]; 3])> = groups
-                        .iter()
-                        .filter(|&&(joint, _, _)| affects(self.rig, joint, k))
-                        .map(|&(joint, component, start)| {
-                            let lin = linear_jac(joint, k, component, start);
-                            let mut dphi_cols = [[0.0; 3]; 3];
-                            for a in 0..3 {
-                                let m = (lin[a] * basis_inv * r_c_t).to_cols_array();
-                                let omega =
-                                    DVec3::new(m[5] - m[7], m[6] - m[2], m[1] - m[3]) * 0.5;
-                                dphi_cols[a] = (j_inv * omega).to_array();
-                            }
-                            (start, dphi_cols)
-                        })
-                        .collect();
+                    ws.blocks_ori.clear();
+                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
+                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
+                        let lin = linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, DVec3::new(x[start], x[start + 1], x[start + 2]), component);
+                        let mut dphi_cols = [[0.0; 3]; 3];
+                        for a in 0..3 {
+                            let m = (lin[a] * basis_inv * r_c_t).to_cols_array();
+                            let omega =
+                                DVec3::new(m[5] - m[7], m[6] - m[2], m[1] - m[3]) * 0.5;
+                            dphi_cols[a] = (j_inv * omega).to_array();
+                        }
+                        ws.blocks_ori.push((start, dphi_cols));
+                    }
                     for r in 0..3 {
-                        for &(start, ref dphi) in &blocks {
+                        for &(start, ref dphi) in ws.blocks_ori.iter() {
                             for a in 0..3 {
                                 eb.push(start + a, dphi[a][r]);
                             }
@@ -2552,11 +2518,11 @@ impl Problem<'_> {
                 }
             }
         }
-        let equality = eb.finish(equality_len);
+        eb.finish(equality_len);
 
         // Inequality rows: strict axis and rotation bounds.
         let inequality_len = evaluation.inequality.len();
-        let mut ib = SparseBuilder::with_capacity(inequality_len);
+        let mut ib = SparseBuilder::begin(&mut ws.inequality);
         for limit in &self.limits {
             match *limit {
                 ResolvedLimit::Axis { index, min, max, .. } => {
@@ -2605,12 +2571,12 @@ impl Problem<'_> {
                 }
             }
         }
-        let inequality = ib.finish(inequality_len);
+        ib.finish(inequality_len);
 
         // Soft limit rows: swing and twist hinges. A limit inside its bounds
         // has zero rows and zero derivatives.
         let soft_len = evaluation.soft.len();
-        let mut sb = SparseBuilder::with_capacity(soft_len);
+        let mut sb = SparseBuilder::begin(&mut ws.soft);
         for (index, limit) in self.soft.iter().enumerate() {
             let base_row = index * ROWS_PER_SOFT_LIMIT;
             let active = |offset: usize| evaluation.soft[base_row + offset] > 0.0;
@@ -2646,14 +2612,8 @@ impl Problem<'_> {
                 sb.end_row();
             }
         }
-        let soft = sb.finish(soft_len);
+        sb.finish(soft_len);
 
-        Columns {
-            loss,
-            equality,
-            inequality,
-            soft,
-        }
     }
 
     /// The rows' Jacobians by central differences, for checking the analytic
@@ -2714,6 +2674,75 @@ impl Problem<'_> {
         }
         let [l, e, i, s] = out;
         (l, e, i, s)
+    }
+}
+
+fn after_of(joint: usize, k: usize, parents: &[i32], local_m4: &[DMat4], path: &mut Vec<usize>) -> DMat4 {
+    path.clear();
+    let mut node = k;
+    while node != joint {
+        path.push(node);
+        match usize::try_from(parents[node]) {
+            Ok(parent) if parent < node => node = parent,
+            _ => break,
+        }
+    }
+    let mut after = DMat4::IDENTITY;
+    for &node in path.iter().rev() {
+        after *= local_m4[node];
+    }
+    after
+}
+
+fn position_jac_of(
+    parent_linear_j: DMat3,
+    local_r3_j: DMat3,
+    scale_arr: [f64; 3],
+    after: DMat4,
+    theta: DVec3,
+    component: IkComponent,
+) -> DMat3 {
+    match component {
+        IkComponent::Translation => parent_linear_j,
+        IkComponent::Scale => {
+            let c = after.w_axis.truncate();
+            let p = parent_linear_j * local_r3_j;
+            DMat3::from_cols(p.x_axis * c.x, p.y_axis * c.y, p.z_axis * c.z)
+        }
+        IkComponent::Rotation => {
+            let c = after.w_axis.truncate();
+            let scale = DVec3::from_array(scale_arr);
+            let lever = local_r3_j * (scale * c);
+            position_rotation_jacobian(parent_linear_j, lever, theta)
+        }
+    }
+}
+
+fn linear_jac_of(
+    parent_linear_j: DMat3,
+    local_r3_j: DMat3,
+    scale_arr: [f64; 3],
+    after: DMat4,
+    theta: DVec3,
+    component: IkComponent,
+) -> [DMat3; 3] {
+    match component {
+        IkComponent::Translation => [DMat3::ZERO; 3],
+        IkComponent::Scale => {
+            let m_after = DMat3::from_mat4(after);
+            let p = parent_linear_j * local_r3_j;
+            let m = m_after.to_cols_array();
+            let make = |pcol: DVec3, a: usize| {
+                DMat3::from_cols(pcol * m[a], pcol * m[3 + a], pcol * m[6 + a])
+            };
+            [make(p.x_axis, 0), make(p.y_axis, 1), make(p.z_axis, 2)]
+        }
+        IkComponent::Rotation => {
+            let m_after = DMat3::from_mat4(after);
+            let scale = DVec3::from_array(scale_arr);
+            let m_arg = (local_r3_j * DMat3::from_diagonal(scale)) * m_after;
+            linear_rotation_jacobian(parent_linear_j, m_arg, theta)
+        }
     }
 }
 
