@@ -57,4 +57,9 @@ pub struct Residual {
     /// of one in a position target, measured in centimetres, is not a weight
     /// of one beside an orientation target measured in radians.
     pub weight: Option<f64>,
+    /// The priority level the term sits at: a target's or a soft bound's
+    /// `priority`, a larger number a higher level of the hierarchy. A
+    /// constraint is met at every level or the solve fails, so it sits in no
+    /// level and has none.
+    pub priority: Option<u32>,
 }

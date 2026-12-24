@@ -2298,7 +2298,7 @@ impl Problem<'_> {
                     joint,
                     point,
                     weight,
-                    ..
+                    priority,
                 } => residuals.push(Residual {
                     time,
                     joint,
@@ -2308,18 +2308,20 @@ impl Problem<'_> {
                     // loss is written with: a target is held at its weight,
                     // and a residual says that weight, not the row's factor.
                     weight: Some(f64::from(weight) * f64::from(weight)),
+                    priority: Some(priority),
                 }),
                 ResolvedTarget::Orientation {
                     joint,
                     basis,
                     weight,
-                    ..
+                    priority,
                 } => residuals.push(Residual {
                     time,
                     joint,
                     kind: ResidualKind::OrientationTarget,
                     error: orientation_distance(world[joint], basis.as_dmat3()),
                     weight: Some(f64::from(weight) * f64::from(weight)),
+                    priority: Some(priority),
                 }),
             }
         }
@@ -2354,6 +2356,7 @@ impl Problem<'_> {
                 kind,
                 error,
                 weight: None,
+                priority: None,
             });
         }
         let rows = self.soft_rows(local);
@@ -2369,6 +2372,7 @@ impl Problem<'_> {
                     kind: ResidualKind::Limit,
                     error,
                     weight: Some(limit.weight),
+                    priority: Some(limit.priority),
                 });
             }
         }

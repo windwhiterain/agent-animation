@@ -74,6 +74,14 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     "corner": summary.corner.map(|extreme| json_extreme(rig, extreme)),
                     "unmet": summary.unmet.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
                     "held": summary.held.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
+                    // Every residual the layer has at every sampled time: an
+                    // author reads the list it wants out of these, by kind, by
+                    // joint, by time or by priority level.
+                    "residuals": stack.layers()[summary.index]
+                        .residuals
+                        .iter()
+                        .map(|residual| json_residual(rig, residual))
+                        .collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
         });
@@ -192,6 +200,9 @@ fn at_time(
                     "weight {weight:.4}, pulling {:.0}",
                     report::pull(residual)
                 ));
+            }
+            if let Some(priority) = residual.priority {
+                line.push_str(&format!(", level {priority}"));
             }
             say!("{}", line.trim_end());
         }

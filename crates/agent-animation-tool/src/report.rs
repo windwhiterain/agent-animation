@@ -212,6 +212,9 @@ pub fn json_residual(rig: &Rig, residual: &Residual) -> serde_json::Value {
         // which has no weight to be held at.
         "pull": residual.weight.map(|_| pull(residual)),
         "time": residual.time,
+        // The level of the priority hierarchy the term sits at; a constraint
+        // is met at every level and has none.
+        "priority": residual.priority,
     })
 }
 

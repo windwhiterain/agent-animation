@@ -46,6 +46,11 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     "corner": summary.corner.map(|extreme| json_extreme(rig, extreme)),
                     "unmet": summary.unmet.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
                     "held": summary.held.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
+                    "residuals": layer
+                        .residuals
+                        .iter()
+                        .map(|residual| json_residual(rig, residual))
+                        .collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();

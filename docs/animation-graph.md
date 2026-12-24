@@ -52,6 +52,12 @@ is the pull the term puts on the solve: what it is asking the joints for, in the
 gradient. A residual says what a term ended at; the pull says whether the answer was made of it.
 The two are not the same number and the whole of the next section is why.
 
+A residual of a target or of a soft bound also carries the `priority` its term sits at — the level
+of the hierarchy it was solved in — and a constraint carries none, being met at every level or
+failing the solve. Grouping a layer's residuals by `priority` is how an author reads what each
+level did: the targets a level met and the bounds pulling there against the rows the level below
+was left short of.
+
 That is the alternative to a feasibility check. Whether a program can be met is as hard a question
 as solving it — every joint has its own limits, every chain its own reach — and the solve runs
 anyway; what it could not get is a number it already has, and `layers` prints it. A layer whose
@@ -614,7 +620,10 @@ the worst of each kind of target it did not meet, and the soft bounds its answer
 pull each puts on the solve. With `--at T` it lists every residual of that one sampled time, worst
 first: each target, constraint and bound at work with its joint, its error, the weight it is held
 at and the pull that weight gives it. `--layer N` restricts either to one layer, and `--json`
-prints the same numbers as data, with `weight` and `pull` on every residual that has them. The line
+prints the numbers as data: each layer's line as fields, and its `residuals` — every residual the
+layer has at every sampled time, each with its joint, kind, unit, error, `weight`, `pull`, `time`
+and `priority`. The JSON is the whole record; what an author wants out of it — one time, one level,
+one joint — a script takes from it, rather than a flag that leaves parts of it out. The line
 carries the node's `id` and the milliseconds its `apply` took; `--at`, `--from`, `--to` and `--step`
 decide which sampled times the graph runs over (as above); and an error from a node names it —
 `error: node solve: …`. `run` takes the same time flags and the same per-node `id` and `ms`.
