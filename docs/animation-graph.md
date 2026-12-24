@@ -311,7 +311,7 @@ bone they touch — a contact on an ankle is moved by the hip, the leg and the a
 translation in one step — and a bone whose variables cannot move the contact has no column in
 `J_c` and stays where the animation has it. A chain unit moves as one bone: only the root's
 variables are in the system, and the locked joints below it follow the root. The rows' Jacobians
-are taken by central differences.
+are closed-form in `f64` and stored sparse by row (checked against central differences in tests).
 
 The strict limits are kept satisfied and are entered as a logarithmic barrier, so at a barrier
 parameter `μ` the program is
@@ -653,9 +653,8 @@ cargo run -p agent-animation-host --example clip_video -- `
 The baked clip plays 101..173, with every joint keyed at all 73 times. At time 131 the hips are
 29.05 cm above the ground instead of 73.05 cm, and the left and right knee angles are 32.29° and
 32.38° — a bend of 147.7°, inside the 150° the limits allow. The ankles are on their planted
-targets over the whole action, to the graph's `tolerance` of 0.001 scene units (10 μm — the rows are
-evaluated in `f64` and their Jacobians taken by finite differences, so a tighter tolerance asks the
-solver to refine noise). The shins stay exactly the bones the clip gave them, 26.35 cm and 26.12 cm, at every
+targets over the whole action, to the graph's `tolerance` of 0.001 scene units (10 μm — the rows and their
+closed-form Jacobians are evaluated in `f64`). The shins stay exactly the bones the clip gave them, 26.35 cm and 26.12 cm, at every
 sample: with the feet constrained there is nothing left for a `pin` to stretch. The knees follow
 their targets to within half a centimetre — the limit and the segment lengths do not quite let them
 reach the last of it at the bottom. The right hand is drawn to its target by the arm's own solve,

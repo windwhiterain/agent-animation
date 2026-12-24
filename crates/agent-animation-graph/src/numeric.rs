@@ -5,11 +5,12 @@
 //! are `f32`. That is the right precision for what the solver is handed.
 //!
 //! It is the wrong precision for what the solver does with it. `ik_general`
-//! differences its rows across a step of `1e-3` and presses a constraint at a
-//! weight that climbs to `1e8`. In `f32` a coordinate of a few tens of scene
-//! units carries a rounding error of about `1e-6`, which the difference divides
-//! by `2e-3` and hands back as a Jacobian entry a thousandth off — and the
-//! constraint's weight multiplies that. The solve was refining noise.
+//! presses a constraint at a weight that climbs to `1e8` and once took its
+//! Jacobians by differences across a step of `1e-3`. In `f32` a coordinate of
+//! a few tens of scene units carries a rounding error of about `1e-6`, which
+//! the difference divides by `2e-3` and hands back as a Jacobian entry a
+//! thousandth off — and the constraint's weight multiplies that. The rows
+//! stay in `f64` and their derivatives are closed-form in `f64`.
 //!
 //! So the solver keeps its own `f64` copies of the handful of geometric
 //! operations it needs, and converts at the boundary. The functions here are
@@ -18,9 +19,7 @@
 //! branch behaviour — only the precision differs.
 
 use agent_usd::JointPose;
-use glam::{DMat4, DQuat, DVec3, Mat4};
-#[cfg(test)]
-use glam::DMat3;
+use glam::{DMat3, DMat4, DQuat, DVec3, Mat4};
 
 /// USD's `(w, x, y, z)` quaternion as a unit `f64` one.
 pub fn dquat(rotation: [f64; 4]) -> DQuat {
@@ -95,9 +94,16 @@ pub fn dexponential(theta: DVec3) -> DQuat {
 /// `T * R * S`, the joint-local matrix UsdSkel composes — the `f64` image of
 /// `agent_usd`'s `pose_matrix`.
 pub fn dpose_matrix(pose: &JointPose) -> DMat4 {
-    DMat4::from_translation(DVec3::from_array(pose.translation))
-        * DMat4::from_quat(dquat(pose.rotation))
-        * DMat4::from_scale(DVec3::from_array(pose.scale))
+    // `T * R * S` directly: scaling on the right scales the columns of `R`,
+    // and translation fills the last column — no 4×4 products needed.
+    let scale = DVec3::from_array(pose.scale);
+    let rotation = DMat3::from_quat(dquat(pose.rotation));
+    DMat4::from_cols(
+        (rotation.x_axis * scale.x).extend(0.0),
+        (rotation.y_axis * scale.y).extend(0.0),
+        (rotation.z_axis * scale.z).extend(0.0),
+        DVec3::from_array(pose.translation).extend(1.0),
+    )
 }
 
 /// The `f64` image of a `glam` `Mat4`.
@@ -152,7 +158,6 @@ pub fn dcompose(
 ///
 /// `parent_linear` is the parent's world linear map and `local_lever` the
 /// vector `R(θ)·S·offset_below`, in the joint's own frame.
-#[cfg(test)]
 pub fn position_rotation_jacobian(
     parent_linear: DMat3,
     local_lever: DVec3,
@@ -177,7 +182,6 @@ pub fn position_rotation_jacobian(
 /// This is what the nine rows of an orientation target differentiate to; `M`
 /// is `L_parent⁻¹·L`, so a caller holding the world transforms has it without
 /// walking the chain again.
-#[cfg(test)]
 pub fn linear_rotation_jacobian(
     parent_linear: DMat3,
     m: DMat3,
@@ -197,7 +201,6 @@ pub fn linear_rotation_jacobian(
 /// The derivative of a point rigidly attached to a joint, under a small turn
 /// `δ` of that joint, is `δ × r` for the lever `r` from the joint to the
 /// point. Written as a matrix on `δ` that is `-[r]×`, and this is that matrix.
-#[cfg(test)]
 pub fn skew(v: DVec3) -> DMat3 {
     DMat3::from_cols(
         DVec3::new(0.0, v.z, -v.y),
@@ -213,7 +216,6 @@ pub fn skew(v: DVec3) -> DMat3 {
 /// A joint's rotation variable is a rotation vector, so what a row's
 /// derivative needs is not `∂exp(θ)/∂θ` itself but how the *world* turn of the
 /// joint changes — and that is this, composed with the lever arm.
-#[cfg(test)]
 pub fn left_jacobian(theta: DVec3) -> DMat3 {
     let angle = theta.length();
     let matrix = skew(theta);
@@ -233,7 +235,6 @@ pub fn left_jacobian(theta: DVec3) -> DMat3 {
 ///
 /// The regularizer and the temporal prior are residuals on a rotation vector,
 /// so their derivative needs this rather than [`left_jacobian`].
-#[cfg(test)]
 pub fn left_jacobian_inverse(theta: DVec3) -> DMat3 {
     let angle = theta.length();
     let matrix = skew(theta);
@@ -260,7 +261,6 @@ pub fn left_jacobian_inverse(theta: DVec3) -> DMat3 {
 ///
 /// `φ` is carried in rather than recomputed: the row's own value is already
 /// it, and the caller has it.
-#[cfg(test)]
 pub fn prior_rotation_jacobian(phi: DVec3, theta: DVec3) -> DMat3 {
     left_jacobian_inverse(phi) * left_jacobian(theta)
 }
@@ -292,7 +292,6 @@ pub fn regularization_rotation_jacobian() -> DMat3 {
 /// The conjugation is the whole difference from [`prior_rotation_jacobian`],
 /// which measures the same kind of residual against another delta rather than
 /// against the joint's rest pose.
-#[cfg(test)]
 pub fn limit_rotation_jacobian(phi: DVec3, rest: DQuat, theta: DVec3) -> DMat3 {
     left_jacobian_inverse(phi) * DMat3::from_quat(rest).transpose() * left_jacobian(theta)
 }
@@ -314,7 +313,6 @@ pub fn limit_rotation_jacobian(phi: DVec3, rest: DQuat, theta: DVec3) -> DMat3 {
 /// differentiable in `φ`: every direction of `φ` is a swing and none is a
 /// twist. Both derivatives are zero there, which is also where the hinge is
 /// inactive and the row does not need one.
-#[cfg(test)]
 pub fn swing_twist_jacobian(phi: DVec3, axis: DVec3) -> (DVec3, DVec3) {
     let axis = axis.normalize_or_zero();
     if phi.length() <= 1.0e-12 || axis == DVec3::ZERO {
