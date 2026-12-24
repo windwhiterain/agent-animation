@@ -65,9 +65,9 @@ pub enum GraphError {
     NotUniform(String),
     #[error("a two-bone limb needs two bones of non-zero length")]
     Limb,
-    #[error("layer {index}: {source}")]
-    Layer {
-        index: usize,
+    #[error("node {id}: {source}")]
+    Node {
+        id: String,
         #[source]
         source: Box<GraphError>,
     },
@@ -78,10 +78,10 @@ pub enum GraphError {
 }
 
 impl GraphError {
-    /// Say which layer of the stack failed.
-    pub(crate) fn at(self, index: usize) -> Self {
-        Self::Layer {
-            index,
+    /// Say which node of the graph failed.
+    pub(crate) fn at(self, id: &str) -> Self {
+        Self::Node {
+            id: id.to_owned(),
             source: Box::new(self),
         }
     }

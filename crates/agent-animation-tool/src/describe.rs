@@ -8,27 +8,27 @@ pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>>
     let asset = Asset::open(path, arguments.value("--skeleton"))?;
     let description = agent_animation_graph::describe(&asset.stage, &asset.scene, &asset.axes);
     if arguments.flag("--json") {
-        println!("{}", serde_json::to_string_pretty(&description)?);
+        say!("{}", serde_json::to_string_pretty(&description)?);
         return Ok(());
     }
-    println!("source: {}", description.source);
-    println!(
+    say!("source: {}", description.source);
+    say!(
         "rate: {} time codes per second; the stage's animation is {}..{}",
         description.time_codes_per_second, description.time_range.0, description.time_range.1
     );
-    println!("meshes: {}", description.meshes);
+    say!("meshes: {}", description.meshes);
     for skeleton in &description.skeletons {
-        println!(
+        say!(
             "skeleton {} (clip {})",
             skeleton.path,
             skeleton.clip.as_deref().unwrap_or("none")
         );
-        println!(
+        say!(
             "  {:<40} {:<40} {:>24} {:>8}  stick",
             "joint", "parent", "rest world", "bone"
         );
         for joint in &skeleton.joints {
-            println!(
+            say!(
                 "  {:<40} {:<40} {:>24} {:>8}  {}",
                 joint.name,
                 joint.parent.as_deref().unwrap_or("-"),
@@ -45,7 +45,7 @@ pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>>
             (Some(first), Some(last)) => (first, last),
             _ => continue,
         };
-        println!(
+        say!(
             "clip {}: {} joints, {} key times {first}..{last}, plays {:?}",
             clip.path,
             clip.joints,
@@ -54,7 +54,7 @@ pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>>
         );
     }
     for diagnostic in &description.diagnostics {
-        println!("diagnostic: {diagnostic}");
+        say!("diagnostic: {diagnostic}");
     }
     Ok(())
 }

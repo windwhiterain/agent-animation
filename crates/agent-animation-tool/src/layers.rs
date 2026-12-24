@@ -2,7 +2,7 @@
 //! get.
 //!
 //! ```text
-//! agent-animation-tool layers --graph <file|-> [--layer N] [--at T] [--skeleton <path>] [--json]
+//! agent-animation-tool layers --graph <file|-> [--layer N] [--at T] [--from T] [--to T] [--step S] [--skeleton <path>] [--json]
 //! ```
 //!
 //! A layer is one step node of a graph (in topological order): it reads the
@@ -12,8 +12,11 @@
 //! turned the most, the corner it added to a joint's path, the worst of each
 //! kind of target its solve did not meet, and the soft bounds the answer leans
 //! on with the pull each puts on the solve. With `--at T` it lists every
-//! residual the layer has at that one sampled time, worst first. The scenes
-//! come from the graph's own `import` nodes.
+//! residual the layer has at that one sampled time, worst first. `--at T`,
+//! `--from T`, `--to T` and `--step S` also cut the times the graph is run
+//! over, so one time costs one solve rather than the whole clip. The scenes
+//! come from the graph's own `import` nodes. Each line names the node's `id`
+//! and how long the node took to apply.
 
 use agent_animation_graph::{Graph, Rig, Stack};
 
@@ -26,7 +29,7 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         .value("--graph")
         .ok_or("layers wants --graph <file|->")?;
     let graph = Graph::from_json(&read_graph(path)?)?;
-    let stack = graph.compose()?;
+    let stack = graph.compose_window(&arguments.window()?)?;
     let times = stack.times();
     let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
         return Err("the graph samples no time".into());
@@ -60,6 +63,10 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     "id": stack.ids().get(summary.index),
                     "index": summary.index,
                     "kind": summary.kind,
+                    "ms": stack
+                        .layer_durations()
+                        .get(summary.index)
+                        .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3),
                     "keys": summary.keys,
                     "written": summary.written.iter().map(|&joint| short(rig, joint)).collect::<Vec<_>>(),
                     "moved": summary.moved.map(|extreme| json_extreme(rig, extreme)),
@@ -70,21 +77,28 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 })
             }).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        say!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
 
-    println!(
+    say!(
         "{} layers over {} times {first}..{last}",
         summaries.len(),
         times.len()
     );
     for summary in &summaries {
         let rig = stack.layer_rig(summary.index);
+        let id = stack.ids().get(summary.index).map(String::as_str).unwrap_or("");
+        let ms = stack
+            .layer_durations()
+            .get(summary.index)
+            .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3);
         let mut line = format!(
-            "{:>3} {:<12} {:>6} keys  written {:>2}",
+            "{:>3} {:<12} {:<10} {:>7.1} ms {:>6} keys  written {:>2}",
             summary.index,
             summary.kind,
+            id,
+            ms,
             summary.keys,
             summary.written.len()
         );
@@ -100,12 +114,12 @@ pub fn layers(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
         line.push_str(&report::motion(rig, summary));
-        println!("{line}");
+        say!("{line}");
         if let Some(unmet) = report::unmet(rig, summary) {
-            println!("      unmet: {unmet}");
+            say!("      unmet: {unmet}");
         }
         if let Some(held) = report::held(rig, summary) {
-            println!("      held:  {held}");
+            say!("      held:  {held}");
         }
     }
     Ok(())
@@ -142,23 +156,25 @@ fn at_time(
             "layers": reports.iter().map(|(index, kind, residuals)| {
                 let rig: &Rig = stack.layer_rig(*index);
                 serde_json::json!({
+                    "id": stack.ids().get(*index),
                     "index": index,
                     "kind": kind,
                     "residuals": residuals.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        say!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
     if reports.is_empty() {
-        println!("no layer has a residual at {at}");
+        say!("no layer has a residual at {at}");
         return Ok(());
     }
-    println!("residuals at {at}, worst first, in the unit each kind is measured in");
+    say!("residuals at {at}, worst first, in the unit each kind is measured in");
     for (index, kind, residuals) in &reports {
-        println!(
-            " {index:>3} {kind:<12} {} residual{}",
+        let id = stack.ids().get(*index).map(String::as_str).unwrap_or("");
+        say!(
+            " {index:>3} {kind:<12} {id:<10} {} residual{}",
             residuals.len(),
             if residuals.len() == 1 { "" } else { "s" }
         );
@@ -177,7 +193,7 @@ fn at_time(
                     report::pull(residual)
                 ));
             }
-            println!("{}", line.trim_end());
+            say!("{}", line.trim_end());
         }
     }
     Ok(())

@@ -55,7 +55,7 @@ pub use delta::{Delta, JointDelta};
 pub use describe::{
     ClipDescription, Description, JointDescription, SkeletonDescription, describe,
 };
-pub use graph::{Flow, Graph, Layer, Stack};
+pub use graph::{Flow, Graph, Layer, Stack, Window};
 pub use measure::{Measure, Measurement, ground, measure};
 pub use node::{GraphError, Input, Node, Output};
 pub use nodes::{

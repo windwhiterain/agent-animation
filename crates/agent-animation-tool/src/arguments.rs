@@ -62,4 +62,28 @@ impl Arguments {
     pub fn flag(&self, name: &str) -> bool {
         self.options.iter().any(|(option, _)| option == name)
     }
+
+    /// The stretch of sampled times a command runs the graph over: `--from`,
+    /// `--to` and `--step` cut the graph's own times down to a stretch and a
+    /// stride through it, and `--at T` ends the run at T — the times before it
+    /// are what warm-starts the solve at T, so the answer there is the one the
+    /// whole clip gives, without solving the times after it. Without any of
+    /// them every time the graph asks for is run.
+    pub fn window(&self) -> Result<agent_animation_graph::Window, Box<dyn std::error::Error>> {
+        let number = |name: &str| -> Result<Option<f64>, Box<dyn std::error::Error>> {
+            self.value(name)
+                .map(str::parse)
+                .transpose()
+                .map_err(Into::into)
+        };
+        let to = match (number("--at")?, number("--to")?) {
+            (Some(at), _) => Some(at),
+            (None, to) => to,
+        };
+        Ok(agent_animation_graph::Window {
+            from: number("--from")?,
+            to,
+            step: number("--step")?,
+        })
+    }
 }

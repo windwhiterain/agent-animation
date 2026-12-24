@@ -6,13 +6,13 @@
 //! agent-animation-tool measure  <asset> [--skeleton <path>] [--from T] [--to T] [--step S] [--json]
 //!     (--distance <joint>:<x>,<y>,<z> | --height <joint>:<ground>
 //!      | --between <a>:<b> | --angle <a>:<b>:<c>)...
-//! agent-animation-tool run      --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
+//! agent-animation-tool run      --graph <file|-> [--from T] [--to T] [--step S] [--out <asset>] [--skeleton <path>] [--json]
 //! agent-animation-tool paths    --graph <file|-> [--layer N] [--from T] [--to T] [--step S]
 //!     [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
 //!     (--joint <joint> | --controller <handle>)...
 //! agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
 //!     [--threshold N] [--json]
-//! agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--skeleton <path>] [--json]
+//! agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--from T] [--to T] [--step S] [--skeleton <path>] [--json]
 //! ```
 //!
 //! `describe` prints what a graph has to be written against: joints and their
@@ -27,6 +27,19 @@
 //! — sharpest first. `layers` prints what each layer of a graph wrote, moved,
 //! turned and added, and what each solve asked for and did not get: worst
 //! first over the clip, or every residual of one sampled time with `--at`.
+
+/// Print a line to standard output, and say nothing when its reader has gone:
+/// a `head` that closed the pipe is the caller's choice, not an error.
+macro_rules! say {
+    () => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout());
+    }};
+    ($($argument:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($argument)*);
+    }};
+}
 
 mod arguments;
 mod asset;
@@ -49,16 +62,25 @@ const USAGE: &str = "usage:
        | --between <a>:<b> | --angle <a>:<b>:<c>)...
   agent-animation-tool jumps    <asset> [--skeleton <path>] [--from T] [--to T] [--step S]
       [--threshold N] [--json]
-  agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--skeleton <path>] [--json]
-  agent-animation-tool run      --graph <file|-> [--out <asset>] [--skeleton <path>] [--json]
+  agent-animation-tool layers   --graph <file|-> [--layer N] [--at T] [--from T] [--to T] [--step S]
+      [--skeleton <path>] [--json]
+  agent-animation-tool run      --graph <file|-> [--from T] [--to T] [--step S] [--out <asset>]
+      [--skeleton <path>] [--json]
   agent-animation-tool paths    --graph <file|-> [--layer N] [--from T] [--to T] [--step S]
       [--view side|front|top|xy|xz|yz] [--out <png>] [--json]
       (--joint <joint> | --controller <handle>)...";
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let Some(command) = arguments.next() else {
-        println!("{USAGE}");
+        say!("{USAGE}");
         return Ok(());
     };
     let arguments = Arguments::parse(arguments)?;
@@ -70,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "paths" => paths::paths(&arguments),
         "run" => run::run(&arguments),
         "--help" | "-h" | "help" => {
-            println!("{USAGE}");
+            say!("{USAGE}");
             Ok(())
         }
         other => Err(format!("unknown command {other}\n{USAGE}").into()),

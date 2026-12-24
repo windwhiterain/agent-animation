@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use agent_animation::MainAxes;
 use agent_usd::{CharacterScene, Stage};
 
-use crate::animation::Animation;
+use crate::animation::{Animation, TIME_EPSILON};
 use crate::config::{NodeConfig, Times};
 use crate::controllers::Controllers;
 use crate::delta::Delta;
@@ -15,6 +16,65 @@ use crate::merge;
 use crate::node::{GraphError, Input};
 use crate::residual::Residual;
 use crate::rig::{Rig, animated_skeleton};
+
+/// Which of a graph's sampled times a run keeps: the ones inside
+/// `from..to`, and with `step` every `step`-th of those counting from the
+/// first kept. An empty window keeps every time the graph asks for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Window {
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    pub step: Option<f64>,
+}
+
+impl Window {
+    /// The window that keeps every time the graph samples.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Whether the window keeps everything.
+    pub fn is_open(&self) -> bool {
+        self.from.is_none() && self.to.is_none() && self.step.is_none()
+    }
+
+    /// The `times` that fall inside the window, in order. A window that keeps
+    /// none of them is an error: a run over no time would answer nothing.
+    pub fn keep(&self, times: Vec<f64>) -> Result<Vec<f64>, GraphError> {
+        let mut kept: Vec<f64> = times
+            .into_iter()
+            .filter(|time| self.from.is_none_or(|from| *time >= from - TIME_EPSILON))
+            .filter(|time| self.to.is_none_or(|to| *time <= to + TIME_EPSILON))
+            .collect();
+        if let Some(step) = self.step {
+            if !(step.is_finite() && step > 0.0) {
+                return Err(GraphError::Config(
+                    "a step is a positive number of time codes".to_owned(),
+                ));
+            }
+            if let Some(first) = kept.first().copied() {
+                kept.retain(|time| {
+                    let index = ((*time - first) / step).round();
+                    ((*time - first) - index * step).abs() <= TIME_EPSILON
+                });
+            }
+        }
+        if kept.is_empty() {
+            let said = match (self.from, self.to) {
+                (Some(from), Some(to)) if (from - to).abs() <= TIME_EPSILON => {
+                    format!("the graph samples no time at {from}")
+                }
+                (from, to) => format!(
+                    "the graph samples no time in {}..{}",
+                    from.map_or("-inf".to_owned(), |value| value.to_string()),
+                    to.map_or("+inf".to_owned(), |value| value.to_string()),
+                ),
+            };
+            return Err(GraphError::Config(said));
+        }
+        Ok(kept)
+    }
+}
 
 /// A graph of nodes connected by explicit inputs, and the times they write
 /// keys at.
@@ -62,6 +122,8 @@ pub struct Stack {
     /// from any earlier node of the DAG, so each layer keeps its own context.
     kinds: Vec<&'static str>,
     ids: Vec<String>,
+    /// How long each step node took to apply, parallel to `layers`.
+    durations: Vec<Duration>,
     layer_rigs: Vec<Rig>,
     befores: Vec<Animation>,
     before_controllers: Vec<Controllers>,
@@ -90,7 +152,23 @@ impl Graph {
     /// Run every node in topological order, opening its `import` nodes from
     /// their asset files.
     pub fn compose(&self) -> Result<Stack, GraphError> {
-        self.compose_with(HashMap::new())
+        self.compose_window(&Window::all())
+    }
+
+    /// Run every node in topological order over the times `window` keeps: a
+    /// stretch, a step through it, or one time. The nodes see only those
+    /// times, so a run over one time costs one solve.
+    pub fn compose_window(&self, window: &Window) -> Result<Stack, GraphError> {
+        self.compose_window_with(window, HashMap::new())
+    }
+
+    /// [`Graph::compose_window`] over scenes the caller holds in memory.
+    pub fn compose_window_with(
+        &self,
+        window: &Window,
+        sources: HashMap<String, CharacterScene>,
+    ) -> Result<Stack, GraphError> {
+        self.compose_window_impl(window, sources)
     }
 
     /// Run every node in topological order, using an in-memory scene from
@@ -99,12 +177,21 @@ impl Graph {
     /// already hold in memory.
     pub fn compose_with(
         &self,
+        sources: HashMap<String, CharacterScene>,
+    ) -> Result<Stack, GraphError> {
+        self.compose_window_with(&Window::all(), sources)
+    }
+
+    fn compose_window_impl(
+        &self,
+        window: &Window,
         mut sources: HashMap<String, CharacterScene>,
     ) -> Result<Stack, GraphError> {
         let mut flows: HashMap<String, Flow> = HashMap::with_capacity(self.nodes.len());
         let mut layers = Vec::new();
         let mut kinds = Vec::new();
         let mut ids = Vec::new();
+        let mut durations = Vec::new();
         let mut layer_rigs = Vec::new();
         let mut befores = Vec::new();
         let mut before_controllers = Vec::new();
@@ -147,8 +234,11 @@ impl Graph {
                     // Invariant: a step is built and run against its input
                     // flow's rig and animation, so joint indices mean the
                     // flow's own joints even after a merge.
-                    let built = node.build(&input_flow.rig).map_err(|error| error.at(index))?;
-                    let times = self.times.resolve(&input_flow.animation)?;
+                    let built = node
+                        .build(&input_flow.rig)
+                        .map_err(|error| error.at(node.id()))?;
+                    let times = window.keep(self.times.resolve(&input_flow.animation)?)?;
+                    let started = Instant::now();
                     let output = built
                         .apply(Input {
                             rig: &input_flow.rig,
@@ -157,7 +247,8 @@ impl Graph {
                             controllers: &input_flow.controllers,
                             times: &times,
                         })
-                        .map_err(|error| error.at(index))?;
+                        .map_err(|error| error.at(node.id()))?;
+                    durations.push(started.elapsed());
 
                     let mut animation = input_flow.animation.clone();
                     animation.apply(&output.delta);
@@ -203,7 +294,7 @@ impl Graph {
             .ok_or_else(|| GraphError::Config(format!("final node {last_id} has no flow")))?;
         // The graph's times are the times of the animation the whole DAG
         // delivers: the final flow's animation.
-        let times = self.times.resolve(&flow.animation)?;
+        let times = window.keep(self.times.resolve(&flow.animation)?)?;
 
         let mut imports = Vec::new();
         for node in &self.nodes {
@@ -220,6 +311,7 @@ impl Graph {
             times,
             kinds,
             ids,
+            durations,
             layer_rigs,
             befores,
             before_controllers,
@@ -279,6 +371,11 @@ impl Stack {
     /// The node ids of the step layers, parallel to `layers()`.
     pub fn ids(&self) -> &[String] {
         &self.ids
+    }
+
+    /// How long each step node took to apply, parallel to `layers()`.
+    pub fn layer_durations(&self) -> &[Duration] {
+        &self.durations
     }
 
     /// The rig step layer `index` read and wrote on.

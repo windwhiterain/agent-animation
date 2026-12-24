@@ -17,7 +17,7 @@ pub fn measure(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> 
         .map(|measure| agent_animation_graph::measure(&rig, &animation, measure, &times))
         .collect::<Result<Vec<_>, _>>()?;
     if arguments.flag("--json") {
-        println!("{}", serde_json::to_string_pretty(&measurements)?);
+        say!("{}", serde_json::to_string_pretty(&measurements)?);
         return Ok(());
     }
     print_table(&measurements);
@@ -122,7 +122,7 @@ fn print_table(measurements: &[Measurement]) {
     for measurement in measurements {
         header.push_str(&format!("  {:>28}", label(&measurement.measure)));
     }
-    println!("{header}");
+    say!("{header}");
     let rows = measurements
         .iter()
         .map(|measurement| measurement.samples.len())
@@ -139,7 +139,7 @@ fn print_table(measurements: &[Measurement]) {
             }
             line.push_str(&format!("  {value:>28.3}"));
         }
-        println!("{line}");
+        say!("{line}");
     }
     for (name, bound) in [("min", 0), ("max", 1)] {
         let mut line = format!("{name:>8}");
@@ -154,6 +154,6 @@ fn print_table(measurements: &[Measurement]) {
                 value.map_or_else(|| "-".to_owned(), |value| format!("{value:.3}"))
             ));
         }
-        println!("{line}");
+        say!("{line}");
     }
 }

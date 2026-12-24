@@ -14,7 +14,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let graph_path = arguments.value("--graph").ok_or("run wants --graph <file|->")?;
     let text = read_graph(graph_path)?;
     let graph = Graph::from_json(&text)?;
-    let stack = graph.compose()?;
+    let stack = graph.compose_window(&arguments.window()?)?;
     let times = stack.times();
     let range = stack.animation().range();
     let summaries = report::summarize(&stack, times, None);
@@ -34,6 +34,10 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 serde_json::json!({
                     "id": stack.ids().get(summary.index),
                     "kind": summary.kind,
+                    "ms": stack
+                        .layer_durations()
+                        .get(summary.index)
+                        .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3),
                     "keys": layer.delta.key_count(),
                     "joints": layer.delta.joints().map(|(joint, _)| rig.name(joint)).collect::<Vec<_>>(),
                     "controllers": layer.controllers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
@@ -68,7 +72,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 "skipped": report.skipped,
             })
         });
-        println!(
+        say!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "times": times,
@@ -84,7 +88,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let (Some(first), Some(last)) = (times.first(), times.last()) else {
         return Err("the graph samples no time".into());
     };
-    println!(
+    say!(
         "composed {} layers over {} times {first}..{last}; the animation plays {range:?}",
         stack.layers().len(),
         times.len()
@@ -102,24 +106,29 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
-        println!(
-            "  {index:>2} {:<9} {:>6} keys  {}{}{}",
-            summary.kind,
-            layer.delta.key_count(),
-            joints.join(", "),
-            if handles.is_empty() {
+        let id = stack.ids().get(summary.index).map(String::as_str).unwrap_or("");
+        let ms = stack
+            .layer_durations()
+            .get(summary.index)
+            .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3);
+        say!(
+            "  {index:>2} {kind:<9} {id:<10} {ms:>7.1} ms {keys:>6} keys  {joints}{handles}{motion}",
+            kind = summary.kind,
+            keys = layer.delta.key_count(),
+            joints = joints.join(", "),
+            handles = if handles.is_empty() {
                 String::new()
             } else {
                 format!("  -> {}", handles.join(", "))
             },
-            report::motion(layer_rig, summary),
+            motion = report::motion(layer_rig, summary),
             index = summary.index,
         );
         if let Some(unmet) = report::unmet(layer_rig, summary) {
-            println!("      unmet: {unmet}");
+            say!("      unmet: {unmet}");
         }
         if let Some(held) = report::held(layer_rig, summary) {
-            println!("      held:  {held}");
+            say!("      held:  {held}");
         }
     }
     let handles = stack.controllers();
@@ -131,7 +140,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 .map(|point| format!("({:.2}, {:.2}, {:.2})", point.x, point.y, point.z))
                 .unwrap_or_else(|| "no position".to_owned())
         };
-        println!(
+        say!(
             "  handle {name}: {} at {first}, {} at {last}",
             at(*first),
             at(*last)
@@ -139,12 +148,12 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(report) = bake_report {
         let target = arguments.value("--out").unwrap_or("");
-        println!(
+        say!(
             "baked {} keys at {} times into {target}; the stage plays {range:?}",
             report.keys, report.times
         );
         for joint in &report.skipped {
-            println!("  the clip does not list {joint}, so its keys were not written");
+            say!("  the clip does not list {joint}, so its keys were not written");
         }
     }
     Ok(())

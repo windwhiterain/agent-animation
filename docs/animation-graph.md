@@ -58,11 +58,15 @@ anyway; what it could not get is a number it already has, and `layers` prints it
 target is 17.9 cm short at the landing is a layer whose author decided its joints may not reach that
 far, and the number is the first thing to look at when a motion comes out wrong.
 
-`layers` reads the stack back: for every layer, the joints it wrote, how far it moved and turned the
-joint it changed most, the corner it added to a joint's path, the worst of each kind of target it
-did not meet, and the bounds its answer leans on. `--at T` lists instead every residual one sampled
-time has, worst first — what the solve at that frame asked for, how far its answer ended from it,
-and what each term pulled with. `--layer N` narrows either to one layer.
+`layers` reads the stack back: for every layer — its node's `id`, and the milliseconds its `apply`
+took — the joints it wrote, how far it moved and turned the joint it changed most, the corner it
+added to a joint's path, the worst of each kind of target it did not meet, and the bounds its
+answer leans on. `--at T` lists instead every residual one sampled time has, worst first — what the
+solve at that frame asked for, how far its answer ended from it, and what each term pulled with —
+and runs the graph only through `T`: the times before it are what warm-starts the solve there, so
+the answer is the clip's own without solving the times after it. `--from T`, `--to T` and `--step S`
+cut the times a run covers, so a run over three frames costs three frames. `--layer N` narrows
+either to one layer.
 
 A bound is a penalty, not a wall, so an answer held by one sits a *hair* past it: the bound pushes
 back with `weight · violation` and it balances there, at a violation of hundredths of a radian that
@@ -610,7 +614,10 @@ the worst of each kind of target it did not meet, and the soft bounds its answer
 pull each puts on the solve. With `--at T` it lists every residual of that one sampled time, worst
 first: each target, constraint and bound at work with its joint, its error, the weight it is held
 at and the pull that weight gives it. `--layer N` restricts either to one layer, and `--json`
-prints the same numbers as data, with `weight` and `pull` on every residual that has them.
+prints the same numbers as data, with `weight` and `pull` on every residual that has them. The line
+carries the node's `id` and the milliseconds its `apply` took; `--at`, `--from`, `--to` and `--step`
+decide which sampled times the graph runs over (as above); and an error from a node names it —
+`error: node solve: …`. `run` takes the same time flags and the same per-node `id` and `ms`.
 
 `clip_video` in `agent-animation-host` is still how a motion is looked at: it renders a clip to an
 H.264 file through a camera fixed on the whole motion.

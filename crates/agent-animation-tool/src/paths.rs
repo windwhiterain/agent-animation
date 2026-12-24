@@ -114,11 +114,11 @@ pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 }))
                 .collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        say!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
 
-    println!(
+    say!(
         "{} trajectories over {} times {first}..{last}, in the {view} view",
         trajectories.len(),
         times.len()
@@ -126,7 +126,7 @@ pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     for (index, path) in trajectories.iter().enumerate() {
         let (step, from, to) = largest_step(path);
         let color = COLORS[index % COLORS.len()];
-        println!(
+        say!(
             "  {index:>2} #{:02x}{:02x}{:02x} {:<20} {:>4} samples  largest step {step:>8.3} from {from:.0} to {to:.0}",
             color[0],
             color[1],
@@ -137,7 +137,7 @@ pub fn paths(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(out) = arguments.value("--out") {
         plot(&trajectories, right, up, out)?;
-        println!("wrote {out}: one dot per sampled time, in the colours above");
+        say!("wrote {out}: one dot per sampled time, in the colours above");
     }
     Ok(())
 }

@@ -112,22 +112,22 @@ pub fn jumps(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 })
             })
             .collect::<Vec<_>>();
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        say!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
 
-    println!(
+    say!(
         "{} jumps at or above {threshold:.3} over {} times, sharpest first; {} more were carried by a joint above them",
         found.len(),
         times.len(),
         carried - found.len()
     );
-    println!(
+    say!(
         "  {:<20} {:>8}  {:>10}  {:>10}  {:>12}  {:>12}",
         "joint", "time", "spike", "change", "speed before", "speed after"
     );
     for jump in &found {
-        println!(
+        say!(
             "  {:<20} {:>8.2}  {:>10.3}  {:>10.3}  {:>12.3}  {:>12.3}",
             jump.joint, jump.time, jump.spike, jump.change, jump.before, jump.after
         );
