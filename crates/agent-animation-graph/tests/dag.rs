@@ -245,3 +245,67 @@ fn topological_order_does_not_depend_on_node_order() {
     assert_eq!(forward.animation(), shuffled.animation());
     assert_eq!(forward.rig().skeleton().joints, shuffled.rig().skeleton().joints);
 }
+
+/// A merged flow remembers which parts its joints came from, addresses them by
+/// `import_id:joint`, and can slice its final animation back into each part's
+/// own skeleton frame.
+#[test]
+fn a_merged_flow_keeps_its_parts_and_qualified_names() {
+    let (a, b) = two_skeleton_scenes();
+    let stack = compose(&a, &b, "forward");
+    let parts = stack.flow().parts();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].id, "a");
+    assert_eq!(parts[0].asset, "a.usda");
+    assert_eq!(parts[0].skeleton, "A");
+    assert_eq!(parts[0].joint_offset, 0);
+    assert_eq!(parts[0].joint_count, 2);
+    assert_eq!(parts[1].id, "b");
+    assert_eq!(parts[1].skeleton, "B");
+    assert_eq!(parts[1].joint_offset, 2);
+    assert_eq!(parts[1].joint_count, 1);
+    assert_eq!(parts[1].fold, b.skeletons[0].to_world);
+
+    let rig = stack.rig();
+    assert_eq!(rig.joint("a:A1"), Some(1));
+    assert_eq!(rig.joint("a:A1").and_then(|joint| Some(rig.name(joint))), Some("A1"));
+    assert_eq!(rig.joint("b:B0"), Some(2));
+    assert_eq!(rig.joint("b:B0").and_then(|joint| Some(rig.name(joint))), Some("B0"));
+
+    // The second part's animation, un-folded into its own skeleton frame,
+    // evaluates to the world pose the original asset had.
+    let sliced = stack
+        .flow()
+        .part_animation(1)
+        .expect("the second part has an animation");
+    assert_eq!(sliced.tracks().len(), 1);
+    let original = Animation::of(&b, 0);
+    let original_rig = Rig::new(b.skeletons[0].clone(), Default::default());
+    let sliced_rig = Rig::new(b.skeletons[0].clone(), Default::default());
+    for time in [5.0, 15.0] {
+        let before = original.pose(&original_rig, time).world[0];
+        let after = sliced.pose(&sliced_rig, time).world[0];
+        assert!(
+            (before.w_axis.truncate() - after.w_axis.truncate()).length() < 1.0e-3,
+            "at {time}: {before:?} vs {after:?}"
+        );
+    }
+}
+
+#[test]
+fn two_parts_with_the_same_joint_names_are_addressed_by_their_import_id() {
+    let (a, b) = two_skeleton_scenes();
+    let a = clone_scene(&a);
+    let b = clone_scene(&b);
+    // Two identical skeletons, as two copies of one character would be.
+    let mut shared = clone_scene(&a);
+    shared.skeletons[0].path = "B".to_owned();
+    shared.clips[0].joints = vec!["A0".into(), "A1".into()];
+    let stack = compose(&a, &shared, "forward");
+    let rig = stack.rig();
+    assert_eq!(rig.joint("A0"), Some(0), "an unqualified name stays the first part's");
+    assert_eq!(rig.joint("a:A0"), Some(0));
+    assert_eq!(rig.joint("b:A0"), Some(2));
+    assert_eq!(rig.joint("b:A1"), Some(3));
+    let _ = b;
+}

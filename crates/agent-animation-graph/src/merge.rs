@@ -63,6 +63,18 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
     let (unplaced, _) = merge_animation(&first.unplaced, &second.unplaced, b, fold, channel_tracks);
     let mut controllers = first.controllers.clone();
     controllers.extend(&second.controllers);
+    let mut parts = first.parts.clone();
+    for part in &second.parts {
+        parts.push(crate::part::Part {
+            id: part.id.clone(),
+            asset: part.asset.clone(),
+            skeleton: part.skeleton.clone(),
+            joint_offset: offset + part.joint_offset,
+            joint_count: part.joint_count,
+            fold: fold * part.fold,
+            channels: part.channels.clone(),
+        });
+    }
 
     let clip_path = "/Merged/Anim".to_owned();
     let merged_def = SkeletonDef {
@@ -85,10 +97,34 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
     };
     let mut diagnostics = first.scene.diagnostics.clone();
     diagnostics.extend(second.scene.diagnostics.iter().cloned());
+    // The first input's meshes as they were, plus the second's meshes bound to
+    // its selected skeleton, re-bound to the merged skeleton: their joint
+    // indices shift by the second part's offset and their `geom_bind` folds
+    // into the merged skeleton frame.
+    let mut meshes = first.scene.meshes.clone();
+    for mesh in &second.scene.meshes {
+        if mesh.skin.skeleton != second.skeleton {
+            continue;
+        }
+        let fits = mesh.skin.joint_indices.iter().all(|joint| {
+            let shifted = *joint as usize + offset;
+            shifted < count && shifted < agent_usd::MAX_JOINTS
+        });
+        if !fits {
+            continue;
+        }
+        let mut copy = mesh.clone();
+        copy.skin.skeleton = 0;
+        copy.skin.geom_bind = fold * copy.skin.geom_bind;
+        for joint in &mut copy.skin.joint_indices {
+            *joint = (*joint as usize + offset) as u16;
+        }
+        meshes.push(copy);
+    }
     let scene = CharacterScene {
         skeletons: vec![merged_def.clone()],
         clips: vec![clip],
-        meshes: first.scene.meshes.clone(),
+        meshes,
         diagnostics,
         clip_maps: vec![Some(ClipJointMap {
             clip: 0,
@@ -97,15 +133,18 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         authored_layers: Default::default(),
     };
 
+    let rig = Rig::new(merged_def, first.rig.axes().clone())
+        .with_channels(rig_channels)
+        .with_face(face)
+        .with_parts(&parts);
     Flow {
         scene: std::rc::Rc::new(scene),
         skeleton: 0,
-        rig: Rig::new(merged_def, first.rig.axes().clone())
-            .with_channels(rig_channels)
-            .with_face(face),
+        rig,
         animation,
         unplaced,
         controllers,
+        parts,
     }
 }
 
@@ -155,7 +194,7 @@ fn merge_channels(first: &Flow, second: &Flow) -> (Vec<String>, Vec<Keys<f32>>) 
 }
 
 /// Fold a left-multiplied world transform into a root joint's local track.
-fn fold_track(track: &JointTrack, fold: Mat4) -> JointTrack {
+pub(crate) fn fold_track(track: &JointTrack, fold: Mat4) -> JointTrack {
     let mut times: Vec<f64> = Vec::new();
     times.extend_from_slice(&track.translations.times);
     times.extend_from_slice(&track.rotations.times);

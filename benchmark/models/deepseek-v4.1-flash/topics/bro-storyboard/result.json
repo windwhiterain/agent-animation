@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "run_id": "20261225T123900.692570Z",
+  "model": "deepseek-v4.1-flash",
+  "topic": "bro-storyboard",
+  "status": "complete",
+  "created_at": "2026-12-25T12:40:36.919270+00:00",
+  "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+  "source": {
+    "path": "source",
+    "sha256": {
+      "README.md": "b8bdf07c0a6076d20688262e4d1525c65639a436ada004b1d2b588fb93dec622",
+      "build.json": "0ccb0d8309a0faa129c7325826fea5ca66eb10f4e7988205a1b032688a13de1d",
+      "graph.json": "6cfeebe87aa1dd89d146d72f98dffad1dc1c4df8ea4916da727d9eeb225bcc1e"
+    }
+  },
+  "video": {
+    "path": "video/animation.mp4",
+    "bytes": 112641,
+    "sha256": "ef9b01a8d04941320f0eb89a71dccc3c9789adef266d3abc46c7c9a87bf90c3d"
+  },
+  "started_at": "2026-12-25T12:39:00.710181+00:00",
+  "finished_at": "2026-12-25T12:40:36.920019+00:00",
+  "build_command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "/workspace/agent-animation/Cargo.toml",
+    "-p",
+    "agent-animation-tool",
+    "--",
+    "run",
+    "--graph",
+    "/run/source/graph.json",
+    "--out",
+    "/run/work/animation.usdc"
+  ],
+  "render_command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "/workspace/agent-animation/Cargo.toml",
+    "-p",
+    "agent-animation-host",
+    "--example",
+    "clip_video",
+    "--",
+    "/run/work/animation.usdc",
+    "--out",
+    "/run/video/animation.mp4",
+    "--width",
+    "960",
+    "--height",
+    "720",
+    "--yaw",
+    "0.65",
+    "--pitch",
+    "0.25"
+  ],
+  "executor": {
+    "type": "docker",
+    "image": "animation-benchmark:2026-12-22",
+    "gpus": "all",
+    "network": "none",
+    "memory": "16g",
+    "cpus": 8
+  },
+  "image_id": "sha256:a0c363b81dd79c1e11f9db48033dfc05ec17338f059802c6eb3a5823dc88d25a"
+}

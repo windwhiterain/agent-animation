@@ -12,3 +12,7 @@ agent-renderer-core.workspace = true
 agent-usd.workspace = true
 glam.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+agent-renderer.workspace = true
+pollster.workspace = true

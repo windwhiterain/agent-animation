@@ -26,6 +26,9 @@ pub struct Rig {
     channels: Vec<String>,
     paths: HashMap<String, usize>,
     short: HashMap<String, usize>,
+    /// Qualified names (`import_id:joint path` and `import_id:short`), which
+    /// disambiguate the parts of a merged rig whose joint names collide.
+    qualified: HashMap<String, usize>,
 }
 
 impl Rig {
@@ -33,7 +36,10 @@ impl Rig {
         let mut paths = HashMap::new();
         let mut short = HashMap::new();
         for (index, name) in skeleton.joints.iter().enumerate() {
-            paths.insert(name.clone(), index);
+            // The first joint carrying a name is the one an unqualified name
+            // resolves to, the same rule `short` follows: a merged rig may
+            // repeat a name from a second part, which `id:name` addresses.
+            paths.entry(name.clone()).or_insert(index);
             // The first joint whose last path component is this name, which is
             // the one `SkeletonDef::joint_index` answers with.
             short
@@ -47,7 +53,29 @@ impl Rig {
             channels: Vec::new(),
             paths,
             short,
+            qualified: HashMap::new(),
         }
+    }
+
+    /// Add the qualified names of every part: `id:joint` and `id:short` resolve
+    /// to the part's joint, so two parts sharing a joint name can both be
+    /// addressed.
+    pub fn with_parts(mut self, parts: &[crate::part::Part]) -> Self {
+        for part in parts {
+            for local in 0..part.joint_count {
+                let global = part.joint_offset + local;
+                let Some(name) = self.skeleton.joints.get(global) else {
+                    continue;
+                };
+                self.qualified
+                    .insert(format!("{}:{name}", part.id), global);
+                let short = name.rsplit('/').next().unwrap_or(name);
+                self.qualified
+                    .entry(format!("{}:{short}", part.id))
+                    .or_insert(global);
+            }
+        }
+        self
     }
 
     /// The same rig with the blend shape channels its clip speaks, in the
@@ -96,10 +124,12 @@ impl Rig {
             .unwrap_or("#?")
     }
 
-    /// The index of a joint named by its path, or by the last component of it.
+    /// The index of a joint named by its path, by a part-qualified name
+    /// (`id:joint`), or by the last component of it.
     pub fn joint(&self, name: &str) -> Option<usize> {
         self.paths
             .get(name)
+            .or_else(|| self.qualified.get(name))
             .or_else(|| self.short.get(name))
             .copied()
     }

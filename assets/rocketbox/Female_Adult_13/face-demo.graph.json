@@ -1,0 +1,24 @@
+{
+  "times": { "start": 1, "end": 12, "step": 1 },
+  "nodes": [
+    {
+      "id": "char",
+      "type": "import",
+      "asset": "assets/rocketbox/Female_Adult_13/Female_Adult_13.usdc"
+    },
+    { "id": "hold", "type": "freeze", "input": "char", "at": 1 },
+    {
+      "id": "face",
+      "type": "blendshape",
+      "input": "hold",
+      "channels": {
+        "AK_09_EyeBlinkLeft": [[1, 0], [2, 0], [3, 1], [4, 1], [5, 0], [12, 0]],
+        "AK_10_EyeBlinkRight": [[1, 0], [2, 0], [3, 1], [4, 1], [5, 0], [12, 0]],
+        "AK_44_MouthSmileLeft": [[1, 0], [5, 0], [8, 0.8], [12, 0.8]],
+        "AK_45_MouthSmileRight": [[1, 0], [5, 0], [8, 0.8], [12, 0.8]],
+        "AK_25_JawOpen": [[1, 0], [6, 0], [8, 0.5], [10, 0.2], [12, 0]],
+        "AK_03_BrowInnerUp": [[1, 0], [7, 0], [10, 0.6], [12, 0.6]]
+      }
+    }
+  ]
+}

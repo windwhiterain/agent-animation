@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "description": "Build deepseek-v4.1-flash's answer to bro-storyboard from graph.json.",
+  "command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "{workspace}/Cargo.toml",
+    "-p",
+    "agent-animation-tool",
+    "--",
+    "run",
+    "--graph",
+    "{source}/graph.json",
+    "--out",
+    "{work}/animation.usdc"
+  ]
+}

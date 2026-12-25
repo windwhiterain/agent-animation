@@ -7,6 +7,7 @@ benchmark/
 ├── config.json                         # models, topics, input assets, render settings
 ├── index.html                          # generated gallery; open this to find videos
 ├── index.json                          # generated machine-readable gallery
+├── storyboards/<topic>.png             # reference storyboard images for a topic
 ├── models/<model>/topics/<topic>/
 │   ├── source/                         # model-authored source and build.json
 │   ├── video/animation.mp4             # the one canonical latest successful render
@@ -56,16 +57,18 @@ A source bundle contains a `build.json`:
   "description": "What this answer builds.",
   "command": [
     "cargo", "run", "--quiet", "-p", "agent-animation-tool", "--", "run",
-    "{asset}", "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc"
+    "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc"
   ],
   "env": {}
 }
 ```
 
-The command runs with `{source}` as its working directory and must write a
-non-empty USD file to `{work}/animation.usdc`. The framework then renders that
-file with `clip_video` into `{video}`. Commands are argument lists, not shell
-strings. An optional `env` object adds or overrides environment variables; keep
+The command runs with the repository root as its working directory and must
+write a non-empty USD file to `{work}/animation.usdc`. Asset paths inside a
+graph's `import` node are therefore repository-relative (for example
+`assets/khronos/CesiumMan/CesiumMan.usdc` or `examples/HumanFemale.walk.usdc`).
+The framework then renders that file with `clip_video` into `{video}`. Commands
+are argument lists, not shell strings. An optional `env` object adds or overrides environment variables; keep
 secrets in the environment rather than in command arguments or source files.
 Available placeholders are:
 
@@ -76,8 +79,14 @@ Available placeholders are:
 | `{source}` | staged copy of this answer's source |
 | `{work}` | private build directory for this run |
 | `{video}` | staged `video/animation.mp4` |
-| `{asset}` | the topic's configured input asset |
+| `{asset}` | the topic's configured input asset, if any |
 | `{model}`, `{topic}`, `{run}` | registry ids and UTC run id |
+
+A topic may omit `asset` (then `{asset}` is absent from build commands and no
+`/input/asset.usdc` is mounted); the task prompt then tells the candidate to
+choose its cast from `assets/`. A topic with `storyboard` (a path under
+`benchmark/storyboards/`) gets the image attached to the model prompt with
+`@multimodal(...)`.
 
 The default render command is Cargo's `clip_video` example. Override `render` in
 `config.json`, a topic, or a model with a `command` argument list using the same
@@ -224,11 +233,14 @@ When `harness.authoring_isolation.enabled` is true, the matrix runner creates a
 fresh authoring container for each model/topic pair. A host-side wrapper makes
 the container's `gongga-runner` the session's remote runner, so `exec`, `read`,
 `write`, and `edit` all execute inside that container. The container receives a
-sanitized read-only checkout and only its own `source/` directory writable.
-Reference examples, benchmark history, `.dev`, git history, and the benchmark
-control scripts are removed. After authoring, the runner extracts only that
-source directory, rejects exact reference-code copies, and builds it in a
-separate offline container.
+sanitized read-only checkout, its sibling crates (`agent-editor`,
+`agent-renderer`, `Rusd`) read-only, a per-container writable copy of the image's
+prewarmed Cargo cache, and only its own `source/` directory writable, so
+`cargo run --release` works offline in the authoring session. Reference
+examples, benchmark history, `.dev`, git history, and the benchmark control
+scripts are removed. After authoring, the runner extracts only that source
+directory, rejects exact reference-code copies, and builds it in a separate
+offline container.
 
 ## Tests
 

@@ -21,7 +21,11 @@ The graph is a DAG. Every node has a unique `id`; an `import` node brings one as
 (its skeleton, the named prim path or the first animated skeleton, its clip and the axis rules
 beside the asset) and has no input; a `merge` node takes two `inputs` and joins two flows into
 one skeleton and one animation; every other node takes one `input` naming the node it reads. A
-missing id, a missing input or an input naming no node is an error.
+missing id, a missing input or an input naming no node is an error. A merged flow keeps the
+`Part`s its joints came from — import id, asset, skeleton path, joint range, folded world
+transform and own channels — so a graph node can address any part's joint as
+`<import id>:<joint>` (or `<import id>:<short name>`) even when two characters share joint names,
+and `run --out` can write every character back into its own skeleton and clip.
 
 What travels along an edge is a `Flow`: the scene and its skeleton index, the rig, the animation,
 the same animation without placements, and the controllers. `Graph::compose` runs the nodes in
@@ -214,7 +218,7 @@ the limb it solves.
 | Node | What it does |
 |---|---|
 | `import` | Brings one asset's scene into the graph: its skeleton (the named prim path, or the first animated skeleton), its clip animation, and the axis rules beside the asset. The only node that names an asset path. |
-| `merge` | Merges two scene flows into one: the first input's joints followed by the second's (the second skeleton's `to_world` folded into its roots), one animation holding both inputs' tracks and the union of their ranges. |
+| `merge` | Merges two scene flows into one: the first input's joints followed by the second's (the second skeleton's `to_world` folded into its roots), one animation holding both inputs' tracks and the union of their ranges, and the list of imported `Part`s the merged rig is made of. Every part's joints are addressable as `<import id>:<joint>`, which disambiguates two characters with the same joint names. |
 | `freeze` | Keys every joint, at every sampled time, with the pose the animation has at one time. What a motion is built on when it starts from a stand rather than from the clip's own movement. |
 | `move` | Places a joint at a world position plus an offset over time. |
 | `turn` | Turns a joint by an angle about an axis in the world or in the joint's own frame. Relative: from where the joint is. |
@@ -439,6 +443,55 @@ names is looked up when that node is built, against its input flow's rig.
 }
 ```
 
+### More than one character
+
+Two `import` nodes and a `merge` put two characters in one graph rig. The merged rig concatenates
+the first input's joints and then the second's, folding the second skeleton's world transform into
+its roots, so a `move`, `turn`, `pin` or `ik_general` node sees one world for both characters.
+A joint of the merged rig is named the way it always was (`Hips`), or as
+`<import id>:<joint>` (`b:Hips`, `b:Root/Hips`) when the import id matters — which it does for two
+copies of the same asset, or whenever a joint name is shared. An unqualified shared name resolves
+to the first part, as it did before merges were multi-character.
+
+```json
+{
+  "times": { "start": 1, "end": 48, "step": 1 },
+  "nodes": [
+    { "id": "a", "type": "import", "asset": "assets/khronos/CesiumMan/CesiumMan.usdc" },
+    { "id": "b", "type": "import", "asset": "assets/khronos/RiggedFigure/RiggedFigure.usdc" },
+    { "id": "pair", "type": "merge", "inputs": ["a", "b"] },
+    { "id": "hold", "type": "freeze", "input": "pair", "at": 1 },
+    { "id": "place_b", "type": "move", "input": "hold",
+      "joint": "b:torso_joint_1", "to": [1.8, 0.0, 0.7] }
+  ]
+}
+```
+
+`run --out` bakes the merged animation back into **one skeleton prim per character**, not into one
+merged skeleton prim. The first imported character's asset (or the one `--skeleton` names) is the
+base of the output copy, exactly as a single-character run did; every further character's asset is
+flattened and its prims are copied into the output root layer under a new top-level `Xform` named
+after its `import` id — `/b/Z_UP/Armature/Armature` — with every internal relationship, binding and
+blend-shape target re-rooted beneath the prefix. Each character's slice of the final animation is
+un-folded into that character's own frame (undoing the merge fold on its roots) and baked into its
+own clip, and the stage's time range is set to the union of the graph's range. The output is thus a
+`CharacterScene` with two skeletons, two clips and both characters' meshes, which `describe` lists
+in full, `measure --skeleton <path>` reads one skeleton at a time, `clip_video` frames and renders
+together, and `SkinRenderer` gives a uniform per skeleton.
+
+The trade-off is deliberate. Writing the merged single skeleton would mean re-binding the second
+character's meshes, `geomBindTransform`s, joint subsets, blend shapes and materials into a new
+joint list, and could exceed the renderer's 256-joint uniform per skeleton; writing each asset's
+own skeleton keeps every asset's USD structure intact, keeps each character inside its own
+256-joint uniform, and leaves single-character graphs byte-for-byte on their old path. What the
+merged graph still cannot do is separate two parts' bindings: a blend shape channel both assets
+speak is one channel in the merged rig and keeps the first input's weights, and a graph node
+solves both characters' joints in one merged rig (so a coupled interaction is written against
+`a:`/`b:` names as above). Only the base asset's sidecar (`name.axes.json`: axis rules, face
+aliases and time curves) is copied beside the output; the extra characters' own sidecars are not
+merged. Assets are placed in one stage without unit conversion, so use assets whose stage units
+and up axis agree (or scale/place them with the graph).
+
 A general solve names its adjustable parameters and any number of targets. A string parameter
 means translation and rotation; the object form selects components explicitly. A parameter is one
 rigid unit: `joint` names a single joint, and `chain` names adjacent joints from the chain's root
@@ -604,13 +657,17 @@ at rest and in the bind pose, how long their bones are, the axis rules' stick fo
 keys and the stretch that plays, and the stage's rate. `measure` prints numbers over a stretch of a
 clip: a joint's height above a ground level, its distance from a point, the distance between two
 joints, the angle at a joint between two others. `run` composes a graph and, with `--out`, bakes it
-into a copy of the asset the graph's own `import` brought in — the source is never written to. It
-prints a line per layer the way `layers` does: the keys it wrote, the joints, how far it moved and
-turned them, the corner it added, and what its solve asked for and did not get — so a graph says
-what it moved and what it missed before it is kept. `--skeleton <path>` names a skeleton prim path
-among the imported scenes: for `run --out` it picks the import whose scene to bake into (the first
-import otherwise). `layers`, `run` and `paths` take no `<asset>` — the graph imports its own.
-Each command takes `--json`.
+into a copy of the asset the graph's own `import` brought in — the source is never written to. A
+merged graph writes every character the final flow contains into that one stage, one skeleton and
+clip each, the extra characters under top-level prims named after their `import` ids (see "More
+than one character"); a single-character graph writes the same copy it always did. It prints a line
+per layer the way `layers` does: the keys it wrote, the joints, how far it moved and turned them,
+the corner it added, and what its solve asked for and did not get — so a graph says what it moved
+and what it missed before it is kept. `--skeleton <path>` names a skeleton prim path among the
+imported scenes: for `run --out` with one character it picks the skeletal prim to key there (the
+camera bone beside a character, say); with several characters it picks which character's asset is
+the base copy, and every character's own skeleton is keyed. `layers`, `run` and `paths` take no
+`<asset>` — the graph imports its own. Each command takes `--json`.
 
 `paths` traces where something is at every sampled time: a joint (`--joint`), or a handle a node
 emitted (`--controller`). It reads a graph's final flow (`--graph`), or — with `--layer N` — the

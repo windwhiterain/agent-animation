@@ -151,10 +151,10 @@ class Benchmark:
     def slot(self, model: str, topic: str) -> Path:
         return self.directory / "models" / model / "topics" / topic
 
-    def asset(self, topic: str) -> Path:
+    def asset(self, topic: str) -> Path | None:
         configured = self.topics[topic].get("asset")
         if not configured:
-            raise BenchmarkError(f"topic {topic} has no input asset")
+            return None
         asset = (self.workspace / configured).resolve()
         if not asset.is_file():
             raise BenchmarkError(f"input asset does not exist: {asset}")
@@ -166,7 +166,7 @@ class Benchmark:
         source = slot / "source"
         if source.exists() and not force:
             raise BenchmarkError(f"source already exists: {source}; use --force to replace it")
-        asset = relative(self.asset(topic), self.workspace)
+        self.asset(topic)
         recipe = {
             "schema": SCHEMA,
             "description": f"Build {model}'s answer to {topic} from graph.json.",
@@ -272,22 +272,26 @@ class Benchmark:
             raise BenchmarkError(f"build.json schema must be {SCHEMA}")
         values = {
             "workspace": self.workspace, "root": self.root, "source": staged_source,
-            "work": work, "video": staged_video, "asset": asset,
+            "work": work, "video": staged_video,
             "model": model, "topic": topic, "run": run_id,
         }
+        if asset is not None:
+            values["asset"] = asset
         image_id = None
         if docker:
-            staged_asset = staging / "input" / "asset.usdc"
-            staged_asset.parent.mkdir()
-            shutil.copy2(asset, staged_asset)
+            if asset is not None:
+                staged_asset = staging / "input" / "asset.usdc"
+                staged_asset.parent.mkdir()
+                shutil.copy2(asset, staged_asset)
             image_id = self._docker_image_id(docker)
             values.update({
                 "workspace": Path("/workspace/agent-animation"),
                 "root": Path("/workspace/agent-animation"),
                 "source": Path("/run/source"), "work": Path("/run/work"),
                 "video": Path(f"/run/video/{LATEST_VIDEO}"),
-                "asset": Path("/input/asset.usdc"),
             })
+            if asset is not None:
+                values["asset"] = Path("/input/asset.usdc")
         build = self.expand(recipe.get("command"), values)
         baked = work / "animation.usdc"
         render_values = dict(values)
@@ -299,7 +303,7 @@ class Benchmark:
         logs.mkdir(parents=True)
         started = utc_now()
         try:
-            self._execute(build, staged_source, logs / "build.log", recipe.get("env", {}), values,
+            self._execute(build, self.workspace, logs / "build.log", recipe.get("env", {}), values,
                           docker, staging, staged_source)
             if not baked.is_file() or baked.stat().st_size == 0:
                 raise BenchmarkError(f"build did not produce a non-empty {baked}")
@@ -320,7 +324,8 @@ class Benchmark:
         manifest.update(started_at=started, finished_at=utc_now())
         manifest["build_command"] = build
         manifest["render_command"] = render
-        manifest["input_asset"] = {"path": str(asset), "sha256": sha256(asset)}
+        if asset is not None:
+            manifest["input_asset"] = {"path": str(asset), "sha256": sha256(asset)}
         manifest["executor"] = executor
         if image_id:
             manifest["image_id"] = image_id
@@ -351,11 +356,15 @@ class Benchmark:
             "--cpus", str(executor.get("cpus", 8)),
             "--tmpfs", "/tmp:rw,noexec,nosuid,size=1g",
             "--user", f"{getattr(os, 'getuid', lambda: 0)()}:{getattr(os, 'getgid', lambda: 0)()}",
-            "--workdir", str(staged_source).replace(str(staging), "/run", 1),
+            "--workdir", "/workspace/agent-animation",
             "--mount", f"type=bind,source={staging},target=/run",
             "--mount", f"type=bind,source={staged_source},target=/run/source,readonly",
-            "--mount", f"type=bind,source={staging / 'input' / 'asset.usdc'},target=/input/asset.usdc,readonly",
         ]
+        if (staging / "input" / "asset.usdc").is_file():
+            result.extend([
+                "--mount",
+                f"type=bind,source={staging / 'input' / 'asset.usdc'},target=/input/asset.usdc,readonly",
+            ])
         workspace = self.workspace
         result.extend(["--mount", f"type=bind,source={workspace},target=/workspace/agent-animation,readonly"])
         for sibling in ("agent-editor", "agent-renderer", "Rusd"):
@@ -595,6 +604,25 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(load_json(index)["entries"][0]["status"], "complete")
         self.assertTrue((self.benchmark.directory / "index.html").is_file())
 
+    def test_topic_without_asset(self):
+        config_file = self.benchmark.directory / "config.json"
+        config = load_json(config_file)
+        config["topics"].append({"id": "free", "prompt": "Free."})
+        write_json(config_file, config)
+        benchmark = Benchmark(self.root)
+        self.assertIsNone(benchmark.asset("free"))
+        source = benchmark.create("model-a", "free")
+        write_json(source / "build.json", {
+            "schema": 1,
+            "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b'baked')", "{work}/animation.usdc"],
+        })
+        video = benchmark.run("model-a", "free")
+        self.assertEqual(video.read_bytes(), b"video")
+        self.assertNotIn("input_asset", load_json(benchmark.slot("model-a", "free") / "result.json"))
+        write_json(source / "build.json", {"schema": 1, "command": ["echo", "{asset}"]})
+        with self.assertRaises(BenchmarkError):
+            benchmark.run("model-a", "free")
+
     def test_render_uses_baked_asset_not_input(self):
         self.benchmark.config["render"] = {
             "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(Path(sys.argv[2]).read_bytes())", "{video}", "{asset}"]
@@ -643,6 +671,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIn("--network", command)
         self.assertEqual(command[command.index("--network") + 1], "none")
         self.assertIn("--read-only", command)
+        self.assertEqual(command[command.index("--workdir") + 1], "/workspace/agent-animation")
         self.assertTrue(any("target=/run/source,readonly" in arg for arg in command))
         self.assertTrue(any("target=/input/asset.usdc,readonly" in arg for arg in command))
         self.assertEqual(command[-3:], ["/usr/local/bin/benchmark-run", "cargo", "build"])

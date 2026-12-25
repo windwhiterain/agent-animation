@@ -1,0 +1,6 @@
+[project]
+name = "gongga-animation-skill"
+version = "0.1.0"
+description = "Project Python API for agent-animation: character catalog/casting, inspection, graph and render"
+requires-python = ">=3.11"
+dependencies = ["usd-core>=26", "pillow>=10"]

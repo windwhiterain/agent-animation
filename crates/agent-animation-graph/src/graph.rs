@@ -14,6 +14,7 @@ use crate::controllers::Controllers;
 use crate::delta::Delta;
 use crate::merge;
 use crate::node::{GraphError, Input};
+use crate::part::Part;
 use crate::residual::Residual;
 use crate::rig::{Rig, animated_skeleton};
 
@@ -97,6 +98,8 @@ pub struct Flow {
     pub animation: Animation,
     pub unplaced: Animation,
     pub controllers: Controllers,
+    /// The imported characters this flow's skeleton concatenates.
+    pub parts: Vec<Part>,
 }
 
 /// One layer of a composed graph: what a step node changed, what it handed
@@ -276,6 +279,7 @@ impl Graph {
                             animation,
                             unplaced,
                             controllers,
+                            parts: input_flow.parts,
                         },
                     );
                 }
@@ -452,15 +456,27 @@ fn import_flow(
         .map(|clip| clip.channels.clone())
         .unwrap_or_default();
     let animation = Animation::of(&scene, skeleton_index);
+    let parts = vec![Part {
+        id: id.to_owned(),
+        asset: asset.to_owned(),
+        skeleton: definition.path.clone(),
+        joint_offset: 0,
+        joint_count: definition.joints.len(),
+        fold: glam::Mat4::IDENTITY,
+        channels: channels.clone(),
+    }];
+    let rig = Rig::new(definition, axes)
+        .with_channels(channels)
+        .with_face(face)
+        .with_parts(&parts);
     Ok(Flow {
         scene: Rc::new(scene),
         skeleton: skeleton_index,
-        rig: Rig::new(definition, axes)
-            .with_channels(channels)
-            .with_face(face),
+        rig,
         unplaced: animation.clone(),
         animation,
         controllers: Controllers::new(),
+        parts,
     })
 }
 

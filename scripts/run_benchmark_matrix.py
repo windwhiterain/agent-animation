@@ -24,12 +24,19 @@ import isolated_authoring
 
 def gongga_client():
     home = Path(os.environ.get("GONGGA_HOME", str(Path.home() / ".gongga")))
-    library = home / "ship" / "skills" / "harness-python"
-    if not (library / "gongga.py").is_file():
-        raise BenchmarkError(f"gongga Python client not found under {library}")
-    sys.path.insert(0, str(library))
-    import gongga
-    return gongga
+    candidates = [
+        home / "ship" / "skills" / "gongga",
+        home / "ship" / "skills" / "harness-python",
+    ]
+    for library in candidates:
+        if (library / "gongga.py").is_file():
+            sys.path.insert(0, str(library))
+            import gongga
+            return gongga
+    raise BenchmarkError(
+        "gongga Python client not found under "
+        + " or ".join(str(path) for path in candidates)
+    )
 
 
 def session_rows(server, prefix: str) -> list[dict]:
@@ -66,9 +73,21 @@ def benchmark_command(benchmark: Benchmark, model: str, topic: str) -> tuple[lis
     return arguments, str(cwd), None
 
 
-def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str) -> str:
+def storyboard_reference(benchmark: Benchmark, topic: str, session_cwd: str | None) -> str | None:
+    relative_path = benchmark.topics[topic].get("storyboard")
+    if not relative_path:
+        return None
+    root = session_cwd or str(benchmark.workspace)
+    suffix = "/benchmark/" + relative_path.lstrip("/")
+    if root.startswith("remote://"):
+        return root.rstrip("/") + suffix
+    return "remote://local/" + Path(root).resolve().as_posix().rstrip("/") + suffix
+
+
+def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str,
+                  session_cwd: str | None = None) -> str:
     source = Path("benchmark") / "models" / model / "topics" / topic / "source"
-    asset = benchmark.topics[topic]["asset"]
+    asset = benchmark.topics[topic].get("asset") or "none — choose freely from assets/"
     values = {
         "model": model,
         "topic": topic,
@@ -84,6 +103,9 @@ def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str) -
     result = template
     for key, value in values.items():
         result = result.replace("{" + key + "}", value)
+    storyboard = storyboard_reference(benchmark, topic, session_cwd)
+    if storyboard:
+        result += f"\n\nStoryboard image: @multimodal({storyboard})\n"
     return result
 
 
@@ -110,7 +132,6 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
     workspace = harness.get("workspace", str(benchmark.workspace))
     prefix = harness.get("session_prefix", "agent-animation/benchmark/matrix").rstrip("/")
     session = f"{prefix}/{run_id}/{model}/{topic}"
-    prompt = render_prompt(template, benchmark, model, topic)
     result = {
         "model": model, "topic": topic, "session": session,
         "status": "starting", "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -136,6 +157,7 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
             config["workspace"]["cwd"] = workspace
             config["harness_control"] = False
             result["authoring_container"] = isolation
+        prompt = render_prompt(template, benchmark, model, topic, workspace)
         server.new_session(id=session, config=config).raise_for_status()
         server.send_message(session=session, message=prompt).raise_for_status()
         result["status"] = "authoring"
@@ -148,7 +170,11 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
                     server.close()
                 except Exception:
                     pass
-                server = gongga.connect()
+                try:
+                    server = gongga.connect()
+                except Exception:
+                    time.sleep(2)
+                    continue
                 time.sleep(2)
                 continue
             row = next((row for row in rows if row["name"] == session), None)
@@ -156,7 +182,7 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
                 break
             time.sleep(5)
         else:
-            server.interrupt_session(session=session)
+            server.interrupt_session(id=session)
             raise BenchmarkError(f"model session timed out after {timeout}s")
         result["authoring_finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         isolated_authoring.collect(benchmark, isolation, model, topic)

@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use glam::Mat4;
 
 mod author;
+pub mod assemble;
 pub mod camera;
 mod diagnostics;
 mod evaluate;
@@ -36,6 +37,7 @@ mod import;mod math;
 pub mod spline;
 mod weights;
 
+pub use assemble::{append_asset, copy_asset};
 pub use diagnostics::{Diagnostic, ImportError};
 pub use spline::JointRate;
 pub use weights::{ReducedInfluences, reduce_influences};

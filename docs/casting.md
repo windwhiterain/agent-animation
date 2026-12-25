@@ -1,0 +1,105 @@
+# Casting: surveying the characters before a storyboard
+
+An agent that plans a storyboard needs to pick a character for a shot before it
+writes a graph. Doing that one asset at a time — opening a USD, reading
+`describe`, imagining what it looks like — is slow. The project's agent-facing
+API is the Python package at `.agents/skills/animation` (skill name `animation`);
+benchmark matrix control stays in `.agents/skills/animation-benchmark`. Two of
+its functions make the survey one step: a **catalog** of every asset's facts,
+and a **casting sheet** that puts one rendered frame of each beside those facts.
+
+The skill calls the project's own `agent-animation-tool` and `clip_video`
+binaries from Python (building them on first use); nothing here is an agent
+command line.
+
+## 1. `animation.catalog(paths=None)`
+
+```python
+from animation import catalog
+
+entries = catalog()                 # default: ["assets"]
+entries = catalog(["assets", "examples"])
+```
+
+`catalog` walks the paths it is given for `.usd` / `.usda` / `.usdc` / `.usdz`
+and returns one dict per asset, condensed from `describe`:
+
+| Field | Meaning |
+| --- | --- |
+| `asset` | the asset path (relative to the repository root when under it) |
+| `skeleton`, `joints` | the skeleton the graph would use and its joint count |
+| `meshes`, `points` | skinned meshes and their total point count |
+| `clips` | each clip's `path`, `joints`, `key_times` count, `playback_range`, `channels`, `resting_channels` |
+| `blend_shape_channels` | blend shape channels over all clips |
+| `blend_shape_targets` | blend shape targets over all meshes |
+| `face_aliases` | aliases in the asset's own sidecar, if it ships one |
+| `time_codes_per_second`, `time_range` | stage rate and stage range |
+| `rest_bounds` | `[[min], [max]]` of the skeleton's rest joint positions, in stage units |
+| `license` | the adjacent licence file, if one names the asset or is a `LICENSE*` file of the directory |
+| `diagnostics` | the import diagnostics `describe` reports |
+
+An asset that fails to open appears with `error` rather than aborting the list.
+No roles or tags are invented; the fields are what `describe` reports.
+
+Filtering is ordinary Python:
+
+```python
+from animation import catalog
+
+shortlist = [
+    entry for entry in catalog()
+    if entry.get("blend_shape_channels")
+    and any(clip["key_times"] > 1 for clip in entry["clips"])
+]
+```
+
+## 2. The casting sheet
+
+```python
+from animation import casting_sheet
+
+casting_sheet()          # writes assets/CASTING.md and assets/casting-sheet.png
+```
+
+`casting_sheet(paths=None, out="assets", size=360, force=False)` runs
+`catalog(paths)`, renders one `size`×`size` frame per asset (the middle of its
+first clip, framed on its rest bounds at yaw 0.65 / pitch 0.25) with
+`clip_video`, and writes `CASTING.md` and `casting-sheet.png` under `out`. The
+title and two fact lines sit under each picture. Thumbnails are cached in
+`.agents/skills/animation/.cache/casting/`, keyed by the asset's size, mtime
+and pixel size; `force=True` re-renders. `thumbnail(asset, out, time=...,
+width=..., height=..., eye=..., target=...)` renders a single frame to a PNG.
+
+The sheet is how the look is shortlisted — a humanoid, a fox, a box person, the
+Rocketbox avatar with a face are distinguishable at a glance — while
+`CASTING.md` / the PNG carry the numbers `describe` reports. The sheet
+classifies nothing and adds no aliases.
+
+## 3. From shortlist to shot
+
+1. **Survey**: `casting_sheet()` / `catalog()` and the sheet; shortlist by the
+   facts: joints/points, clip ranges, face channel count, the licence file, and
+   the thumbnail.
+2. **Inspect the shortlist**:
+   - `describe(asset, skeleton=None)` → the full `describe` data: every joint,
+     its rest world position, bone length and stick, clip key times, channels.
+   - `measure(asset, height=["Hips:0"], between=["A:B"], channel=[...], ...)` →
+     numbers over a stretch of the clip.
+   - `jumps(asset, ...)` → abrupt speed changes in a clip.
+3. **Look at the motion**: `clip_video(asset, out, ...)` renders the selected
+   clip (or `run_graph(graph, out=...)` first and render the baked copy), where
+   a still cannot show the arc, the foot contact or the timing. `thumbnail`
+   gives one frame when that is enough.
+4. **Key the shot**: `run_graph(graph, out=...)` composes a graph (a dict, JSON
+   text or a path) and bakes a copy; a graph's `import` node takes the chosen
+   path, a `blendshape` node keys that asset's own channel names (on Rocketbox,
+   `AK_09_EyeBlinkLeft`, `AK_25_JawOpen`, …). `layers(graph, ...)` and
+   `paths(graph, ...)` read a graph's layers and trajectories; `camera_add` /
+   `camera_info` handle camera bones.
+5. **Refresh the open assets** with `fetch_open_assets(only=None, force=False)`
+   when `assets/` needs to be rebuilt.
+
+What the catalog does not do: it does not say what an asset is for (biped or
+quadruped, hero or crowd — that is in the picture and the joint names), it does
+not read image textures, and it shows one frame per asset; motion review is
+still `clip_video` on the chosen clip.

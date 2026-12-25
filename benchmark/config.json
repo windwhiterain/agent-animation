@@ -5,6 +5,7 @@
     { "id": "current-system", "display_name": "Current system" },
     { "id": "step-5", "display_name": "StepFun Step 5", "model": "stepfun-plan/step-5", "thinking": "high" },
     { "id": "MiniMax-M4", "display_name": "MiniMax M4 (minimax-cn-plan/MiniMax-M4, session: corruption)", "model": "minimax-cn-plan/MiniMax-M4", "thinking": "high" },
+    { "id": "deepseek-v4.1-flash", "display_name": "DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash)", "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
     { "id": "legacy-import", "display_name": "Legacy .dev imports (archival, not a benchmark score)" }
   ],
   "topics": [
@@ -34,6 +35,12 @@
           "--eye", "0.6,-50,117", "--target", "0.6,0,115.5"
         ]
       }
+    },
+    {
+      "id": "bro-storyboard",
+      "title": "Bro storyboard: meet, high-five, pull, shoulder",
+      "prompt": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "storyboard": "storyboards/bro.png"
     }
   ],
   "render": {
@@ -46,7 +53,7 @@
     "workspace": "remote://whiting_main//home/whting/animation-benchmark-src/agent-animation",
     "session_prefix": "agent-animation/benchmark/matrix",
     "executor": "docker",
-    "timeout_seconds": 1800,
+    "timeout_seconds": 3600,
     "authoring_isolation": {
       "enabled": true,
       "root": "/home/whting/animation-benchmark-isolated",

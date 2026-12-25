@@ -430,8 +430,10 @@ pub enum Diagnostic {
 |---|---|---|---|
 | 每网格顶点 buffer（position/normal/joints/weights） | 静态 | `sync` | `insert_buffer` |
 | 每网格索引 buffer | 静态 | `sync` | `insert_buffer` |
-| 每网格材质 uniform（`geom_bind`、`geom_normal`、`base_color`，144 字节） | 静态 | `sync` | `insert_buffer` |
+| 每网格材质 uniform（`geom_bind`、`geom_normal`、`base_color`、`morph`，160 字节） | 静态 | `sync` | `insert_buffer` |
+| 每网格 blend shape storage（entries / per-vertex ranges+positions / incident triangles） | 静态 | `sync` | `insert_buffer`（`BufferUsage::STORAGE`） |
 | 每骨架 uniform（`view_proj`、`key`、`eye`、`skins[256]`，96 + 256 × 128 = 32,864 字节） | 动态 | `sync` 分配一次；`update_pose` 每帧 | 首次 `insert_buffer`，之后 `write_buffer` |
+| 每骨架 blend shape weights storage（clip 的 channels 个 f32） | 动态 | `sync` 分配一次；权重变化时 `update_pose` | 首次 `insert_buffer`，之后 `write_buffer` |
 | 深度纹理 | 静态（随尺寸） | 尺寸变化时 | `insert_texture` |
 | pipeline（3 档影响数 × 可能的多档 blend） | 静态 | 构造时 | `insert_pipeline` |
 | graph | 结构变化时重建 | `sync` | 直接替换 |
@@ -752,7 +754,7 @@ shader 写的是线性颜色，sRGB 编码交给 target 做（离屏检查用 `R
 1. **`openusd` 的 patch**：现在通过 `[patch.crates-io]` 指向 `../Rusd/vendor/openusd`。要确认它与 crates.io 的 `openusd 0.8` 是否一致；一致就可以去掉 patch，彻底断开对 Rusd 仓库的路径依赖。**待验证**。若不一致，`agent-usd` 仍需指向 vendor 路径，D1 的"彻底断开"要降级为"逻辑上断开"。
 2. **动画采样来源**：建议用 crates.io 的 `openusd-schemas`（`SkelAnimQuery`，只依赖 openusd）读 clip 的 TRS，它处理 `quatf` / `quath`、`half3` 和 slerp；蒙皮绑定直接读原始属性（现有代码注释已指出有些文件的 `BindingAPI` 视图不可用）。`openusd-schemas` 与 patched `openusd` 的兼容性：M1a 已验证可编译并跑通，不需要退回手写属性读取。
 3. **写 key 与 save 的风险最高**：选 layer、设 edit target、写 `timeSamples`、`layer.save()` 全要用 openusd 直接做，任何一处语义偏差都会静默写到错误的 layer。必须在 M1 内完成 round-trip 测试，且测试要覆盖"clip 在子 layer / 引用 layer 里"的情况。
-4. **blendShape 不在范围内**：本资产 342 个 blendShape 只给诊断，画面与真实资产仍有差距；不要用"和参考渲染一致"作为验收标准。
+4. **blendShape 校正不在范围内**：目标位移与法线重算已由 GPU vertex shader 处理（见 `docs/facial-animation.md`），但 `inbetweens:IBT_0`、`normalOffsets` 与 `Auto*` 通道仍未做；不要用"和参考渲染一致"作为验收标准。
 5. **材质只到 displayColor**：资产 89 个网格都写了 `primvars:displayColor`，importer 读第一个颜色，renderer 用它做 `base_color`，没有时回退到常量。`UsdPreviewSurface`、贴图、法线贴图都没有做。
 6. **资产单位与朝向**：单位是 cm、Z 轴向上；骨架 world 变换非单位。相机取景（`frame_skeleton`）与 gizmo 尺寸都依赖这些假设，M1 改完求值后要复查一次取景结果。
 7. **`MAX_JOINTS = 256` 与 uniform 上限**：wgpu 30 的 `Limits::default()` 里 `max_uniform_buffer_binding_size = 64 << 10`（65,536 字节），`WgpuRenderer::new` 用的就是这个默认值。骨架 uniform 是 96 + 256 × 128 = 32,864 字节，在限制内，约占一半，没有余量翻倍（65,728 > 65,536）。若引入关节更多的资产，要改 storage buffer 或分块，而不是加大 uniform。

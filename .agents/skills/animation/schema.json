@@ -1,0 +1,215 @@
+{
+  "functions": {
+    "catalog": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        }
+      },
+      "harness_control": false
+    },
+    "casting_sheet": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "out": { "type": "string" },
+        "size": { "type": "integer" },
+        "force": { "type": "boolean" }
+      },
+      "harness_control": false
+    },
+    "thumbnail": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "out": { "type": "string" },
+        "time": { "type": "number" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "eye": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        }
+      },
+      "required": ["asset", "out"],
+      "harness_control": false
+    },
+    "describe": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "skeleton": { "type": "string" }
+      },
+      "required": ["asset"],
+      "harness_control": false
+    },
+    "measure": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "distance": { "type": "array", "items": { "type": "string" } },
+        "height": { "type": "array", "items": { "type": "string" } },
+        "between": { "type": "array", "items": { "type": "string" } },
+        "angle": { "type": "array", "items": { "type": "string" } },
+        "channel": { "type": "array", "items": { "type": "string" } },
+        "skeleton": { "type": "string" },
+        "from_time": { "type": "number" },
+        "to_time": { "type": "number" },
+        "step": { "type": "number" }
+      },
+      "required": ["asset"],
+      "harness_control": false
+    },
+    "jumps": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "skeleton": { "type": "string" },
+        "from_time": { "type": "number" },
+        "to_time": { "type": "number" },
+        "step": { "type": "number" },
+        "threshold": { "type": "number" }
+      },
+      "required": ["asset"],
+      "harness_control": false
+    },
+    "layers": {
+      "type": "object",
+      "properties": {
+        "graph": { "oneOf": [{ "type": "object" }, { "type": "array" }, { "type": "string" }] },
+        "layer": { "type": "integer" },
+        "at_time": { "type": "number" },
+        "from_time": { "type": "number" },
+        "to_time": { "type": "number" },
+        "step": { "type": "number" },
+        "skeleton": { "type": "string" }
+      },
+      "required": ["graph"],
+      "harness_control": false
+    },
+    "paths": {
+      "type": "object",
+      "properties": {
+        "graph": { "oneOf": [{ "type": "object" }, { "type": "array" }, { "type": "string" }] },
+        "joint": { "type": "array", "items": { "type": "string" } },
+        "controller": { "type": "array", "items": { "type": "string" } },
+        "layer": { "type": "integer" },
+        "view": { "type": "string" },
+        "out_png": { "type": "string" },
+        "from_time": { "type": "number" },
+        "to_time": { "type": "number" },
+        "step": { "type": "number" },
+        "skeleton": { "type": "string" }
+      },
+      "required": ["graph"],
+      "harness_control": false
+    },
+    "run_graph": {
+      "type": "object",
+      "properties": {
+        "graph": { "oneOf": [{ "type": "object" }, { "type": "array" }, { "type": "string" }] },
+        "out": { "type": "string" },
+        "skeleton": { "type": "string" },
+        "from_time": { "type": "number" },
+        "to_time": { "type": "number" },
+        "step": { "type": "number" }
+      },
+      "required": ["graph"],
+      "harness_control": false
+    },
+    "clip_video": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "out": { "type": "string" },
+        "start": { "type": "number" },
+        "end": { "type": "number" },
+        "fps": { "type": "number" },
+        "step": { "type": "number" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "yaw": { "type": "number" },
+        "pitch": { "type": "number" },
+        "no_camera": { "type": "boolean" },
+        "eye": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        }
+      },
+      "required": ["asset", "out"],
+      "harness_control": false
+    },
+    "camera_add": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "out": { "type": "string" },
+        "eye": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "yaw": { "type": "number" },
+        "pitch": { "type": "number" },
+        "distance": { "type": "number" },
+        "start": { "type": "number" },
+        "end": { "type": "number" }
+      },
+      "required": ["asset", "out"],
+      "harness_control": false
+    },
+    "camera_info": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" }
+      },
+      "required": ["asset"],
+      "harness_control": false
+    },
+    "fetch_open_assets": {
+      "type": "object",
+      "properties": {
+        "only": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "force": { "type": "boolean" }
+      },
+      "harness_control": false
+    }
+  }
+}

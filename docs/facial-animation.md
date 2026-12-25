@@ -240,7 +240,7 @@ keys.
 channel list, and `merge` takes the union of two inputs' tables the way it
 unions their channels.
 
-### `agent-animation-render` — the morph (done)
+### `agent-animation-render` — the morph, on the GPU (done)
 
 A blend shape is a displacement **in the mesh's own point space**, before
 `geom_bind`:
@@ -249,30 +249,57 @@ A blend shape is a displacement **in the mesh's own point space**, before
 p = p0 + Σ_c w_c · d_c(p0)          then   p_skel = geom_bind · p
 ```
 
-The first plan was to sum it in the vertex shader. The renderer's bindings are
-uniform buffers only — no storage — and a uniform cannot hold the 515,298
-displacements (6 MB); the other shader-side shape, a fixed-size per-vertex
-list, is worse: the body's worst point is moved by **64 channels**, and 64
-channels at 16 bytes is a kilobyte of vertex format on each of its 32,890
-points. So the sum is done on the CPU, in `agent-animation-render`:
+The sum runs in the vertex shader. That needed a resource-model change in
+`agent-renderer`, which until now bound uniform buffers only: a uniform cannot
+hold the 515,298 displacements (6 MB), and a fixed-size per-vertex list is
+worse — the body's worst point is moved by **64 channels**, and 64 channels at
+16 bytes is a kilobyte of vertex format on each of its 32,890 points.
 
-- `sync` keeps, per mesh with shapes, a `Morph`: each target's channel index in
-  its clip (`scene.clips[...].channels`), the points and offsets, the base
-  points, the triangles and the bytes-per-vertex of its packed vertices.
-- `update_pose` asks the frame's weights — `Evaluation.weights`, one vector per
-  skeleton from `CharacterScene::channel_weights(skeleton, time)` — and for a
-  mesh whose weights moved since the last frame sums the channels that are not
-  zero into the points, recomputes the normals and rewrites the two arrays of
-  its packed vertex buffer through one `Resources::write_buffer`. The buffer's
-  identity does not change and the graph is not touched.
-- The rest expression is in the weights like any other key, so 59 channels of
-  the body are summed every time the weights move. All 536 channels at once
-  would be 515,298 multiply-adds — a millisecond, not a frame.
+`agent-renderer` now carries read-only storage buffers:
 
-`normalOffsets` is not authored, so a morphed normal is not known: the normals
-are recomputed from the morphed triangles, with the importer's own rule
-(area-weighted face normals, normalised). The `inbetweens:IBT_0` are ignored
-still: a channel between its keys would want the corrective.
+- `BufferUsage::storage` (`STORAGE`), and `BufferBindingType` on
+  `BindGroupLayoutEntry` (`Uniform` or `Storage { read_only }`), with
+  `validate` checking the declared kind against the buffer's usage. The wgpu
+  backend maps the usage to `BufferUsages::STORAGE` and the layout entry to
+  `BufferBindingType::Storage { read_only }`; a binding still uses the same
+  `UniformBinding` byte-range shape, and the bind-group cache key is unchanged.
+- A read-only storage binding visible to the vertex stage needs wgpu's
+  `VERTEX_STORAGE` downlevel flag. `agent-renderer-wgpu` has a GPU test that
+  renders a triangle whose vertex stage reads a storage buffer and reads the
+  green texel back; `agent-animation-render` has one that compiles the real
+  skinned/morphed pipeline and renders two weights.
+- The IPC wire layout changed (`SetState` carries the graph and resources), so
+  `PROTOCOL_VERSION` is 6.
+
+`sync`, per mesh with resolved targets, builds and uploads three static storage
+buffers (a mesh with no resolved target binds one small dummy buffer and its
+material keeps the morph flag off):
+
+- **entries** — one 16-byte `{ offset: vec3<f32>, channel: u32 }` per
+  (channel, point) a target moves, grouped into a contiguous run per point;
+- **vertices** — one 32-byte `{ entries: vec2<u32>, triangles: vec2<u32>,
+  position: vec4<f32> }` per point: its entry range, its incident-triangle
+  range, and its base position;
+- **incident** — the triangle indices each point is incident to.
+
+The mesh's index buffer is registered with storage usage too, so the shader
+can read a triangle's three corner indices. `normalOffsets` is not authored,
+so a morphed normal is not known: `sync` records the triangle incidence and the
+vertex shader recomputes the normal from the morphed triangles with the
+importer's own rule (area-weighted face normals, normalised), exactly what the
+CPU path did.
+
+`update_pose` now writes only per-skeleton data: the pose uniform, and a weight
+storage buffer holding the skeleton's clip channels (`Evaluation.weights`, in
+the clip's channel order) when the weights moved since the last frame. No
+vertex buffer is rewritten, and the graph and every buffer identity stay as
+`sync` left them. The rest expression is in the weights like any other key, so
+59 channels of the body are summed whenever the weights move; all 536 channels
+at once is 515,298 weighted adds, done by the vertex stage from the static
+tables.
+
+The `inbetweens:IBT_0` are ignored still: a channel between its keys would
+want the corrective.
 
 The check that it reaches the picture: the same asset with `JawDrop` at 0.6 at
 time 115 against one with it held at 0 — rendered through a camera bone at the
@@ -339,4 +366,7 @@ adding weight drags to the editor is not part of this.
   direction is taken from the channel name and the roll of the eye geometry,
   not from a picture.
 - The example character is licence-restricted (`examples/HumanFemale.LICENSE.txt`);
-  the channel machinery is the reusable part, the asset is not.
+  the channel machinery is the reusable part, the asset is not. An MIT
+  Rocketbox avatar with 175 face blend shape channels under the source's own
+  names (no sidecar) is in `assets/rocketbox/Female_Adult_13/`; see
+  `docs/character-assets.md`.

@@ -93,6 +93,7 @@ def prepare(benchmark, model: str, topic: str, run_id: str) -> dict:
     runner_path = isolation.get("runner_path", payload + "/gongga-runner")
     runner_bin = f"{wrapper_root}/runner-bin/{identifier}"
     image = isolation.get("image", "animation-benchmark:2026-12-22")
+    siblings = base.rsplit("/", 1)[0]
     remove = isolation.get("remove", ["crates/agent-animation-graph/examples"])
     source_relative = f"benchmark/models/{model}/topics/{topic}/source"
     script = f"""set -euo pipefail
@@ -109,11 +110,15 @@ cp -a "$base/benchmark/models/{model}/topics/{topic}/source/." "$source/"
 mkdir -p "$workspace"
 cp -a "$base/." "$workspace/"
 rm -rf "$workspace/.git" "$workspace/.dev" "$workspace/.agents" "$workspace/target" "$workspace/benchmark"
+mkdir -p "$workspace/benchmark/storyboards"
+if [ -d "$base/benchmark/storyboards" ]; then cp -a "$base/benchmark/storyboards/." "$workspace/benchmark/storyboards/"; fi
 rm -f "$workspace/scripts/animation_benchmark.py" "$workspace/scripts/run_benchmark_matrix.py"
 """
     for path in remove:
         script += f"rm -rf {shlex.quote(isolated_workspace + '/' + path)}\n"
     script += f"""mkdir -p "$workspace/{source_relative}"
+mkdir -p "$root/target" "$root/cargo"
+docker run --rm -v "$root:/out" {shlex.quote(image)} sh -c 'cp -a /opt/target/. /out/target/ && cp -a /opt/cargo/. /out/cargo/ && chown -R 1000:1000 /out' >/dev/null
 mkdir -p {shlex.quote(runner_bin)}
 cp {shlex.quote(runner_path)} {shlex.quote(runner_bin + '/gongga-runner')}
 if [ -f {shlex.quote(payload + '/gongga-relay')} ]; then
@@ -124,8 +129,14 @@ docker run -d --name "$container" \
   --security-opt no-new-privileges --pids-limit 512 \
   --memory 8g --cpus 4 --tmpfs /tmp:rw,noexec,nosuid,size=1g \
   --user 1000:1000 \
+  --env CARGO_NET_OFFLINE=true \
   -v "$workspace:/workspace:ro" \
   -v "$source:/workspace/{source_relative}:rw" \
+  -v {shlex.quote(siblings + '/agent-editor')}:/agent-editor:ro \
+  -v {shlex.quote(siblings + '/agent-renderer')}:/agent-renderer:ro \
+  -v {shlex.quote(siblings + '/Rusd')}:/Rusd:ro \
+  -v "$root/target:/opt/target:rw" \
+  -v "$root/cargo:/opt/cargo:rw" \
   -v "$root/channels:/home/ubuntu/.gongga/channels:rw" \
   -v {shlex.quote(runner_bin)}:/opt/gongga:ro \
   -w /workspace {shlex.quote(image)} sleep infinity

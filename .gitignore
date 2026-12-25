@@ -8,4 +8,5 @@
 /benchmark/runs/*.log
 /benchmark/**/video/*.mp4
 /.agents/skills/*/.venv/
+/.agents/skills/*/.cache/
 **/__pycache__/

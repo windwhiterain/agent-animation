@@ -111,6 +111,11 @@ pub fn ground(scene: &CharacterScene, skeleton: usize, time: f64) -> f32 {
     let pose = scene.evaluate(skeleton, time);
     let mut ground = f32::INFINITY;
     for mesh in &scene.meshes {
+        // A stage with more than one skeleton has meshes bound to each; only
+        // this skeleton's meshes can be skinned by its pose.
+        if mesh.skin.skeleton != skeleton {
+            continue;
+        }
         let influences = mesh.skin.influences as usize;
         if influences == 0 {
             continue;

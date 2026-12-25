@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-23T04:37:06.070676+00:00",
+  "generated_at": "2026-12-25T12:41:58.381181+00:00",
   "entries": [
     {
       "model": "current-system",
@@ -20,6 +20,28 @@
       "source": "models/current-system/topics/backflip/source",
       "video": "models/current-system/topics/backflip/video/animation.mp4",
       "manifest": "models/current-system/topics/backflip/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "current-system",
+      "topic": "face-hello",
+      "task": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "source": "models/current-system/topics/face-hello/source",
+      "video": "models/current-system/topics/face-hello/video/animation.mp4",
+      "manifest": "models/current-system/topics/face-hello/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "current-system",
+      "topic": "bro-storyboard",
+      "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "source": "models/current-system/topics/bro-storyboard/source",
+      "video": "models/current-system/topics/bro-storyboard/video/animation.mp4",
+      "manifest": "models/current-system/topics/bro-storyboard/result.json",
       "status": "missing",
       "run_id": null,
       "created_at": null
@@ -49,6 +71,28 @@
       "video_sha256": "1d77484b6a137cc956e55e19ecd1ecd87cd9cac55f65a883e4afb7ed88f74311"
     },
     {
+      "model": "step-5",
+      "topic": "face-hello",
+      "task": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "source": "models/step-5/topics/face-hello/source",
+      "video": "models/step-5/topics/face-hello/video/animation.mp4",
+      "manifest": "models/step-5/topics/face-hello/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "step-5",
+      "topic": "bro-storyboard",
+      "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "source": "models/step-5/topics/bro-storyboard/source",
+      "video": "models/step-5/topics/bro-storyboard/video/animation.mp4",
+      "manifest": "models/step-5/topics/bro-storyboard/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
       "model": "MiniMax-M4",
       "topic": "squat-pick",
       "task": "Squat down, reach to the ground, close the hand as if picking something up, then stand back up while keeping both feet planted.",
@@ -73,6 +117,74 @@
       "video_sha256": "e7a808353cf3d15016d7b2c62f48b7f6c6cff6ff2948eb8a5e5d92edaf9c7f3a"
     },
     {
+      "model": "MiniMax-M4",
+      "topic": "face-hello",
+      "task": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "source": "models/MiniMax-M4/topics/face-hello/source",
+      "video": "models/MiniMax-M4/topics/face-hello/video/animation.mp4",
+      "manifest": "models/MiniMax-M4/topics/face-hello/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "MiniMax-M4",
+      "topic": "bro-storyboard",
+      "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "source": "models/MiniMax-M4/topics/bro-storyboard/source",
+      "video": "models/MiniMax-M4/topics/bro-storyboard/video/animation.mp4",
+      "manifest": "models/MiniMax-M4/topics/bro-storyboard/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "topic": "squat-pick",
+      "task": "Squat down, reach to the ground, close the hand as if picking something up, then stand back up while keeping both feet planted.",
+      "source": "models/deepseek-v4.1-flash/topics/squat-pick/source",
+      "video": "models/deepseek-v4.1-flash/topics/squat-pick/video/animation.mp4",
+      "manifest": "models/deepseek-v4.1-flash/topics/squat-pick/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "topic": "backflip",
+      "task": "Perform a backflip and land in a controlled three-point squat, then stand back up.",
+      "source": "models/deepseek-v4.1-flash/topics/backflip/source",
+      "video": "models/deepseek-v4.1-flash/topics/backflip/video/animation.mp4",
+      "manifest": "models/deepseek-v4.1-flash/topics/backflip/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "topic": "face-hello",
+      "task": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "source": "models/deepseek-v4.1-flash/topics/face-hello/source",
+      "video": "models/deepseek-v4.1-flash/topics/face-hello/video/animation.mp4",
+      "manifest": "models/deepseek-v4.1-flash/topics/face-hello/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "topic": "bro-storyboard",
+      "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "source": "models/deepseek-v4.1-flash/topics/bro-storyboard/source",
+      "video": "models/deepseek-v4.1-flash/topics/bro-storyboard/video/animation.mp4",
+      "manifest": "models/deepseek-v4.1-flash/topics/bro-storyboard/result.json",
+      "status": "complete",
+      "run_id": "20261225T123900.692570Z",
+      "created_at": "2026-12-25T12:40:36.919270+00:00",
+      "video_bytes": 112641,
+      "video_sha256": "ef9b01a8d04941320f0eb89a71dccc3c9789adef266d3abc46c7c9a87bf90c3d"
+    },
+    {
       "model": "legacy-import",
       "topic": "squat-pick",
       "task": "Squat down, reach to the ground, close the hand as if picking something up, then stand back up while keeping both feet planted.",
@@ -92,6 +204,28 @@
       "source": "models/legacy-import/topics/backflip/source",
       "video": "models/legacy-import/topics/backflip/video/animation.mp4",
       "manifest": "models/legacy-import/topics/backflip/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "legacy-import",
+      "topic": "face-hello",
+      "task": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "source": "models/legacy-import/topics/face-hello/source",
+      "video": "models/legacy-import/topics/face-hello/video/animation.mp4",
+      "manifest": "models/legacy-import/topics/face-hello/result.json",
+      "status": "missing",
+      "run_id": null,
+      "created_at": null
+    },
+    {
+      "model": "legacy-import",
+      "topic": "bro-storyboard",
+      "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "source": "models/legacy-import/topics/bro-storyboard/source",
+      "video": "models/legacy-import/topics/bro-storyboard/video/animation.mp4",
+      "manifest": "models/legacy-import/topics/bro-storyboard/result.json",
       "status": "missing",
       "run_id": null,
       "created_at": null

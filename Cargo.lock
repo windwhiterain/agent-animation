@@ -70,9 +70,11 @@ name = "agent-animation-render"
 version = "0.1.0"
 dependencies = [
  "agent-animation",
+ "agent-renderer",
  "agent-renderer-core",
  "agent-usd",
  "glam",
+ "pollster",
  "thiserror 2.0.21",
 ]
 
