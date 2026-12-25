@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -37,6 +38,38 @@ def gongga_client():
         "gongga Python client not found under "
         + " or ".join(str(path) for path in candidates)
     )
+
+
+def connect_gongga(gongga):
+    home = Path(os.environ.get("GONGGA_HOME", str(Path.home() / ".gongga")))
+    endpoint = key = None
+    try:
+        endpoint = (home / "server.http").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        pass
+    try:
+        key = (home / "server.key").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        pass
+    if endpoint:
+        return gongga.connect(endpoint=endpoint, key=key)
+    return gongga.connect()
+
+
+def sync_slot(benchmark: Benchmark, model: str, topic: str, workspace: str) -> None:
+    machine, path = remote_parts(workspace)
+    if not machine:
+        benchmark.refresh()
+        return
+    local = benchmark.slot(model, topic)
+    remote = f"{path}/benchmark/models/{model}/topics/{topic}"
+    if local.exists():
+        shutil.rmtree(local)
+    local.mkdir(parents=True, exist_ok=True)
+    for item in ("source", "video"):
+        subprocess.run(["scp", "-q", "-r", f"{machine}:{remote}/{item}", str(local / item)], check=True)
+    subprocess.run(["scp", "-q", f"{machine}:{remote}/result.json", str(local / "result.json")], check=True)
+    benchmark.refresh()
 
 
 def session_rows(server, prefix: str) -> list[dict]:
@@ -65,7 +98,7 @@ def benchmark_command(benchmark: Benchmark, model: str, topic: str) -> tuple[lis
     ]
     if executor != "host":
         arguments.extend(["--executor", executor])
-    arguments.extend(["run", "--model", model, "--topic", topic])
+    arguments.extend(["run", "--use-submitted-video", "--model", model, "--topic", topic])
     cwd = Path(path) if not machine else None
     if machine:
         script = "cd " + shlex.quote(path) + " && " + shlex.join(arguments) + "\n"
@@ -84,15 +117,36 @@ def storyboard_reference(benchmark: Benchmark, topic: str, session_cwd: str | No
     return "remote://local/" + Path(root).resolve().as_posix().rstrip("/") + suffix
 
 
+def render_hint(benchmark: Benchmark, model: str, topic: str, video_path: str) -> str:
+    command = benchmark.render_command(model, topic, Path("<baked.usdc>"), Path(video_path))
+    text = shlex.join(command)
+    for key, value in {
+        "{workspace}": "/workspace",
+        "{root}": "/workspace",
+        "{tool}": "/opt/target/release/agent-animation-tool",
+        "{clip_video}": "/opt/target/release/examples/clip_video",
+        "{asset}": "<baked.usdc>",
+        "{video}": video_path,
+        "{model}": model,
+        "{topic}": topic,
+        "{run}": "<run>",
+    }.items():
+        text = text.replace(key, value)
+    return text
+
+
 def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str,
                   session_cwd: str | None = None) -> str:
     source = Path("benchmark") / "models" / model / "topics" / topic / "source"
+    video_path = f"benchmark/models/{model}/topics/{topic}/video/animation.mp4"
     asset = benchmark.topics[topic].get("asset") or "none — choose freely from assets/"
     values = {
         "model": model,
         "topic": topic,
         "task": benchmark.topics[topic]["prompt"],
         "source": source.as_posix(),
+        "video_path": video_path,
+        "render": render_hint(benchmark, model, topic, video_path),
         "asset": asset,
         "workspace": str(benchmark.workspace),
         "work": "{work}",
@@ -138,7 +192,7 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
     }
     isolation = {}
     remote_added = False
-    server = gongga.connect()
+    server = connect_gongga(gongga)
     config = {
         "model_config": {
             "model": model_config["model"],
@@ -171,7 +225,7 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
                 except Exception:
                     pass
                 try:
-                    server = gongga.connect()
+                    server = connect_gongga(gongga)
                 except Exception:
                     time.sleep(2)
                     continue
@@ -206,6 +260,11 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
             raise BenchmarkError(f"benchmark command exited {completed.returncode}; see {log}")
         result["status"] = "complete"
         result["video"] = str(benchmark.slot(model, topic) / "video" / "animation.mp4")
+        try:
+            sync_slot(benchmark, model, topic,
+                      harness.get("workspace", str(benchmark.workspace)))
+        except Exception as error:
+            result["sync_error"] = str(error)
     except Exception as error:
         if result.get("status") != "invalid_reference_copy":
             result["status"] = "failed"
@@ -218,7 +277,7 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
             except Exception:
                 try:
                     server.close()
-                    server = gongga.connect()
+                    server = connect_gongga(gongga)
                     server.del_session(path=session)
                 except Exception:
                     result["session_cleanup_error"] = True

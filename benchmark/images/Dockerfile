@@ -39,7 +39,8 @@ COPY Rusd/ /workspace/Rusd/
 # Compile the fixed toolchain once. Runs mount the workspace read-only and use
 # their own writable output directory; they never compile model-dependent code
 # into this shared image.
-RUN cargo build --release --locked -p agent-animation-tool -p agent-animation-host --examples && \
+RUN cargo build --release --locked -p agent-animation-tool && \
+    cargo build --release --locked -p agent-animation-host --examples && \
     chmod -R a+rX /opt/cargo /opt/rustup /opt/target && \
     rm -rf /opt/target/debug
 

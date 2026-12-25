@@ -30,6 +30,32 @@ directory, so asset paths in the graph are repository-relative, for example:
 { "id": "char", "type": "import", "asset": "assets/<your-chosen-character>.usdc" }
 ```
 
+## Deliverable
+
+Deliver both the source files in:
+
+```text
+{source}
+```
+
+and the final rendered video at:
+
+```text
+{video_path}
+```
+
+Build the baked USD with `agent-animation-tool run --graph ... --out <baked.usdc>`
+and render the delivered video with `clip_video` using the topic's render
+command:
+
+```text
+{render}
+```
+
+You may render preview frames or contact sheets to `/tmp` and inspect them with
+the multimodal skill (below). Keep the final video at `{video_path}`; do not put
+the video inside `{source}`.
+
 ## Rules
 
 1. Do not modify anything outside `{source}`. In particular, do not edit the
@@ -46,10 +72,12 @@ directory, so asset paths in the graph are repository-relative, for example:
    assets under `assets/` (see `assets/CASTING.md` and `assets/casting-sheet.png`);
    any existing asset under `assets/` may be imported by its repository-relative
    path.
-5. Do not run Docker, `clip_video`, or the benchmark runner. The harness performs
-   an isolated build and render after your session finishes.
-6. Do not copy a pre-rendered video into the source directory. The benchmark
-   measures whether your source builds the motion.
+5. Do not run Docker or the benchmark runner. You may and should run the build
+   tool and `clip_video` yourself to produce the delivered video at
+   `{video_path}`; temporary previews can be written to `/tmp`.
+6. The harness rebuilds `{source}` in an isolated container and renders a
+   canonical comparison video; the motion must therefore come from the source
+   you deliver, not from a copied video.
 7. Keep the answer self-contained in `{source}`. The harness snapshots that
    directory before building. Write a working answer into `{source}` as soon as
    you have one and refine it there; aim to finish within roughly half the
@@ -58,17 +86,28 @@ directory, so asset paths in the graph are repository-relative, for example:
 
 ## Validation available to you
 
+The authoring container has prebuilt binaries built from the fixed repository
+source:
+
 ```text
-cargo run --release -p agent-animation-tool -- describe <asset>
-cargo run --release -p agent-animation-tool -- measure <asset> ...
-cargo run --release -p agent-animation-tool -- run --graph <graph.json> --out <copy.usdc>
+/opt/target/release/agent-animation-tool
+/opt/target/release/examples/clip_video
 ```
 
-The authoring container has a prewarmed, writable Cargo target; `cargo run
---release` works offline. You may build a temporary USD inside your source
-directory for inspection, but remove temporary outputs before finishing. The
-final source must contain only the authoring files and `build.json` needed to
-reproduce the answer.
+Run them directly; do not run `cargo` (the Rust source is fixed and is not part
+of your answer):
+
+```text
+/opt/target/release/agent-animation-tool describe <asset>
+/opt/target/release/agent-animation-tool measure <asset> ...
+/opt/target/release/agent-animation-tool run --graph <graph.json> --out <copy.usdc>
+/opt/target/release/examples/clip_video <baked.usdc> --out /tmp/preview.mp4 --width 480 --height 360
+```
+
+You may build a temporary USD inside your source directory for inspection, but
+remove temporary outputs before finishing. The final source must contain only
+the authoring files and `build.json` needed to reproduce the answer, while the
+final video lives at `{video_path}`.
 
 ## Media
 

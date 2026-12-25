@@ -28,9 +28,7 @@
       "asset": "examples/HumanFemale.walk.usdc",
       "render": {
         "command": [
-          "cargo", "run", "--release", "--quiet", "--manifest-path", "{workspace}/Cargo.toml",
-          "-p", "agent-animation-host", "--example", "clip_video", "--",
-          "{asset}", "--out", "{video}",
+          "{clip_video}", "{asset}", "--out", "{video}",
           "--width", "720", "--height", "720",
           "--eye", "0.6,-50,117", "--target", "0.6,0,115.5"
         ]

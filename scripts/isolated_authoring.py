@@ -87,6 +87,7 @@ def prepare(benchmark, model: str, topic: str, run_id: str) -> dict:
     pair_root = f"{root}/{_safe(run_id)}/{_safe(model)}/{_safe(topic)}"
     isolated_workspace = f"{pair_root}/workspace"
     source = f"{pair_root}/source"
+    video = f"{pair_root}/video"
     wrapper_root = isolation.get("wrapper_root", "/home/whting/bench-runners").rstrip("/")
     wrapper = f"{wrapper_root}/{identifier}"
     payload = isolation.get("runner_payload", "/home/whting/.gongga/payload/55fd5abc83e5a289")
@@ -96,15 +97,17 @@ def prepare(benchmark, model: str, topic: str, run_id: str) -> dict:
     siblings = base.rsplit("/", 1)[0]
     remove = isolation.get("remove", ["crates/agent-animation-graph/examples"])
     source_relative = f"benchmark/models/{model}/topics/{topic}/source"
+    video_relative = f"benchmark/models/{model}/topics/{topic}/video"
     script = f"""set -euo pipefail
 base={shlex.quote(base)}
 root={shlex.quote(pair_root)}
 workspace={shlex.quote(isolated_workspace)}
 source={shlex.quote(source)}
+video={shlex.quote(video)}
 wrapper={shlex.quote(wrapper)}
 container={shlex.quote(identifier)}
 rm -rf "$root"
-mkdir -p "$root" "$source" "$root/channels"
+mkdir -p "$root" "$source" "$video" "$root/channels"
 chown 1000:1000 "$root/channels"
 cp -a "$base/benchmark/models/{model}/topics/{topic}/source/." "$source/"
 mkdir -p "$workspace"
@@ -117,6 +120,7 @@ rm -f "$workspace/scripts/animation_benchmark.py" "$workspace/scripts/run_benchm
     for path in remove:
         script += f"rm -rf {shlex.quote(isolated_workspace + '/' + path)}\n"
     script += f"""mkdir -p "$workspace/{source_relative}"
+mkdir -p "$workspace/{video_relative}"
 mkdir -p "$root/target" "$root/cargo"
 docker run --rm -v "$root:/out" {shlex.quote(image)} sh -c 'cp -a /opt/target/. /out/target/ && cp -a /opt/cargo/. /out/cargo/ && chown -R 1000:1000 /out' >/dev/null
 mkdir -p {shlex.quote(runner_bin)}
@@ -130,8 +134,10 @@ docker run -d --name "$container" \
   --memory 8g --cpus 4 --tmpfs /tmp:rw,noexec,nosuid,size=1g \
   --user 1000:1000 \
   --env CARGO_NET_OFFLINE=true \
+  --env XDG_CACHE_HOME=/tmp \
   -v "$workspace:/workspace:ro" \
   -v "$source:/workspace/{source_relative}:rw" \
+  -v "$video:/workspace/{video_relative}:rw" \
   -v {shlex.quote(siblings + '/agent-editor')}:/agent-editor:ro \
   -v {shlex.quote(siblings + '/agent-renderer')}:/agent-renderer:ro \
   -v {shlex.quote(siblings + '/Rusd')}:/Rusd:ro \
@@ -177,6 +183,8 @@ printf '%s\\n' "$container"
         "workspace": isolated_workspace,
         "source": source,
         "source_relative": source_relative,
+        "video": video,
+        "video_relative": video_relative,
         "session_cwd": f"remote://{machine}//workspace",
     }
 
@@ -184,11 +192,17 @@ printf '%s\\n' "$container"
 def collect(benchmark, state: dict, model: str, topic: str) -> None:
     if not state:
         return
-    destination = f"{state['base']}/benchmark/models/{model}/topics/{topic}/source"
+    source_destination = f"{state['base']}/benchmark/models/{model}/topics/{topic}/source"
+    video_destination = f"{state['base']}/benchmark/models/{model}/topics/{topic}/video"
     script = f"""set -euo pipefail
-rm -rf {shlex.quote(destination)}
-mkdir -p {shlex.quote(destination)}
-cp -a {shlex.quote(state['source'])}/. {shlex.quote(destination)}/
+rm -rf {shlex.quote(source_destination)} {shlex.quote(video_destination)}
+mkdir -p {shlex.quote(source_destination)} {shlex.quote(video_destination)}
+cp -a {shlex.quote(state['source'])}/. {shlex.quote(source_destination)}/
+if [ -d {shlex.quote(state['video'])} ]; then cp -a {shlex.quote(state['video'])}/. {shlex.quote(video_destination)}/; fi
+if [ ! -s {shlex.quote(video_destination + '/animation.mp4')} ]; then
+  echo "authoring session did not deliver video/animation.mp4" >&2
+  exit 3
+fi
 """
     _ssh(state["machine"], script)
 

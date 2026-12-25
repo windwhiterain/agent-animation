@@ -171,8 +171,7 @@ class Benchmark:
             "schema": SCHEMA,
             "description": f"Build {model}'s answer to {topic} from graph.json.",
             "command": [
-                "cargo", "run", "--release", "--quiet", "--manifest-path", "{workspace}/Cargo.toml",
-                "-p", "agent-animation-tool", "--", "run",
+                "{tool}", "run",
                 "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc",
             ],
         }
@@ -223,9 +222,7 @@ class Benchmark:
         command = render.get("command")
         if command is None:
             command = [
-                "cargo", "run", "--release", "--quiet", "--manifest-path", "{workspace}/Cargo.toml",
-                "-p", "agent-animation-host", "--example", "clip_video",
-                "--", "{asset}", "--out", "{video}",
+                "{clip_video}", "{asset}", "--out", "{video}",
                 "--width", str(render.get("width", 960)),
                 "--height", str(render.get("height", 720)),
                 "--yaw", str(render.get("yaw", 0.65)),
@@ -250,11 +247,16 @@ class Benchmark:
             expanded.append(argument)
         return expanded
 
-    def run(self, model: str, topic: str) -> Path:
+    def run(self, model: str, topic: str, use_submitted_video: bool = False) -> Path:
         model, topic = self.pair(model, topic)
         source = self.slot(model, topic) / "source"
         if not source.is_dir():
             raise BenchmarkError(f"no source for {model}/{topic}; run 'new' or 'adopt' first")
+        submitted_video = self.slot(model, topic) / "video" / LATEST_VIDEO
+        if use_submitted_video and (
+            not submitted_video.is_file() or submitted_video.stat().st_size == 0
+        ):
+            raise BenchmarkError(f"no submitted video at {submitted_video}")
         asset = self.asset(topic)
         executor = self.config.get("executor", {"type": "host"})
         if executor.get("type") not in {"host", "docker"}:
@@ -265,6 +267,7 @@ class Benchmark:
         staged_source = staging / "source"
         work = staging / "work"
         staged_video = staging / "video" / LATEST_VIDEO
+        rendered_video = staging / "video" / ("rendered.mp4" if use_submitted_video else LATEST_VIDEO)
         staged_source.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, staged_source)
         recipe = load_json(staged_source / "build.json")
@@ -275,6 +278,9 @@ class Benchmark:
             "work": work, "video": staged_video,
             "model": model, "topic": topic, "run": run_id,
         }
+        suffix = ".exe" if os.name == "nt" else ""
+        values["tool"] = self.workspace / "target" / "release" / f"agent-animation-tool{suffix}"
+        values["clip_video"] = self.workspace / "target" / "release" / "examples" / f"clip_video{suffix}"
         if asset is not None:
             values["asset"] = asset
         image_id = None
@@ -289,6 +295,8 @@ class Benchmark:
                 "root": Path("/workspace/agent-animation"),
                 "source": Path("/run/source"), "work": Path("/run/work"),
                 "video": Path(f"/run/video/{LATEST_VIDEO}"),
+                "tool": Path("/opt/target/release/agent-animation-tool"),
+                "clip_video": Path("/opt/target/release/examples/clip_video"),
             })
             if asset is not None:
                 values["asset"] = Path("/input/asset.usdc")
@@ -296,7 +304,11 @@ class Benchmark:
         baked = work / "animation.usdc"
         render_values = dict(values)
         render_values["asset"] = Path("/run/work/animation.usdc") if docker else baked
-        render = self.expand(self.render_command(model, topic, baked, staged_video), render_values)
+        if use_submitted_video:
+            render_values["video"] = (
+                Path("/run/video/rendered.mp4") if docker else rendered_video
+            )
+        render = self.expand(self.render_command(model, topic, baked, rendered_video), render_values)
         work.mkdir()
         staged_video.parent.mkdir()
         logs = self.directory / "runs" / run_id
@@ -309,8 +321,12 @@ class Benchmark:
                 raise BenchmarkError(f"build did not produce a non-empty {baked}")
             self._execute(render, self.workspace, logs / "render.log", {}, values,
                           docker, staging, staged_source)
-            if not staged_video.is_file() or staged_video.stat().st_size == 0:
-                raise BenchmarkError(f"render did not produce a non-empty {staged_video}")
+            if not rendered_video.is_file() or rendered_video.stat().st_size == 0:
+                raise BenchmarkError(f"render did not produce a non-empty {rendered_video}")
+            if use_submitted_video:
+                shutil.copy2(submitted_video, staged_video)
+                if not staged_video.is_file() or staged_video.stat().st_size == 0:
+                    raise BenchmarkError(f"submitted video is empty: {submitted_video}")
         except Exception as error:
             manifest = {
                 "schema": SCHEMA, "run_id": run_id, "model": model, "topic": topic,
@@ -324,6 +340,13 @@ class Benchmark:
         manifest.update(started_at=started, finished_at=utc_now())
         manifest["build_command"] = build
         manifest["render_command"] = render
+        if use_submitted_video:
+            manifest["submitted_video"] = True
+            manifest["rendered_video"] = {
+                "path": f"video/{rendered_video.name}",
+                "bytes": rendered_video.stat().st_size,
+                "sha256": sha256(rendered_video),
+            }
         if asset is not None:
             manifest["input_asset"] = {"path": str(asset), "sha256": sha256(asset)}
         manifest["executor"] = executor
@@ -530,6 +553,8 @@ def main(argv=None) -> int:
         child.add_argument("--topic")
         if command == "new":
             child.add_argument("--force", action="store_true")
+        if command == "run":
+            child.add_argument("--use-submitted-video", action="store_true")
     adopt = subcommands.add_parser("adopt")
     adopt.add_argument("--model", required=True)
     adopt.add_argument("--topic", required=True)
@@ -550,7 +575,8 @@ def main(argv=None) -> int:
         elif args.command == "adopt":
             print(benchmark.adopt(args.model, args.topic, args.source, args.video))
         elif args.command == "run":
-            video = benchmark.run(*benchmark.pair(args.model, args.topic))
+            video = benchmark.run(*benchmark.pair(args.model, args.topic),
+                                  use_submitted_video=args.use_submitted_video)
             print(f"Latest video: {video.resolve()}")
             benchmark.refresh()
         elif args.command in {"latest", "list"}:
@@ -622,6 +648,18 @@ class BenchmarkTests(unittest.TestCase):
         write_json(source / "build.json", {"schema": 1, "command": ["echo", "{asset}"]})
         with self.assertRaises(BenchmarkError):
             benchmark.run("model-a", "free")
+
+    def test_submitted_video_is_published_with_rendered_comparison(self):
+        slot = self.benchmark.slot("model-a", "walk")
+        (slot / "video").mkdir(parents=True, exist_ok=True)
+        (slot / "video" / LATEST_VIDEO).write_bytes(b"submitted")
+        video = self.benchmark.run("model-a", "walk", use_submitted_video=True)
+        self.assertEqual(video.read_bytes(), b"submitted")
+        self.assertEqual((slot / "video" / "rendered.mp4").read_bytes(), b"video")
+        manifest = load_json(slot / "result.json")
+        self.assertTrue(manifest["submitted_video"])
+        self.assertEqual(manifest["video"]["bytes"], len(b"submitted"))
+        self.assertIn("rendered_video", manifest)
 
     def test_render_uses_baked_asset_not_input(self):
         self.benchmark.config["render"] = {

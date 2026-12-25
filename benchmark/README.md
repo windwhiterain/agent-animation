@@ -56,7 +56,7 @@ A source bundle contains a `build.json`:
   "schema": 1,
   "description": "What this answer builds.",
   "command": [
-    "cargo", "run", "--quiet", "-p", "agent-animation-tool", "--", "run",
+    "{tool}", "run",
     "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc"
   ],
   "env": {}
@@ -68,7 +68,11 @@ write a non-empty USD file to `{work}/animation.usdc`. Asset paths inside a
 graph's `import` node are therefore repository-relative (for example
 `assets/khronos/CesiumMan/CesiumMan.usdc` or `examples/HumanFemale.walk.usdc`).
 The framework then renders that file with `clip_video` into `{video}`. Commands
-are argument lists, not shell strings. An optional `env` object adds or overrides environment variables; keep
+are argument lists, not shell strings. With `run --use-submitted-video`, the
+video delivered by the authoring session at the topic's `video/animation.mp4` is
+published as `{video}` while the harness render is kept as
+`video/rendered.mp4` and its hash is recorded beside the submitted video's in
+`result.json`. An optional `env` object adds or overrides environment variables; keep
 secrets in the environment rather than in command arguments or source files.
 Available placeholders are:
 
@@ -80,6 +84,8 @@ Available placeholders are:
 | `{work}` | private build directory for this run |
 | `{video}` | staged `video/animation.mp4` |
 | `{asset}` | the topic's configured input asset, if any |
+| `{tool}` | prebuilt `agent-animation-tool` (`/opt/target/release/agent-animation-tool` in Docker) |
+| `{clip_video}` | prebuilt `clip_video` (`/opt/target/release/examples/clip_video` in Docker) |
 | `{model}`, `{topic}`, `{run}` | registry ids and UTC run id |
 
 A topic may omit `asset` (then `{asset}` is absent from build commands and no
@@ -88,16 +94,18 @@ choose its cast from `assets/`. A topic with `storyboard` (a path under
 `benchmark/storyboards/`) gets the image attached to the model prompt with
 `@multimodal(...)`.
 
-The default render command is Cargo's `clip_video` example. Override `render` in
-`config.json`, a topic, or a model with a `command` argument list using the same
-placeholders. More specific settings override less specific ones. A custom
-render command must write a non-empty file to `{video}`.
+The default render command is the prebuilt `clip_video` example (`{clip_video}`).
+Override `render` in `config.json`, a topic, or a model with a `command` argument
+list using the same placeholders. More specific settings override less specific
+ones. A custom render command must write a non-empty file to `{video}`.
 
-For a Rust answer, copy the authoring program into `source/` and adapt
-`build.json`. For example, a program can be built from its staged location with
-`cargo build --release --manifest-path {source}/Cargo.toml`, then invoked with
-`{asset}` and `{work}/animation.usdc`. A source bundle must be self-contained:
-the framework does not copy arbitrary files from outside it at run time.
+The authoring container exposes the prebuilt binaries at
+`/opt/target/release/agent-animation-tool` and
+`/opt/target/release/examples/clip_video`; candidates invoke them directly and
+do not compile Rust. The Rust sources are fixed and not part of an answer; a
+source bundle contains graph data (`graph.json`) or another self-contained
+recipe that drives those binaries. The framework does not copy arbitrary files
+from outside the bundle at run time.
 
 ## Importing existing work
 
@@ -204,9 +212,12 @@ Run one pair:
 python3 scripts/run_benchmark_matrix.py --model MiniMax-M4 --topic backflip
 ```
 
-The model writes only to its assigned `source/` directory. It does not render a
-video; the harness builds and renders afterward, so video bytes always come from
-the recorded source. The matrix report is written to
+The model writes source files to its assigned `source/` directory and renders the
+delivered video to the topic's `video/animation.mp4` in the authoring workspace.
+After the session, the isolated Docker executor rebuilds the source and renders
+a canonical `video/rendered.mp4` for comparison; the submitted
+`video/animation.mp4` is published as the deliverable and both hashes are
+recorded in `result.json`. The matrix report is written to
 `benchmark/runs/matrix-<run-id>.json`.
 
 ## Gongga skill plugin
@@ -235,8 +246,9 @@ the container's `gongga-runner` the session's remote runner, so `exec`, `read`,
 `write`, and `edit` all execute inside that container. The container receives a
 sanitized read-only checkout, its sibling crates (`agent-editor`,
 `agent-renderer`, `Rusd`) read-only, a per-container writable copy of the image's
-prewarmed Cargo cache, and only its own `source/` directory writable, so
-`cargo run --release` works offline in the authoring session. Reference
+prewarmed Cargo cache, and only its own `source/` and `video/` directories
+writable, so `cargo run --release` and `clip_video` work offline in the authoring
+session. Reference
 examples, benchmark history, `.dev`, git history, and the benchmark control
 scripts are removed. After authoring, the runner extracts only that source
 directory, rejects exact reference-code copies, and builds it in a separate
