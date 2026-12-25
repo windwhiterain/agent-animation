@@ -69,6 +69,9 @@ struct AxesFile {
     /// The time curves share the file; they are [`crate::time`]'s to read.
     #[serde(default, rename = "time")]
     _time: Option<serde::de::IgnoredAny>,
+    /// So do the face aliases; they are [`crate::face`]'s to read.
+    #[serde(default, rename = "face")]
+    _face: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]

@@ -10,6 +10,10 @@
 //! * [`SkinRenderer::update_pose`] runs every frame. It packs one uniform per
 //!   skeleton and hands it to [`Resources::write_buffer`], so no GPU buffer is
 //!   rebuilt, no bind group goes stale, and no static byte is touched again.
+//!   A mesh whose blend shape weights moved also has its vertices rewritten
+//!   here: the shapes are summed on the CPU into the points (the bindings are
+//!   uniform buffers, and the character's targets are 6 MB), and the normals
+//!   are recomputed from the morphed triangles.
 //!
 //! Both write into the caller's [`Resources`]: this crate owns no resources of
 //! its own, so a host can draw skinning and its editor layers from one set.
@@ -206,6 +210,137 @@ struct MeshSlot {
     path: String,
     /// Index into [`TIERS`].
     tier: usize,
+    /// Where the mesh's vertex buffer lives: what a morph rewrites.
+    vertex_buffer: BufferId,
+    /// The vertex bytes as last written.
+    packed: Vec<u8>,
+    /// The mesh's blend shapes, where it has any.
+    morph: Option<Morph>,
+}
+
+/// One blend shape target as the renderer applies it: the channel in its
+/// clip's channel list, and the points it moves by how much.
+#[derive(Clone, Debug)]
+struct MorphTarget {
+    channel: usize,
+    points: Vec<u32>,
+    offsets: Vec<[f32; 3]>,
+}
+
+/// A mesh's blend shapes, summed on the CPU into the mesh's own vertices.
+///
+/// The renderer binds uniform buffers only, and a uniform cannot hold 515,298
+/// displacements (or the 6 MB they take). A fixed-size per-vertex list is no
+/// better: the body's worst point is moved by 64 channels, and 64 channels at
+/// 16 bytes is a kilobyte of vertex format for every one of its 32,890 points.
+/// So the sum is done here — over the channels whose weight is not zero, and
+/// only when the weights moved — and the packed vertices are rewritten through
+/// one [`Resources::write_buffer`] per mesh that changed.
+#[derive(Clone, Debug)]
+struct Morph {
+    /// The skeleton whose clip's weights drive the shapes.
+    skeleton: usize,
+    targets: Vec<MorphTarget>,
+    /// The mesh's points as imported.
+    base: Vec<[f32; 3]>,
+    /// Where the points are once the shapes are summed.
+    morphed: Vec<[f32; 3]>,
+    /// The triangles, to recompute the normals from the morphed points: the
+    /// asset authors no `normalOffsets`, so a morphed normal is not known and
+    /// is taken from the morphed surface.
+    indices: Vec<u32>,
+    /// The normals the last morph computed.
+    normals: Vec<[f32; 3]>,
+    /// Bytes per vertex in the packed buffer: position first, then normal.
+    stride: usize,
+    /// The weights the packed vertices were last morphed with.
+    applied: Vec<f32>,
+}
+
+impl Morph {
+    /// Sum the shapes the weights turn on into the mesh's points, recompute
+    /// its normals and write both into the packed vertices.
+    fn apply(&mut self, weights: &[f32], packed: &mut [u8]) {
+        self.morphed.copy_from_slice(&self.base);
+        for target in &self.targets {
+            let Some(weight) = weights.get(target.channel).copied() else {
+                continue;
+            };
+            if weight == 0.0 {
+                continue;
+            }
+            for (point, offset) in target.points.iter().zip(&target.offsets) {
+                let point = &mut self.morphed[*point as usize];
+                point[0] += weight * offset[0];
+                point[1] += weight * offset[1];
+                point[2] += weight * offset[2];
+            }
+        }
+        normals_of(&self.morphed, &self.indices, &mut self.normals);
+        for (vertex, (position, normal)) in self.morphed.iter().zip(&self.normals).enumerate() {
+            let at = vertex * self.stride;
+            if at + 24 > packed.len() {
+                break;
+            }
+            put_vec3(packed, at, *position);
+            put_vec3(packed, at + 12, *normal);
+        }
+        self.applied.clear();
+        self.applied.extend_from_slice(weights);
+    }
+}
+
+/// The normal of every point, from the triangles: the area-weighted sum of the
+/// triangles' face normals, normalised — what the importer computes for a mesh
+/// that authors none.
+fn normals_of(positions: &[[f32; 3]], indices: &[u32], normals: &mut Vec<[f32; 3]>) {
+    normals.clear();
+    normals.resize(positions.len(), [0.0; 3]);
+    for triangle in indices.chunks_exact(3) {
+        let [a, b, c] = [
+            triangle[0] as usize,
+            triangle[1] as usize,
+            triangle[2] as usize,
+        ];
+        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
+            continue;
+        }
+        let edge = |from: usize, to: usize| {
+            [
+                positions[to][0] - positions[from][0],
+                positions[to][1] - positions[from][1],
+                positions[to][2] - positions[from][2],
+            ]
+        };
+        let ab = edge(a, b);
+        let ac = edge(a, c);
+        let normal = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        for vertex in [a, b, c] {
+            for axis in 0..3 {
+                normals[vertex][axis] += normal[axis];
+            }
+        }
+    }
+    for normal in normals.iter_mut() {
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if length > 0.0 {
+            for axis in 0..3 {
+                normal[axis] /= length;
+            }
+        } else {
+            *normal = [0.0, 0.0, 1.0];
+        }
+    }
+}
+
+fn put_vec3(bytes: &mut [u8], at: usize, value: [f32; 3]) {
+    for (index, number) in value.iter().enumerate() {
+        bytes[at + index * 4..at + index * 4 + 4].copy_from_slice(&number.to_le_bytes());
+    }
 }
 
 /// The uniform one skeleton's pose is written into.
@@ -360,7 +495,16 @@ impl SkinRenderer {
         let mut uploaded = 0;
         let mut skipped = 0;
         for (index, mesh) in scene.meshes.iter().enumerate() {
-            match build_mesh(index, mesh, &self.skeletons, resources) {
+            // The channels of the clip the mesh's skeleton is bound to: what a
+            // blend shape target's name resolves to.
+            let channels: &[String] = scene
+                .clip_maps
+                .get(mesh.skin.skeleton)
+                .and_then(|map| map.as_ref())
+                .and_then(|map| scene.clips.get(map.clip))
+                .map(|clip| clip.channels.as_slice())
+                .unwrap_or(&[]);
+            match build_mesh(index, mesh, &self.skeletons, channels, resources) {
                 Ok((draw, slot)) => {
                     passes.push(Pass::Draw(draw));
                     self.meshes.push(slot);
@@ -387,11 +531,13 @@ impl SkinRenderer {
         })
     }
 
-    /// Write this frame's pose into every skeleton uniform.
+    /// Write this frame's pose into every skeleton uniform, and the frame's
+    /// blend shape weights into the vertices of every mesh they move.
     ///
-    /// One [`Resources::write_buffer`] per skeleton, no allocation, no buffer
-    /// replaced, no bind group invalidated. The graph and every static buffer
-    /// stay exactly as [`SkinRenderer::sync`] left them.
+    /// One [`Resources::write_buffer`] per skeleton, and one per mesh whose
+    /// weights moved since the last frame; no buffer replaced, no bind group
+    /// invalidated. The graph and every buffer's identity stay exactly as
+    /// [`SkinRenderer::sync`] left them.
     pub fn update_pose(
         &mut self,
         evaluation: &Evaluation,
@@ -428,6 +574,23 @@ impl SkinRenderer {
                 ));
             }
             resources.write_buffer(slot.uniform, &self.pose_bytes)?;
+        }
+        // Blend shapes: a mesh whose weights are what it was last morphed with
+        // is left alone.
+        for slot in &mut self.meshes {
+            let Some(morph) = slot.morph.as_mut() else {
+                continue;
+            };
+            let weights = evaluation
+                .weights
+                .get(morph.skeleton)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if weights == morph.applied.as_slice() {
+                continue;
+            }
+            morph.apply(weights, &mut slot.packed);
+            resources.write_buffer(slot.vertex_buffer, &slot.packed)?;
         }
         Ok(())
     }
@@ -477,6 +640,7 @@ fn build_mesh(
     mesh_index: usize,
     mesh: &MeshDef,
     skeletons: &[Option<SkeletonSlot>],
+    channels: &[String],
     resources: &mut Resources,
 ) -> Result<(DrawPass, MeshSlot), SkinRenderError> {
     if mesh.skin.method == SkinningMethod::DualQuaternion {
@@ -501,6 +665,8 @@ fn build_mesh(
 
     let tier = tier_index(mesh.skin.influences);
     let vertices = pack_vertices(mesh, TIERS[tier], slot.joints)?;
+    let stride = 24 + 32 * (TIERS[tier] / 4) as usize;
+    let morph = build_morph(mesh, channels, skeleton, stride);
 
     let mut indices = Vec::with_capacity(mesh.indices.len() * 4);
     for index in &mesh.indices {
@@ -510,7 +676,7 @@ fn build_mesh(
     let vertex_buffer = vertex_buffer_id(mesh_index);
     let index_buffer = index_buffer_id(mesh_index);
     let material_buffer = material_buffer_id(mesh_index);
-    resources.insert_buffer(vertex_buffer, vertices, BufferUsage::VERTEX);
+    resources.insert_buffer(vertex_buffer, vertices.clone(), BufferUsage::VERTEX);
     resources.insert_buffer(index_buffer, indices, BufferUsage::INDEX);
     resources.insert_buffer(material_buffer, pack_material(mesh)?, BufferUsage::UNIFORM);
 
@@ -562,8 +728,51 @@ fn build_mesh(
             source: mesh_index,
             path: mesh.path.clone(),
             tier,
+            vertex_buffer,
+            packed: vertices,
+            morph,
         },
     ))
+}
+
+/// A mesh's blend shapes, resolved to channel indices of its clip: what
+/// [`Morph::apply`] reads. `None` for a mesh with no target it can drive.
+fn build_morph(
+    mesh: &MeshDef,
+    channels: &[String],
+    skeleton: usize,
+    stride: usize,
+) -> Option<Morph> {
+    let targets = mesh
+        .blend_shapes
+        .iter()
+        .filter_map(|shape| {
+            let channel = channels.iter().position(|name| name == &shape.channel)?;
+            Some(MorphTarget {
+                channel,
+                points: shape.point_indices.clone(),
+                offsets: shape.offsets.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return None;
+    }
+    let base = mesh.positions.clone();
+    let normals = mesh
+        .normals
+        .clone()
+        .unwrap_or_else(|| vec![[0.0, 0.0, 1.0]; base.len()]);
+    Some(Morph {
+        skeleton,
+        targets,
+        morphed: base.clone(),
+        base,
+        indices: mesh.indices.clone(),
+        normals,
+        stride,
+        applied: Vec::new(),
+    })
 }
 
 /// Pack one mesh's vertices into the layout `tier` expects: position, normal,
@@ -988,7 +1197,7 @@ fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_usd::{ClipDef, SkeletonDef, SkinDef, Truncation};
+    use agent_usd::{ClipDef, ClipJointMap, Keys, SkeletonDef, SkinDef, Truncation};
     use glam::Vec3;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
@@ -1051,6 +1260,7 @@ mod tests {
                 truncated: None::<Truncation>,
             },
             material: None,
+            blend_shapes: Vec::new(),
         }
     }
 
@@ -1075,6 +1285,7 @@ mod tests {
         );
         let evaluation = Evaluation {
             skeletons: vec![scene.evaluate(0, 0.0)],
+            weights: vec![Vec::new()],
             time: 0.0,
             diagnostics: Vec::new(),
         };
@@ -1443,12 +1654,185 @@ mod tests {
 
         let evaluation = Evaluation {
             skeletons: vec![scene.evaluate(0, 0.0)],
+            weights: vec![Vec::new()],
             time: 0.0,
             diagnostics: Vec::new(),
         };
         renderer
             .update_pose(&evaluation, Mat4::IDENTITY, &mut resources)
             .unwrap();
+    }
+
+    /// A scene of one quad whose blend shape lifts two of its four points, and
+    /// a clip with one channel that goes from 0 at time 0 to 1 at time 1.
+    fn faced_scene() -> (CharacterScene, [f32; 3]) {
+        let mut mesh = quad("/Quad", 2);
+        mesh.blend_shapes = vec![agent_usd::BlendShapeDef {
+            channel: "face:lift".to_owned(),
+            point_indices: vec![0, 1],
+            offsets: vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        }];
+        let mut scene = scene_with(vec![skeleton("/Skeleton")], vec![mesh]);
+        scene.clips.push(ClipDef {
+            path: "/Skeleton/Anim".into(),
+            joints: Vec::new(),
+            tracks: Vec::new(),
+            channels: vec!["face:lift".to_owned()],
+            channel_weights: vec![Keys {
+                times: vec![0.0, 1.0],
+                values: vec![0.0, 1.0],
+            }],
+            stage_range: None,
+        });
+        scene.clip_maps[0] = Some(ClipJointMap {
+            clip: 0,
+            joints: vec![None; 2],
+        });
+        (scene, [0.0, 0.0, 0.0])
+    }
+
+    /// The positions of a drawn mesh's vertices, read back out of its vertex
+    /// buffer — what the morph wrote.
+    fn positions_of(
+        resources: &Resources,
+        renderer: &SkinRenderer,
+        source: usize,
+        vertices: usize,
+    ) -> Vec<[f32; 3]> {
+        let slot = renderer
+            .meshes
+            .iter()
+            .find(|slot| slot.source == source)
+            .expect("the mesh is drawn");
+        let stride = 24 + 32 * (TIERS[slot.tier] / 4) as usize;
+        let bytes = &resources
+            .buffers()
+            .find(|(id, _)| *id == slot.vertex_buffer)
+            .expect("the mesh's vertex buffer")
+            .1
+            .bytes;
+        (0..vertices)
+            .map(|vertex| {
+                let at = vertex * stride;
+                let read = |offset: usize| {
+                    f32::from_le_bytes(bytes[at + offset..at + offset + 4].try_into().unwrap())
+                };
+                [read(0), read(4), read(8)]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_weight_moves_the_points_its_shape_names_and_nothing_else() {
+        let (scene, _) = faced_scene();
+        let mut resources = Resources::default();
+        let mut renderer = SkinRenderer::new();
+        renderer.sync(&scene, (64, 64), &mut resources).unwrap();
+        let before = positions_of(&resources, &renderer, 0, 4);
+        assert_eq!(before[0], [0.0, 0.0, 0.0]);
+
+        let evaluation = |time: f64| Evaluation {
+            skeletons: vec![scene.evaluate(0, time)],
+            weights: vec![scene.channel_weights(0, time)],
+            time,
+            diagnostics: Vec::new(),
+        };
+        renderer
+            .update_pose(&evaluation(0.5), Mat4::IDENTITY, &mut resources)
+            .unwrap();
+        let half = positions_of(&resources, &renderer, 0, 4);
+        // The two points the shape names rose by half the shape's offset...
+        assert_eq!(half[0], [0.0, 0.0, 0.5]);
+        assert_eq!(half[1], [1.0, 0.0, 0.5]);
+        // ...and the two it does not name are where they were.
+        assert_eq!(half[2], [1.0, 1.0, 0.0]);
+        assert_eq!(half[3], [0.0, 1.0, 0.0]);
+
+        // The same weights on the next frame rewrite nothing.
+        let revision = |resources: &Resources| {
+            resources
+                .buffers()
+                .find(|(id, _)| *id == vertex_buffer_id(0))
+                .unwrap()
+                .1
+                .revision
+        };
+        let seen = revision(&resources);
+        renderer
+            .update_pose(&evaluation(0.5), Mat4::IDENTITY, &mut resources)
+            .unwrap();
+        assert_eq!(revision(&resources), seen, "the same weights, no write");
+
+        // Weight 0 puts the points back.
+        renderer
+            .update_pose(&evaluation(0.0), Mat4::IDENTITY, &mut resources)
+            .unwrap();
+        assert_eq!(positions_of(&resources, &renderer, 0, 4), before);
+    }
+
+    #[test]
+    fn the_human_female_face_moves_and_a_mesh_without_shapes_does_not() {
+        let character = open("HumanFemale.walk.usdc");
+        let mut resources = Resources::default();
+        let mut renderer = SkinRenderer::new();
+        renderer
+            .sync(character.scene(), (64, 64), &mut resources)
+            .unwrap();
+
+        // The body mesh carries the face; some other mesh carries no shape at
+        // all, and must not be rewritten whatever the weights say.
+        let plain = character
+            .scene()
+            .meshes
+            .iter()
+            .position(|mesh| mesh.blend_shapes.is_empty())
+            .expect("a mesh without blend shapes");
+        let plain_before = positions_of(&resources, &renderer, plain, character.scene().meshes[plain].positions.len());
+        let body = character
+            .scene()
+            .meshes
+            .iter()
+            .position(|mesh| mesh.path.ends_with("/Body_sbdv"))
+            .expect("the body mesh");
+        let body_before = positions_of(&resources, &renderer, body, character.scene().meshes[body].positions.len());
+
+        let mut weights = character.scene().channel_weights(0, 0.0);
+        let jaw = character.scene().clips[0]
+            .channel_index("HumanFemale:Anim:Face:Mouth:JawDrop")
+            .expect("the jaw channel");
+        weights[jaw] = 1.0;
+        let evaluation = Evaluation {
+            skeletons: vec![character.scene().evaluate(0, 0.0)],
+            weights: vec![weights],
+            time: 0.0,
+            diagnostics: Vec::new(),
+        };
+        renderer
+            .update_pose(&evaluation, Mat4::IDENTITY, &mut resources)
+            .unwrap();
+
+        let body_after = positions_of(&resources, &renderer, body, character.scene().meshes[body].positions.len());
+        let moved = body_before
+            .iter()
+            .zip(&body_after)
+            .filter(|(before, after)| {
+                before
+                    .iter()
+                    .zip(after.iter())
+                    .any(|(left, right)| (left - right).abs() > 1.0e-6)
+            })
+            .count();
+        assert!(moved > 0, "the jaw weight moves the body mesh");
+        assert!(
+            moved < body_before.len(),
+            "and not every point of it: {moved} of {}",
+            body_before.len()
+        );
+        assert_eq!(
+            positions_of(&resources, &renderer, plain, character.scene().meshes[plain].positions.len()),
+            plain_before,
+            "a mesh with no blend shapes is never morphed"
+        );
     }
 
     #[test]
@@ -1506,6 +1890,7 @@ mod tests {
             }
             let evaluation = Evaluation {
                 skeletons: vec![scene.evaluate(0, 0.0)],
+                weights: vec![Vec::new()],
                 time: 0.0,
                 diagnostics: Vec::new(),
             };
@@ -1701,6 +2086,7 @@ mod tests {
             let evaluation = character.scene().evaluate(0, time);
             let evaluation = Evaluation {
                 skeletons: vec![evaluation],
+                weights: vec![character.scene().channel_weights(0, time)],
                 time,
                 diagnostics: Vec::new(),
             };

@@ -394,23 +394,73 @@ fn human_female_geom_bind_transform_is_read_from_the_primvar() {
 fn human_female_reports_every_lossy_bit() {
     let scene = human_female();
 
-    // The body mesh points at 342 blend shapes; they are not applied.
-    let blend_shapes = scene
-        .diagnostics
+    // The clip speaks 536 blend shape channels and weights them once, at 101:
+    // the expression the asset rests in, not zeros.
+    let clip = &scene.clips[0];
+    assert_eq!(clip.channels.len(), 536);
+    assert_eq!(clip.channel_weights.len(), 536);
+    assert!(
+        clip.channels
+            .iter()
+            .any(|channel| channel == "HumanFemale:Anim:Face:Mouth:JawDrop"),
+        "the channels are the face rig's own names"
+    );
+    assert_eq!(clip.channel_weights[0].times, vec![101.0]);
+    let resting = (0..clip.channels.len())
+        .filter(|channel| clip.rest_weight(*channel) != 0.0)
+        .count();
+    assert_eq!(resting, 59, "59 channels carry a rest weight");
+
+    // 28 meshes point at blend shape targets; the body's are 342 of them.
+    let meshes = scene
+        .meshes
         .iter()
-        .filter_map(|diagnostic| match diagnostic {
-            Diagnostic::BlendShapesIgnored { path, count } => Some((path, *count)),
-            _ => None,
-        })
-        .collect::<Vec<(&String, usize)>>();
-    assert!(!blend_shapes.is_empty(), "blend shapes are reported");
-    let body = blend_shapes
+        .filter(|mesh| !mesh.blend_shapes.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(meshes.len(), 28, "the body and 27 face meshes");
+    let body = meshes
         .iter()
-        .find(|(path, _)| path.ends_with("/Body_sbdv"))
-        .expect("the body mesh is reported");
-    assert_eq!(body.1, 342, "342 blend shapes on the body mesh");
-    let total: usize = blend_shapes.iter().map(|(_, count)| count).sum();
-    assert!(total >= 342, "{total}");
+        .find(|mesh| mesh.path.ends_with("/Body_sbdv"))
+        .expect("the body mesh carries blend shapes");
+    assert_eq!(body.blend_shapes.len(), 342, "342 targets on the body mesh");
+    let total: usize = scene
+        .meshes
+        .iter()
+        .map(|mesh| mesh.blend_shapes.len())
+        .sum();
+    assert_eq!(total, 1229, "1229 targets over the 28 meshes");
+    let offsets: usize = scene
+        .meshes
+        .iter()
+        .flat_map(|mesh| mesh.blend_shapes.iter())
+        .map(|shape| shape.offsets.len())
+        .sum();
+    assert_eq!(offsets, 515_298, "515298 point displacements");
+
+    // Each target names a channel the clip has — by name, since a mesh's
+    // list is one order and the clip's is another — and its two arrays line
+    // up, moving only points the mesh has.
+    for mesh in &scene.meshes {
+        for shape in &mesh.blend_shapes {
+            assert!(
+                clip.channel_index(&shape.channel).is_some(),
+                "{} names {} which the clip does not have",
+                mesh.path,
+                shape.channel
+            );
+            assert_eq!(shape.point_indices.len(), shape.offsets.len());
+            assert!(shape
+                .point_indices
+                .iter()
+                .all(|index| (*index as usize) < mesh.positions.len()));
+        }
+    }
+    let body_first = body.blend_shapes[0].channel.clone();
+    assert_ne!(
+        clip.channel_index(&body_first),
+        Some(0),
+        "the body's first channel is not the clip's first"
+    );
 
     // The asset authors no normals at all, so every mesh had them computed.
     let computed = scene

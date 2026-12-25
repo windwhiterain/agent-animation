@@ -15,9 +15,15 @@ pub struct BakeReport {
     /// How many joint keys were authored: one component of one joint at one
     /// time is one key.
     pub keys: usize,
+    /// How many blend shape channel keys were authored: one channel's weight
+    /// at one time is one key.
+    pub channel_keys: usize,
     /// Joints the animation keys but the clip does not list, and so could not
     /// be written.
     pub skipped: Vec<String>,
+    /// Blend shape channels the animation keys but the clip does not speak,
+    /// and so could not be written.
+    pub skipped_channels: Vec<String>,
 }
 
 /// Author every key the animation holds into the clip `skeleton` is bound to.
@@ -55,6 +61,8 @@ pub fn bake(
         .unwrap_or_default();
 
     let mut report = BakeReport::default();
+    // A time keyed by both a joint and a channel is one time.
+    let mut times: Vec<f64> = Vec::new();
     for time in animation.key_times() {
         let mut updates = BTreeMap::new();
         let mut keyed = Vec::new();
@@ -114,12 +122,59 @@ pub fn bake(
             authored = true;
         }
         if authored {
-            report.times += 1;
+            note_time(&mut times, time);
         }
     }
+    // Blend shape weights. A clip stores every channel's weight in one array,
+    // so a key at a time is the whole array: each time some channel is keyed
+    // there is one write, with those channels at the values the animation has.
+    // A channel the target clip does not speak cannot be keyed; it is
+    // reported, not written.
+    let clip_channels: Vec<String> = scene
+        .clip_maps
+        .get(skeleton)
+        .and_then(|map| map.as_ref())
+        .and_then(|map| scene.clips.get(map.clip))
+        .map(|clip| clip.channels.clone())
+        .unwrap_or_default();
+    for time in animation.key_times() {
+        let mut updates = BTreeMap::new();
+        for (channel, keys) in animation.channel_tracks().iter().enumerate() {
+            if !keys
+                .times
+                .iter()
+                .any(|sample| (*sample - time).abs() <= 1.0e-9)
+            {
+                continue;
+            }
+            let name = rig.channel_name(channel);
+            if !clip_channels.iter().any(|channel| channel == name) {
+                report.skipped_channels.push(name.to_owned());
+                continue;
+            }
+            updates.insert(name.to_owned(), animation.channel(channel, time));
+        }
+        if updates.is_empty() {
+            continue;
+        }
+        report.channel_keys += updates.len();
+        scene.set_channel_weights(stage, skeleton, time, &updates)?;
+        note_time(&mut times, time);
+    }
+    report.times = times.len();
     report.skipped.sort();
     report.skipped.dedup();
+    report.skipped_channels.sort();
+    report.skipped_channels.dedup();
     Ok(report)
+}
+
+/// Add a time to a list of distinct keyed times: the same time keyed by a
+/// joint and by a channel is one time.
+fn note_time(times: &mut Vec<f64>, time: f64) {
+    if !times.iter().any(|seen| (*seen - time).abs() <= 1.0e-9) {
+        times.push(time);
+    }
 }
 
 /// Whether a joint's keyed components include one of the components a write

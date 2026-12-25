@@ -19,6 +19,21 @@
       "title": "Backflip landing",
       "prompt": "Perform a backflip and land in a controlled three-point squat, then stand back up.",
       "asset": "examples/HumanFemale.walk.usdc"
+    },
+    {
+      "id": "face-hello",
+      "title": "Face: blink, smile, speak",
+      "prompt": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
+      "asset": "examples/HumanFemale.walk.usdc",
+      "render": {
+        "command": [
+          "cargo", "run", "--release", "--quiet", "--manifest-path", "{workspace}/Cargo.toml",
+          "-p", "agent-animation-host", "--example", "clip_video", "--",
+          "{asset}", "--out", "{video}",
+          "--width", "720", "--height", "720",
+          "--eye", "0.6,-50,117", "--target", "0.6,0,115.5"
+        ]
+      }
     }
   ],
   "render": {
@@ -45,7 +60,8 @@
         "DESIGN.md",
         "README.md",
         "docs/animation-graph.md",
-        "docs/agent-editing.md"
+        "docs/agent-editing.md",
+        "docs/facial-animation.md"
       ]
     }
   }

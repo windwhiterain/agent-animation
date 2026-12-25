@@ -59,9 +59,15 @@ fn measures(arguments: &Arguments) -> Result<Vec<Measure>, Box<dyn std::error::E
             c: c.to_owned(),
         });
     }
+    for value in arguments.values("--channel") {
+        measures.push(Measure::Weight {
+            channel: value.to_owned(),
+        });
+    }
     if measures.is_empty() {
         return Err(
-            "measure wants at least one of --distance, --height, --between, --angle".into(),
+            "measure wants at least one of --distance, --height, --between, --angle, --channel"
+                .into(),
         );
     }
     Ok(measures)
@@ -114,6 +120,9 @@ fn label(measure: &Measure) -> String {
         Measure::Height { joint, ground } => format!("{joint} above {ground:.2}"),
         Measure::Between { a, b } => format!("{a} to {b}"),
         Measure::Angle { a, b, c } => format!("{a}-{b}-{c}"),
+        // A channel's name is the asset's own path for it; the columns widen
+        // to hold it rather than cutting the name into something ambiguous.
+        Measure::Weight { channel } => format!("{channel} weight"),
     }
 }
 

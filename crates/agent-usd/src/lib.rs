@@ -32,8 +32,7 @@ mod author;
 pub mod camera;
 mod diagnostics;
 mod evaluate;
-mod import;
-mod math;
+mod import;mod math;
 pub mod spline;
 mod weights;
 
@@ -287,7 +286,8 @@ pub struct JointTrack {
     pub scales: Keys<[f64; 3]>,
 }
 
-/// A `SkelAnimation`: joint order and, per joint, the three components' keys.
+/// A `SkelAnimation`: joint order and, per joint, the three components' keys,
+/// and the blend shape channels the clip's weights are for.
 #[derive(Clone, Debug)]
 pub struct ClipDef {
     /// Prim path of the `SkelAnimation`.
@@ -296,6 +296,11 @@ pub struct ClipDef {
     pub joints: Vec<String>,
     /// Keys per joint, parallel to `joints`.
     pub tracks: Vec<JointTrack>,
+    /// The blend shape channels by name, in the order `channel_weights` lists
+    /// them: the animation's own list, which is what a weight is indexed by.
+    pub channels: Vec<String>,
+    /// One weight track per channel, parallel to `channels`.
+    pub channel_weights: Vec<Keys<f32>>,
     /// The stage's authored `startTimeCode` / `endTimeCode`, when it names
     /// both: what the file says its animation plays. A clip may carry keys
     /// outside it — this asset does (`0` and then `101..129`), the stray first
@@ -309,8 +314,25 @@ impl ClipDef {
         self.tracks.get(joint)
     }
 
-    /// Every time any component of any joint is keyed at, ascending and
-    /// without repeats: the grid the clip's keys fall on.
+    /// A channel's index in this clip's channel list: what a weight, and a
+    /// mesh's blend shape target, is resolved to. By name, never by position:
+    /// a mesh lists only the channels its own targets are for, in its own
+    /// order.
+    pub fn channel_index(&self, name: &str) -> Option<usize> {
+        self.channels.iter().position(|channel| channel == name)
+    }
+
+    /// The weight a channel holds at its first key: the expression the asset's
+    /// rest sample carries, which a channel nobody keys keeps. Zero for a
+    /// channel the clip does not key at all.
+    pub fn rest_weight(&self, channel: usize) -> f32 {
+        self.channel_weights
+            .get(channel)
+            .and_then(|keys| keys.values.first().copied())
+            .unwrap_or(0.0)
+    }
+    /// Every time any component of any joint, or any channel weight, is keyed
+    /// at: ascending and without repeats, the grid the clip's keys fall on.
     pub fn sample_times(&self) -> Vec<f64> {
         let mut times = Vec::new();
         for track in &self.tracks {
@@ -318,11 +340,13 @@ impl ClipDef {
             times.extend_from_slice(&track.rotations.times);
             times.extend_from_slice(&track.scales.times);
         }
+        for weights in &self.channel_weights {
+            times.extend_from_slice(&weights.times);
+        }
         times.sort_by(f64::total_cmp);
         times.dedup();
         times
     }
-
     /// The stretch of the clip that plays: the stage's own time-code range
     /// where it names one, cut down to the keys it actually has, and the
     /// keys' full range where the stage names none.
@@ -347,9 +371,16 @@ impl ClipDef {
         }
     }
 
-    /// The first and last time the clip is keyed at, if any component is.
+    /// The first and last time the clip is keyed at, if any component is: a
+    /// joint component or a channel weight.
     pub fn time_range(&self) -> Option<(f64, f64)> {
         let mut range: Option<(f64, f64)> = None;
+        let mut see = |time: f64| {
+            range = Some(match range {
+                Some((first, last)) => (first.min(time), last.max(time)),
+                None => (time, time),
+            });
+        };
         for track in &self.tracks {
             for times in [
                 &track.translations.times,
@@ -357,16 +388,17 @@ impl ClipDef {
                 &track.scales.times,
             ] {
                 for time in times {
-                    range = Some(match range {
-                        Some((first, last)) => (first.min(*time), last.max(*time)),
-                        None => (*time, *time),
-                    });
+                    see(*time);
                 }
             }
         }
+        for weights in &self.channel_weights {
+            for time in &weights.times {
+                see(*time);
+            }
+        }
         range
-    }
-}
+    }}
 /// How a mesh's joint influences are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interpolation {
@@ -433,6 +465,25 @@ pub struct MaterialHint {
     pub display_color: Option<[f32; 3]>,
 }
 
+/// One blend shape target: how far one channel moves the points it moves.
+///
+/// The store is sparse the way USD's is: `offsets[i]` is what
+/// `point_indices[i]` is displaced by, and a point no index names is not moved
+/// by this shape at all. The offsets are in the mesh's own point space — the
+/// space [`MeshDef::positions`] is in, before `geom_bind` lifts them to the
+/// skeleton.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendShapeDef {
+    /// The channel this target is driven by, named as the mesh's own
+    /// `skel:blendShapes` names it; a weight finds its channel through
+    /// [`ClipDef::channel_index`], by name and never by position.
+    pub channel: String,
+    /// The points the target moves.
+    pub point_indices: Vec<u32>,
+    /// One displacement per entry of `point_indices`.
+    pub offsets: Vec<[f32; 3]>,
+}
+
 /// One triangulated, skinned mesh.
 #[derive(Clone, Debug)]
 pub struct MeshDef {
@@ -449,8 +500,10 @@ pub struct MeshDef {
     pub indices: Vec<u32>,
     pub skin: SkinDef,
     pub material: Option<MaterialHint>,
+    /// The mesh's blend shape targets: one per channel the mesh's
+    /// `skel:blendShapes` names, in that order. Empty for a mesh without any.
+    pub blend_shapes: Vec<BlendShapeDef>,
 }
-
 /// Which clip a skeleton evaluates from, and how their joint orders line up.
 #[derive(Clone, Debug)]
 pub struct ClipJointMap {
@@ -545,6 +598,14 @@ impl CharacterScene {
         evaluate::evaluate_with(self, skeleton, time, remap)
     }
 
+    /// The blend shape weights of the clip `skeleton` is bound to, at `time`,
+    /// in the clip's own channel order: what a renderer applies to the meshes,
+    /// each channel on the linear track through its keys. Empty for a skeleton
+    /// whose clip has no channels.
+    pub fn channel_weights(&self, skeleton: usize, time: f64) -> Vec<f32> {
+        evaluate::channel_weights(self, skeleton, time)
+    }
+
     /// The world transform of one joint at `time`: the chain from the
     /// skeleton's root down to that joint, lifted by the skeleton's own world
     /// transform.
@@ -601,9 +662,26 @@ impl CharacterScene {
     ) -> Result<LayerId, ImportError> {
         author::set_key_components(self, stage.inner(), skeleton, time, updates, components)
     }
+    /// Author blend shape weights at `time` as keys, in the layer that owns
+    /// the skeleton's clip, and keep the in-memory weights in step.
+    ///
+    /// A weight is not a component of a joint: a clip stores every channel's
+    /// weight in one array, so a key at a time writes that whole array — the
+    /// channels `updates` names at the values it gives, every other channel as
+    /// the clip already holds it at `time`. Each name is a channel of the
+    /// clip's own list; a name the clip does not have is an error.
+    pub fn set_channel_weights(
+        &mut self,
+        stage: &Stage,
+        skeleton: usize,
+        time: f64,
+        updates: &BTreeMap<String, f32>,
+    ) -> Result<LayerId, ImportError> {
+        author::set_channel_weights(self, stage.inner(), skeleton, time, updates)
+    }
+
     /// Save every layer [`set_key`](Self::set_key) touched.
-    pub fn save(&mut self, stage: &Stage) -> Result<(), ImportError> {
-        author::save(self, stage.inner())
+    pub fn save(&mut self, stage: &Stage) -> Result<(), ImportError> {        author::save(self, stage.inner())
     }
 
     /// Whether any authored key has not been saved yet.

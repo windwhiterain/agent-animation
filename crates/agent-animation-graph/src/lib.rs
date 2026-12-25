@@ -53,14 +53,15 @@ pub use config::{
 pub use controllers::{Controllers, world_basis, world_position};
 pub use delta::{Delta, JointDelta};
 pub use describe::{
-    ClipDescription, Description, JointDescription, SkeletonDescription, describe,
+    BlendShapeDescription, ChannelDescription, ClipDescription, Description, JointDescription,
+    SkeletonDescription, describe,
 };
 pub use graph::{Flow, Graph, Layer, Stack, Window};
 pub use measure::{Measure, Measurement, ground, measure};
 pub use node::{GraphError, Input, Node, Output};
 pub use nodes::{
-    Aim, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint, IkGeneral, IkLimit,
-    IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
+    Aim, Blendshape, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint,
+    IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
 };
 pub use residual::{Residual, ResidualKind};
 pub use rig::{Rig, animated_skeleton};

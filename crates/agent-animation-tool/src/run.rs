@@ -40,6 +40,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
                         .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3),
                     "keys": layer.delta.key_count(),
                     "joints": layer.delta.joints().map(|(joint, _)| rig.name(joint)).collect::<Vec<_>>(),
+                    "channels": layer.delta.channels().map(|(channel, _)| rig.channel_name(channel)).collect::<Vec<_>>(),
                     "controllers": layer.controllers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
                     "moved": summary.moved.map(|extreme| json_extreme(rig, extreme)),
                     "turned": summary.turned.map(|extreme| json_extreme(rig, extreme)),
@@ -74,7 +75,9 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             serde_json::json!({
                 "times": report.times,
                 "keys": report.keys,
+                "channel_keys": report.channel_keys,
                 "skipped": report.skipped,
+                "skipped_channels": report.skipped_channels,
             })
         });
         say!(
@@ -106,6 +109,11 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .joints()
             .map(|(joint, _)| layer_rig.name(joint))
             .collect::<Vec<_>>();
+        let channels = layer
+            .delta
+            .channels()
+            .map(|(channel, _)| layer_rig.channel_name(channel))
+            .collect::<Vec<_>>();
         let handles = layer
             .controllers
             .iter()
@@ -117,10 +125,15 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             .get(summary.index)
             .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3);
         say!(
-            "  {index:>2} {kind:<9} {id:<10} {ms:>7.1} ms {keys:>6} keys  {joints}{handles}{motion}",
+            "  {index:>2} {kind:<9} {id:<10} {ms:>7.1} ms {keys:>6} keys  {joints}{channels}{handles}{motion}",
             kind = summary.kind,
             keys = layer.delta.key_count(),
             joints = joints.join(", "),
+            channels = if channels.is_empty() {
+                String::new()
+            } else {
+                format!("  channel {}", channels.join(", "))
+            },
             handles = if handles.is_empty() {
                 String::new()
             } else {
@@ -154,11 +167,14 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(report) = bake_report {
         let target = arguments.value("--out").unwrap_or("");
         say!(
-            "baked {} keys at {} times into {target}; the stage plays {range:?}",
-            report.keys, report.times
+            "baked {} joint keys and {} channel keys at {} times into {target}; the stage plays {range:?}",
+            report.keys, report.channel_keys, report.times
         );
         for joint in &report.skipped {
             say!("  the clip does not list {joint}, so its keys were not written");
+        }
+        for channel in &report.skipped_channels {
+            say!("  the clip does not speak {channel}, so its weights were not written");
         }
     }
     Ok(())

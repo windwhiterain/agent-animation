@@ -43,8 +43,33 @@ pub enum Diagnostic {
     /// The mesh authored no `normals` (or a wrong-sized array), so normals were
     /// computed from the triangles.
     NormalsComputed { path: String },
-    /// The mesh points at blend shapes, which this importer does not apply.
-    BlendShapesIgnored { path: String, count: usize },
+    /// The mesh's `skel:blendShapes` and `skel:blendShapeTargets` disagree in
+    /// length, so none of its blend shapes could be named; they were left out.
+    BlendShapeNamesMismatch {
+        mesh: String,
+        names: usize,
+        targets: usize,
+    },
+    /// One blend shape target could not be read and was left out.
+    BlendShapeSkipped {
+        mesh: String,
+        channel: String,
+        reason: String,
+    },
+    /// The mesh names a blend shape channel its clip has no weight for.
+    BlendShapeChannelUnknown { mesh: String, channel: String },
+    /// Blend shape targets carry in-between shapes, which are not applied.
+    BlendShapeInbetweens { path: String, count: usize },
+    /// Blend shape targets author no `normalOffsets`, so a morphed normal is
+    /// not known and the mesh's own normals are what there is.
+    BlendShapeNormalsMissing { path: String, count: usize },
+    /// A clip's `blendShapeWeights` does not have one weight per channel; the
+    /// channels past the end read as zero.
+    ClipChannelWeights {
+        path: String,
+        authored: usize,
+        channels: usize,
+    },
     /// `skel:joints` reordered or subset the skeleton's joints; indices were
     /// remapped to skeleton-global ones.
     JointSubsetRemapped { mesh: String, subset: usize },
@@ -109,9 +134,42 @@ impl fmt::Display for Diagnostic {
             Self::NormalsComputed { path } => {
                 write!(formatter, "mesh {path} normals were computed")
             }
-            Self::BlendShapesIgnored { path, count } => write!(
+            Self::BlendShapeNamesMismatch {
+                mesh,
+                names,
+                targets,
+            } => write!(
                 formatter,
-                "mesh {path} points at {count} blend shapes, which are ignored"
+                "mesh {mesh} names {names} blend shape channels for {targets} targets; \
+                 none of them was read"
+            ),
+            Self::BlendShapeSkipped {
+                mesh,
+                channel,
+                reason,
+            } => write!(
+                formatter,
+                "mesh {mesh} blend shape {channel} skipped: {reason}"
+            ),
+            Self::BlendShapeChannelUnknown { mesh, channel } => write!(
+                formatter,
+                "mesh {mesh} names blend shape channel {channel}, which its clip does not have"
+            ),
+            Self::BlendShapeInbetweens { path, count } => write!(
+                formatter,
+                "mesh {path} has {count} blend shapes with in-betweens, which are not applied"
+            ),
+            Self::BlendShapeNormalsMissing { path, count } => write!(
+                formatter,
+                "mesh {path} has {count} blend shapes with no normalOffsets; its own normals are used"
+            ),
+            Self::ClipChannelWeights {
+                path,
+                authored,
+                channels,
+            } => write!(
+                formatter,
+                "clip {path}: blendShapeWeights has {authored} values for {channels} channels"
             ),
             Self::JointSubsetRemapped { mesh, subset } => write!(
                 formatter,
@@ -156,6 +214,10 @@ pub enum ImportError {
     Influences(String),
     #[error("clip has no joint {0}")]
     UnknownJoint(String),
+    #[error("clip has no blend shape channel {0}")]
+    UnknownChannel(String),
+    #[error("{0} is not a finite blend shape weight")]
+    Weight(f32),
     #[error("clip {path} cannot be keyed: {reason}")]
     Clip { path: String, reason: String },
     #[error("{0} is not a usable time code")]

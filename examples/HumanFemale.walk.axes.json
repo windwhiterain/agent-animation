@@ -5,5 +5,265 @@
     "Hips/Torso/Chest/UpChest/Neck/Head": { "bone": "parent" },
     "Hips/Torso/Chest/UpChest/LShldr/LArm/LElbow": { "bone": "parent" },
     "Hips/Torso/Chest/UpChest/RShldr/RArm/RElbow": { "bone": "parent" }
+  },
+  "face": {
+    "aliases": {
+      "browDownLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LBrow:InnUD", "scale": -0.35 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LBrow:MidUD", "scale": -0.35 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LBrow:OutUD", "scale": -0.35 }
+      ],
+      "browDownRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:RBrow:InnUD", "scale": -0.35 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:RBrow:MidUD", "scale": -0.35 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:RBrow:OutUD", "scale": -0.35 }
+      ],
+      "browInnerUp": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LBrow:InnUD", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:RBrow:InnUD", "scale": 0.5 }
+      ],
+      "browOuterUpLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LBrow:OutUD", "scale": 0.55 }
+      ],
+      "browOuterUpRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:RBrow:OutUD", "scale": 0.55 }
+      ],
+      "cheekPuff": [
+        { "channel": "HumanFemale:Anim:Face:Cheeks:LCheek:Puff", "scale": 0.8 },
+        { "channel": "HumanFemale:Anim:Face:Cheeks:RCheek:Puff", "scale": 0.8 }
+      ],
+      "cheekSquintLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintIn", "scale": 1.5 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintMid", "scale": 1.5 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintOut", "scale": 1.5 }
+      ],
+      "cheekSquintRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintIn", "scale": 1.5 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintMid", "scale": 1.5 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintOut", "scale": 1.5 }
+      ],
+      "eyeBlinkLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidInnUD", "base": 1.05, "scale": -1.3 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidMidUD", "base": 0.895, "scale": -1.145 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidOutUD", "base": 0.61, "scale": -0.86 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidInnUD", "base": -0.7214, "scale": 0.9714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidMidUD", "base": -0.7214, "scale": 0.9714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidOutUD", "base": -0.4643, "scale": 0.7143 }
+      ],
+      "eyeBlinkRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidInnUD", "base": 1.05, "scale": -1.3 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidMidUD", "base": 0.895, "scale": -1.145 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidOutUD", "base": 0.61, "scale": -0.86 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidInnUD", "base": -0.7214, "scale": 0.9714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidMidUD", "base": -0.7214, "scale": 0.9714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidOutUD", "base": -0.4643, "scale": 0.7143 }
+      ],
+      "eyeLookDownLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:UD", "base": 0.0445, "scale": -1.0445 }
+      ],
+      "eyeLookDownRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:UD", "base": 0.0445, "scale": -1.0445 }
+      ],
+      "eyeLookInLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:LR", "scale": -1.0 }
+      ],
+      "eyeLookInRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:LR", "scale": 1.0 }
+      ],
+      "eyeLookOutLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:LR", "scale": 1.0 }
+      ],
+      "eyeLookOutRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:LR", "scale": -1.0 }
+      ],
+      "eyeLookUpLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:UD", "base": 0.0445, "scale": 0.9555 }
+      ],
+      "eyeLookUpRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:UD", "base": 0.0445, "scale": 0.9555 }
+      ],
+      "eyeSquintLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidInnUD", "base": 1.05, "scale": -0.45 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidMidUD", "base": 0.895, "scale": -0.295 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidOutUD", "base": 0.61, "scale": -0.01 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidInnUD", "base": -0.7214, "scale": 0.2714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidMidUD", "base": -0.7214, "scale": 0.2714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidOutUD", "base": -0.4643, "scale": 0.0143 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintIn", "scale": 1.0 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintMid", "scale": 1.0 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:SquintOut", "scale": 1.0 }
+      ],
+      "eyeSquintRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidInnUD", "base": 1.05, "scale": -0.45 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidMidUD", "base": 0.895, "scale": -0.295 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidOutUD", "base": 0.61, "scale": -0.01 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidInnUD", "base": -0.7214, "scale": 0.2714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidMidUD", "base": -0.7214, "scale": 0.2714 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidOutUD", "base": -0.4643, "scale": 0.0143 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintIn", "scale": 1.0 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintMid", "scale": 1.0 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:SquintOut", "scale": 1.0 }
+      ],
+      "eyeWideLeft": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidInnUD", "base": 1.05, "scale": 0.3 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidMidUD", "base": 0.895, "scale": 0.455 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:TLidOutUD", "base": 0.61, "scale": 0.74 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidInnUD", "base": -0.7214, "scale": -0.2786 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidMidUD", "base": -0.7214, "scale": -0.2786 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:LEye:Lids:BLidOutUD", "base": -0.4643, "scale": -0.5357 }
+      ],
+      "eyeWideRight": [
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidInnUD", "base": 1.05, "scale": 0.3 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidMidUD", "base": 0.895, "scale": 0.455 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:TLidOutUD", "base": 0.61, "scale": 0.74 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidInnUD", "base": -0.7214, "scale": -0.2786 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidMidUD", "base": -0.7214, "scale": -0.2786 },
+        { "channel": "HumanFemale:Anim:Face:Eyes:REye:Lids:BLidOutUD", "base": -0.4643, "scale": -0.5357 }
+      ],
+      "jawForward": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:JawJut", "scale": 0.8 }
+      ],
+      "jawLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:JawLR", "scale": 0.6 }
+      ],
+      "jawOpen": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:JawDrop", "scale": 1.0 }
+      ],
+      "jawRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:JawLR", "scale": -0.6 }
+      ],
+      "mouthClose": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LSquetch", "base": 0.0496, "scale": 0.5504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:MidSquetch", "base": 0.0496, "scale": 0.5504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RSquetch", "base": 0.0496, "scale": 0.5504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LSquetch", "base": 0.0496, "scale": 0.5504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidSquetch", "base": 0.0496, "scale": 0.5504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RSquetch", "base": 0.0496, "scale": 0.5504 }
+      ],
+      "mouthDimpleLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:LIn", "scale": 0.6 }
+      ],
+      "mouthDimpleRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:RIn", "scale": 0.6 }
+      ],
+      "mouthFrownLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:LMouthUD", "base": 0.135, "scale": -0.685 }
+      ],
+      "mouthFrownRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:RMouthUD", "base": 0.465, "scale": -1.015 }
+      ],
+      "mouthFunnel": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:MidPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:CenterPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:CenterPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:MouthFB", "scale": 0.35 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:LIn", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:RIn", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LPinch", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RPinch", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LPinch", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RPinch", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidUD", "scale": -0.25 }
+      ],
+      "mouthLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:MouthLR", "scale": 0.8 }
+      ],
+      "mouthLowerDownLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LUD", "scale": -0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidUD", "scale": -0.35 }
+      ],
+      "mouthLowerDownRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RUD", "scale": -0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidUD", "scale": -0.35 }
+      ],
+      "mouthPressLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LSquetch", "base": 0.0496, "scale": 0.4504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LSquetch", "base": 0.0496, "scale": 0.4504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:LIn", "scale": 0.3 }
+      ],
+      "mouthPressRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RSquetch", "base": 0.0496, "scale": 0.4504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RSquetch", "base": 0.0496, "scale": 0.4504 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:RIn", "scale": 0.3 }
+      ],
+      "mouthPucker": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:MidPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:CenterPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:CenterPull", "scale": 0.45 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LPinch", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RPinch", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LPinchLR", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RPinchLR", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LPinch", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RPinch", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LPinchLR", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RPinchLR", "scale": 0.6 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:MouthFB", "scale": 0.5 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:LIn", "scale": 0.7 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:RIn", "scale": 0.7 }
+      ],
+      "mouthRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:MouthLR", "scale": -0.8 }
+      ],
+      "mouthRollLower": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LThickIn", "scale": 0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidThickIn", "scale": 0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RThickIn", "scale": 0.8 }
+      ],
+      "mouthRollUpper": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LThickIn", "scale": 0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:MidThickIn", "scale": 0.8 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RThickIn", "scale": 0.8 }
+      ],
+      "mouthShrugLower": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:LUD", "scale": 0.55 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:MidUD", "scale": 0.55 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:LoLip:RUD", "scale": 0.55 }
+      ],
+      "mouthShrugUpper": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LUD", "scale": 0.55 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:MidUD", "scale": 0.55 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RUD", "scale": 0.55 }
+      ],
+      "mouthSmileLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:LMouthUD", "base": 0.135, "scale": 0.615 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:LSide", "base": 0.245, "scale": 0.355 }
+      ],
+      "mouthSmileRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:RMouthUD", "base": 0.465, "scale": 0.285 },
+        { "channel": "HumanFemale:Anim:Face:Mouth:RSide", "base": 0.35, "scale": 0.25 }
+      ],
+      "mouthStretchLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:LSide", "base": 0.245, "scale": 0.855 }
+      ],
+      "mouthStretchRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:RSide", "base": 0.35, "scale": 0.75 }
+      ],
+      "mouthUpperUpLeft": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:LUD", "scale": 0.7 }
+      ],
+      "mouthUpperUpRight": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Lips:UpLip:RUD", "scale": 0.7 }
+      ],
+      "noseSneerLeft": [
+        { "channel": "HumanFemale:Anim:Face:Nose:LSneer", "scale": 0.8 }
+      ],
+      "noseSneerRight": [
+        { "channel": "HumanFemale:Anim:Face:Nose:RSneer", "scale": 0.8 }
+      ],
+      "tongueOut": [
+        { "channel": "HumanFemale:Anim:Face:Mouth:Tongue:Extend", "scale": 0.05 }
+      ]
+    }
   }
 }

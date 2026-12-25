@@ -10,6 +10,26 @@ pub(crate) fn evaluate(scene: &CharacterScene, skeleton: usize, time: f64) -> Sk
     evaluate_with(scene, skeleton, time, &|_, time| ComponentTimes::same(time))
 }
 
+/// The blend shape weights of the clip `skeleton` is bound to, at `time`, in
+/// the clip's own channel order: what a renderer applies to the meshes, each
+/// channel on the linear track through its keys. Empty for a skeleton whose
+/// clip has no channels.
+pub(crate) fn channel_weights(scene: &CharacterScene, skeleton: usize, time: f64) -> Vec<f32> {
+    let time = if time.is_finite() { time } else { 0.0 };
+    let Some(clip) = scene
+        .clip_maps
+        .get(skeleton)
+        .and_then(|map| map.as_ref())
+        .and_then(|map| scene.clips.get(map.clip))
+    else {
+        return Vec::new();
+    };
+    clip.channel_weights
+        .iter()
+        .map(|keys| spline::weight(keys, time).unwrap_or(0.0))
+        .collect()
+}
+
 /// [`evaluate`] with every joint's components read at the times `remap` gives
 /// for that joint: `remap(joint, time)`. A remap that answers
 /// [`ComponentTimes::same`] for every joint is [`evaluate`], bit for bit.
@@ -249,6 +269,8 @@ mod tests {
             path: "/Anim".into(),
             joints: vec!["A/B".into()],
             tracks: vec![track(&[0.0, 10.0], &[rest, lifted])],
+            channels: Vec::new(),
+            channel_weights: Vec::new(),
             stage_range: None,
         });
 
@@ -289,6 +311,8 @@ mod tests {
             path: "/Anim".into(),
             joints: vec!["A/B".into()],
             tracks: vec![track(&[0.0, 1.0, 4.0], &keys)],
+            channels: Vec::new(),
+            channel_weights: Vec::new(),
             stage_range: None,
         });
         let track = &scene.clips[0].tracks[0];
@@ -365,6 +389,8 @@ mod tests {
             path: "/Anim".into(),
             joints: vec!["A/B".into()],
             tracks: vec![track(&[0.0, 2.0, 4.0], &keys)],
+            channels: Vec::new(),
+            channel_weights: Vec::new(),
             stage_range: None,
         });
         let track = &scene.clips[0].tracks[0];

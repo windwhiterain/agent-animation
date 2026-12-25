@@ -53,6 +53,8 @@ pub trait Node {
 pub enum GraphError {
     #[error("the rig has no joint {0}")]
     UnknownJoint(String),
+    #[error("the rig has no blend shape channel {0}")]
+    UnknownChannel(String),
     #[error("no node before this one handed on a controller named {0}")]
     MissingController(String),
     #[error("the controller {0} is not a position")]

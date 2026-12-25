@@ -22,6 +22,9 @@ pub enum Measure {
     /// The angle at `b` between the bones to `a` and to `c`, in degrees. A
     /// knee's flexion is 180° minus it.
     Angle { a: String, b: String, c: String },
+    /// A blend shape channel's weight: the number a `blendshape` node wrote,
+    /// or the one the clip's rest sample carries.
+    Weight { channel: String },
 }
 
 /// One measure's samples, and the least and greatest of them.
@@ -62,6 +65,11 @@ pub fn measure(
             b: joint(b)?,
             c: joint(c)?,
         },
+        Measure::Weight { channel: name } => Probe::Weight {
+            channel: rig
+                .channel(name)
+                .ok_or_else(|| GraphError::UnknownChannel(name.to_owned()))?,
+        },
     };
     let mut samples = Vec::with_capacity(times.len());
     for &time in times {
@@ -74,6 +82,7 @@ pub fn measure(
             Probe::Angle { a, b, c } => {
                 (at(*a) - at(*b)).angle_between(at(*c) - at(*b)).to_degrees()
             }
+            Probe::Weight { channel } => animation.channel(*channel, time),
         };
         samples.push((time, value));
     }
@@ -93,6 +102,7 @@ enum Probe {
     Height { joint: usize, ground: f32 },
     Between { a: usize, b: usize },
     Angle { a: usize, b: usize, c: usize },
+    Weight { channel: usize },
 }
 
 /// The lowest skinned point of a skeleton at `time`: the ground its feet are

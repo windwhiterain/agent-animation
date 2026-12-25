@@ -6,7 +6,8 @@ use crate::asset::Asset;
 pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let path = arguments.first().ok_or("describe wants an asset")?;
     let asset = Asset::open(path, arguments.value("--skeleton"))?;
-    let description = agent_animation_graph::describe(&asset.stage, &asset.scene, &asset.axes);
+    let description =
+        agent_animation_graph::describe(&asset.stage, &asset.scene, &asset.axes, &asset.face);
     if arguments.flag("--json") {
         say!("{}", serde_json::to_string_pretty(&description)?);
         return Ok(());
@@ -17,6 +18,30 @@ pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>>
         description.time_codes_per_second, description.time_range.0, description.time_range.1
     );
     say!("meshes: {}", description.meshes);
+    if !description.blend_shapes.is_empty() {
+        let offsets: usize = description
+            .blend_shapes
+            .iter()
+            .map(|mesh| mesh.offsets)
+            .sum();
+        say!(
+            "blend shapes: {} meshes, {} targets, {offsets} offsets",
+            description.blend_shapes.len(),
+            description.blend_shape_targets,
+        );
+    }
+    if !description.face_aliases.is_empty() {
+        let names = description
+            .face_aliases
+            .iter()
+            .map(|alias| alias.name.as_str())
+            .collect::<Vec<_>>();
+        say!(
+            "face aliases: {} ({}) (describe --json says what each drives)",
+            names.len(),
+            names.join(", ")
+        );
+    }
     for skeleton in &description.skeletons {
         say!(
             "skeleton {} (clip {})",
@@ -52,6 +77,18 @@ pub fn describe(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>>
             clip.key_times.len(),
             clip.playback_range
         );
+        if !clip.channels.is_empty() {
+            let resting = clip
+                .channels
+                .iter()
+                .filter(|channel| channel.rest != 0.0)
+                .count();
+            say!(
+                "  face: {} blend shape channels, {resting} carrying a rest weight \
+                 (describe --json lists every channel and its weight)",
+                clip.channels.len(),
+            );
+        }
     }
     for diagnostic in &description.diagnostics {
         say!("diagnostic: {diagnostic}");

@@ -9,9 +9,11 @@
 mod axes;
 pub mod camera;
 mod curve;
+pub mod face;
 mod time;
 
 pub use axes::{AxisRule, MainAxes};
+pub use face::{AliasTarget, FaceAliases};
 pub use curve::{
     Curve, CurveNode, JointCurves, KEY_SCHEMA, KeyMarkers, TIME_SCHEMA, TimeNode, TwistCurve,
     curve_node_of, joint_controllers, joint_of, node_point_id, time_node_of, time_point_id,
@@ -65,6 +67,10 @@ pub struct Evaluation {
     /// One entry per skeleton in the scene, parallel to
     /// [`CharacterScene::skeletons`].
     pub skeletons: Vec<SkeletonPose>,
+    /// One entry per skeleton in the scene, parallel to `skeletons`: the blend
+    /// shape weights of the clip that skeleton is bound to, in the clip's own
+    /// channel order. Empty for a skeleton whose clip speaks no channels.
+    pub weights: Vec<Vec<f32>>,
     pub time: f64,
     pub diagnostics: Vec<String>,
 }
@@ -507,8 +513,14 @@ impl Character {
                 _ => self.scene.evaluate(index, self.time),
             })
             .collect();
+        // A blend shape weight has no time curve of its own: it is read at the
+        // clip's time, on the linear track through its keys.
+        let weights = (0..self.scene.skeletons.len())
+            .map(|index| self.scene.channel_weights(index, self.time))
+            .collect();
         Evaluation {
             skeletons,
+            weights,
             time: self.time,
             diagnostics: self.diagnostics.clone(),
         }

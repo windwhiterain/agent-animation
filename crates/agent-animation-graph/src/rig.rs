@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use agent_animation::{MainAxes, joint_controllers};
+use agent_animation::{FaceAliases, MainAxes, joint_controllers};
 use agent_editor::Controller;
 use agent_usd::{CharacterScene, JointPose, SkeletonDef};
 use glam::{Mat4, Vec3};
@@ -16,11 +16,14 @@ pub fn animated_skeleton(scene: &CharacterScene) -> Option<usize> {
         .position(|skeleton| skeleton.clip.is_some())
 }
 
-/// A skeleton and the axis rules that say which way each joint's stick points.
+/// A skeleton, the axis rules that say which way each joint's stick points,
+/// and the blend shape channels its clip speaks.
 #[derive(Clone, Debug)]
 pub struct Rig {
     skeleton: SkeletonDef,
     axes: MainAxes,
+    face: FaceAliases,
+    channels: Vec<String>,
     paths: HashMap<String, usize>,
     short: HashMap<String, usize>,
 }
@@ -40,9 +43,25 @@ impl Rig {
         Self {
             skeleton,
             axes,
+            face: FaceAliases::default(),
+            channels: Vec::new(),
             paths,
             short,
         }
+    }
+
+    /// The same rig with the blend shape channels its clip speaks, in the
+    /// order a weight is indexed by.
+    pub fn with_channels(mut self, channels: Vec<String>) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    /// The same rig with the asset's face alias table: the short names a key
+    /// may be written in, and the channels each drives.
+    pub fn with_face(mut self, face: FaceAliases) -> Self {
+        self.face = face;
+        self
     }
 
     pub fn skeleton(&self) -> &SkeletonDef {
@@ -51,6 +70,30 @@ impl Rig {
 
     pub fn axes(&self) -> &MainAxes {
         &self.axes
+    }
+
+    /// The asset's face alias table.
+    pub fn face(&self) -> &FaceAliases {
+        &self.face
+    }
+
+    /// The blend shape channels the rig's clip speaks, in the order a weight
+    /// is indexed by.
+    pub fn channels(&self) -> &[String] {
+        &self.channels
+    }
+
+    /// The index of a blend shape channel, by its full name.
+    pub fn channel(&self, name: &str) -> Option<usize> {
+        self.channels.iter().position(|channel| channel == name)
+    }
+
+    /// A channel's name.
+    pub fn channel_name(&self, channel: usize) -> &str {
+        self.channels
+            .get(channel)
+            .map(String::as_str)
+            .unwrap_or("#?")
     }
 
     /// The index of a joint named by its path, or by the last component of it.

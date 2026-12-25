@@ -1,6 +1,8 @@
 //! Merging two flows into one skeleton, one animation and one scene.
 
-use agent_usd::{CharacterScene, ClipDef, ClipJointMap, JointPose, JointTrack, SkeletonDef, spline};
+use agent_usd::{
+    CharacterScene, ClipDef, ClipJointMap, JointPose, JointTrack, Keys, SkeletonDef, spline,
+};
 use glam::Mat4;
 
 use crate::animation::Animation;
@@ -45,8 +47,20 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         bind.push(fold * bind_matrix);
     }
 
-    let (animation, range) = merge_animation(&first.animation, &second.animation, b, fold);
-    let (unplaced, _) = merge_animation(&first.unplaced, &second.unplaced, b, fold);
+    let (channels, channel_tracks) = merge_channels(first, second);
+    let rig_channels = channels.clone();
+    // The aliases of both assets: a name in both is one alias, and the first
+    // input's row stands.
+    let mut face = first.rig.face().clone();
+    face.extend_from(second.rig.face());
+    let (animation, range) = merge_animation(
+        &first.animation,
+        &second.animation,
+        b,
+        fold,
+        channel_tracks.clone(),
+    );
+    let (unplaced, _) = merge_animation(&first.unplaced, &second.unplaced, b, fold, channel_tracks);
     let mut controllers = first.controllers.clone();
     controllers.extend(&second.controllers);
 
@@ -65,6 +79,8 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         path: clip_path,
         joints: merged_def.joints.clone(),
         tracks: animation.tracks().to_vec(),
+        channels: channels.clone(),
+        channel_weights: animation.channel_tracks().to_vec(),
         stage_range: range,
     };
     let mut diagnostics = first.scene.diagnostics.clone();
@@ -84,7 +100,9 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
     Flow {
         scene: std::rc::Rc::new(scene),
         skeleton: 0,
-        rig: Rig::new(merged_def, first.rig.axes().clone()),
+        rig: Rig::new(merged_def, first.rig.axes().clone())
+            .with_channels(rig_channels)
+            .with_face(face),
         animation,
         unplaced,
         controllers,
@@ -96,6 +114,7 @@ fn merge_animation(
     second: &Animation,
     b: &SkeletonDef,
     fold: Mat4,
+    channels: Vec<Keys<f32>>,
 ) -> (Animation, Option<(f64, f64)>) {
     let mut tracks = first.tracks().to_vec();
     for (local, track) in second.tracks().iter().enumerate() {
@@ -107,7 +126,32 @@ fn merge_animation(
         }
     }
     let range = union_range(first.range(), second.range());
-    (Animation::from_parts(tracks, range), range)
+    (Animation::from_parts(tracks, channels, range), range)
+}
+
+/// The two inputs' blend shape channels in one list: the first's in order,
+/// then whichever of the second's it does not already speak. A channel both
+/// speak keeps the first's weights — the names are the asset's own controls,
+/// so a name in both is one channel, not two.
+fn merge_channels(first: &Flow, second: &Flow) -> (Vec<String>, Vec<Keys<f32>>) {
+    let mut names: Vec<String> = first.rig.channels().to_vec();
+    let mut tracks: Vec<Keys<f32>> = first.animation.channel_tracks().to_vec();
+    tracks.resize(names.len(), Keys::constant(0.0));
+    for (index, name) in second.rig.channels().iter().enumerate() {
+        if names.iter().any(|channel| channel == name) {
+            continue;
+        }
+        names.push(name.clone());
+        tracks.push(
+            second
+                .animation
+                .channel_tracks()
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| Keys::constant(0.0)),
+        );
+    }
+    (names, tracks)
 }
 
 /// Fold a left-multiplied world transform into a root joint's local track.

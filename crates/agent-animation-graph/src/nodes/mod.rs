@@ -1,6 +1,7 @@
 //! The nodes a graph is built from.
 
 mod aim;
+mod blendshape;
 mod freeze;
 mod ik2bone;
 mod ikgeneral;
@@ -10,6 +11,7 @@ mod r#move;
 mod turn;
 
 pub use aim::Aim;
+pub use blendshape::Blendshape;
 pub use freeze::Freeze;
 pub use ik2bone::Ik2Bone;
 pub use ikgeneral::{

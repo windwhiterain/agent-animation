@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 
 use agent_usd::{JointPose, Keys};
 
-/// The keys one node writes, by joint. A joint it does not name, and a
-/// component it does not key, are left as the animation had them.
+/// The keys one node writes, by joint and by blend shape channel. A joint or
+/// channel it does not name, and a component it does not key, are left as the
+/// animation had them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Delta {
     joints: BTreeMap<usize, JointDelta>,
+    /// One weight track per channel the node keys: a blend shape channel is
+    /// not a joint, so it is its own map beside them.
+    channels: BTreeMap<usize, Keys<f32>>,
 }
 
 /// One joint's keys in a delta. A component with no keys is not written.
@@ -33,12 +37,23 @@ impl Delta {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.joints.values().all(JointDelta::is_empty)
+        self.joints.values().all(JointDelta::is_empty) && self.channels.is_empty()
     }
 
     /// Every joint the delta names, with the keys it writes there.
     pub fn joints(&self) -> impl Iterator<Item = (usize, &JointDelta)> {
         self.joints.iter().map(|(joint, keys)| (*joint, keys))
+    }
+
+    /// Every blend shape channel the delta names, with the weights it keys
+    /// there. A channel is an index into the rig's channel list.
+    pub fn channels(&self) -> impl Iterator<Item = (usize, &Keys<f32>)> {
+        self.channels.iter().map(|(channel, keys)| (*channel, keys))
+    }
+
+    /// Key a blend shape channel's weight.
+    pub fn key_channel(&mut self, channel: usize, time: f64, value: f32) {
+        self.channels.entry(channel).or_default().insert(time, value);
     }
 
     /// Key a joint's translation: the joint's bone is this long, in its
@@ -68,14 +83,24 @@ impl Delta {
         self.key_scale(joint, time, pose.scale);
     }
 
-    /// How many keys the delta holds, over every joint and component.
+    /// How many keys the delta holds, over every joint and component, and
+    /// every channel weight.
     pub fn key_count(&self) -> usize {
-        self.joints.values().map(JointDelta::key_count).sum()
+        let channels: usize = self.channels.values().map(|keys| keys.times.len()).sum();
+        channels + self.joints.values().map(JointDelta::key_count).sum::<usize>()
     }
 
     /// The first and last time the delta keys anything.
     pub fn span(&self) -> Option<(f64, f64)> {
         let mut span: Option<(f64, f64)> = None;
+        for keys in self.channels.values() {
+            for time in &keys.times {
+                span = Some(match span {
+                    Some((first, last)) => (first.min(*time), last.max(*time)),
+                    None => (*time, *time),
+                });
+            }
+        }
         for keys in self.joints.values() {
             for times in [
                 &keys.translation.times,

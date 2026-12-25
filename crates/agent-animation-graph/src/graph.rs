@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use agent_animation::MainAxes;
+use agent_animation::{FaceAliases, MainAxes};
 use agent_usd::{CharacterScene, Stage};
 
 use crate::animation::{Animation, TIME_EPSILON};
@@ -434,15 +434,30 @@ fn import_flow(
         .get(skeleton_index)
         .cloned()
         .ok_or_else(|| GraphError::Config(format!("import node {id} has no skeleton")))?;
-    let axes = match MainAxes::beside(asset) {
-        Some(sidecar) => MainAxes::load(&sidecar).map_err(GraphError::Config)?,
+    // The sidecar beside the asset: the axis rules, and the face aliases.
+    let sidecar = MainAxes::beside(asset);
+    let axes = match &sidecar {
+        Some(sidecar) => MainAxes::load(sidecar).map_err(GraphError::Config)?,
         None => MainAxes::default(),
     };
+    let face = match &sidecar {
+        Some(sidecar) => FaceAliases::load(sidecar).map_err(GraphError::Config)?,
+        None => FaceAliases::default(),
+    };
+    let channels = scene
+        .clip_maps
+        .get(skeleton_index)
+        .and_then(|map| map.as_ref())
+        .and_then(|map| scene.clips.get(map.clip))
+        .map(|clip| clip.channels.clone())
+        .unwrap_or_default();
     let animation = Animation::of(&scene, skeleton_index);
     Ok(Flow {
         scene: Rc::new(scene),
         skeleton: skeleton_index,
-        rig: Rig::new(definition, axes),
+        rig: Rig::new(definition, axes)
+            .with_channels(channels)
+            .with_face(face),
         unplaced: animation.clone(),
         animation,
         controllers: Controllers::new(),

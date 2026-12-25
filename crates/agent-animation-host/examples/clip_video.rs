@@ -3,8 +3,12 @@
 //! ```text
 //! cargo run -p agent-animation-host --example clip_video -- [asset.usdc] [--out clip.mp4]
 //!     [--start 101] [--end 129] [--fps 24] [--step 1] [--width 960] [--height 720]
-//!     [--yaw 0.65] [--pitch 0.25]
+//!     [--yaw 0.65] [--pitch 0.25] [--eye x,y,z --target x,y,z]
 //! ```
+//!
+//! `--eye` and `--target` place a fixed camera for a shot the motion does not
+//! frame — a face close-up, say — overriding the yaw/pitch framing and any
+//! camera bone.
 //!
 //! Each frame is the character at one clip time, rendered offscreen and piped to
 //! `ffmpeg`. When the asset carries a **camera bone** — a one-joint skeleton
@@ -38,10 +42,16 @@ struct Options {
     yaw: f32,
     pitch: f32,
     no_camera: bool,
+    /// A fixed eye and target: a close-up the motion does not frame, such as a
+    /// face. Both together; they replace the camera bone and the yaw/pitch
+    /// framing.
+    eye: Option<Vec3>,
+    target: Option<Vec3>,
 }
 
 const USAGE: &str = "usage: clip_video [asset.usdc] [--out clip.mp4] [--start 101] [--end 129] \
-    [--fps 24] [--step 1] [--width 960] [--height 720] [--yaw 0.65] [--pitch 0.25] [--no-camera]";
+    [--fps 24] [--step 1] [--width 960] [--height 720] [--yaw 0.65] [--pitch 0.25] [--no-camera] \
+    [--eye x,y,z --target x,y,z]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse(std::env::args().skip(1))?;
@@ -77,7 +87,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // one the camera is fixed on the whole motion. Either way the far plane is
     // sized from the motion's bounds so nothing the camera sees is clipped.
     let (center, radius) = motion_bounds(&mut character, &times);
-    let use_camera = !options.no_camera && character.camera_bone().is_some();
+    let use_camera =
+        !options.no_camera && options.eye.is_none() && character.camera_bone().is_some();
     let far = (radius * 4.0 + 100.0).max(100.0);
     let fixed = fixed_camera(center, radius, &options);
     let aspect = options.width as f32 / options.height as f32;
@@ -129,6 +140,8 @@ fn parse(
         yaw: 0.65,
         pitch: 0.25,
         no_camera: false,
+        eye: None,
+        target: None,
     };
     let mut start = None;
     let mut end = None;
@@ -148,6 +161,8 @@ fn parse(
             "--height" => options.height = value("--height")?.parse()?,
             "--yaw" => options.yaw = value("--yaw")?.parse()?,
             "--pitch" => options.pitch = value("--pitch")?.parse()?,
+            "--eye" => options.eye = Some(point(&value("--eye")?)?),
+            "--target" => options.target = Some(point(&value("--target")?)?),
             "--no-camera" => options.no_camera = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -162,8 +177,24 @@ fn parse(
     if start.is_some() != end.is_some() {
         return Err(format!("--start and --end come together\n{USAGE}").into());
     }
+    if options.eye.is_some() != options.target.is_some() {
+        return Err(format!("--eye and --target come together\n{USAGE}").into());
+    }
     options.range = start.zip(end);
     Ok(options)
+}
+
+/// A point written `x,y,z`.
+fn point(text: &str) -> Result<Vec3, Box<dyn std::error::Error>> {
+    let parts = text
+        .split(',')
+        .map(str::trim)
+        .map(str::parse::<f32>)
+        .collect::<Result<Vec<_>, _>>()?;
+    match parts.as_slice() {
+        [x, y, z] => Ok(Vec3::new(*x, *y, *z)),
+        _ => Err(format!("{text} is not an x,y,z point").into()),
+    }
 }
 
 /// The stretch of the selected clip that plays.
@@ -216,16 +247,23 @@ fn motion_bounds(character: &mut Character, times: &[f64]) -> (Vec3, f32) {
 }
 
 /// A fixed camera that holds the whole motion, for an asset with no camera
-/// bone (or `--no-camera`).
+/// bone (or `--no-camera`), or one placed at `--eye` looking at `--target` for
+/// a shot the motion does not frame (a face close-up).
 fn fixed_camera(center: Vec3, radius: f32, options: &Options) -> Mat4 {
-    let distance = (radius / (FOV_Y * 0.5).tan() * 1.2).max(2.0);
-    let eye = center
-        + Vec3::new(
-            distance * options.yaw.sin() * options.pitch.cos(),
-            distance * options.yaw.cos() * options.pitch.cos(),
-            distance * options.pitch.sin(),
-        );
-    let view = Mat4::look_at_rh(eye, center, Vec3::Z);
+    let (eye, target, distance) = match (options.eye, options.target) {
+        (Some(eye), Some(target)) => (eye, target, eye.distance(target)),
+        _ => {
+            let distance = (radius / (FOV_Y * 0.5).tan() * 1.2).max(2.0);
+            let eye = center
+                + Vec3::new(
+                    distance * options.yaw.sin() * options.pitch.cos(),
+                    distance * options.yaw.cos() * options.pitch.cos(),
+                    distance * options.pitch.sin(),
+                );
+            (eye, center, distance)
+        }
+    };
+    let view = Mat4::look_at_rh(eye, target, Vec3::Z);
     let projection = Mat4::perspective_rh(
         FOV_Y,
         options.width as f32 / options.height as f32,

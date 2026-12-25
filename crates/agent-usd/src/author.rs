@@ -183,6 +183,81 @@ fn author(
     Ok(LayerId(layer))
 }
 
+/// Author blend shape weights at `time`, in the layer that owns the
+/// skeleton's clip, and keep the in-memory weights in step.
+///
+/// A weight is not a component of a joint: a clip stores every channel's
+/// weight in one `blendShapeWeights` array, so a key at a time is that whole
+/// array — the channels `updates` names at the values it gives, every other
+/// channel as the clip already holds it at `time` (the channels nobody keys
+/// keep the expression the asset's rest sample carries). A channel the clip
+/// does not have is an error, not a silent zero.
+pub(crate) fn set_channel_weights(
+    scene: &mut CharacterScene,
+    stage: &Stage,
+    skeleton: usize,
+    time: f64,
+    updates: &BTreeMap<String, f32>,
+) -> Result<LayerId, ImportError> {
+    if !time.is_finite() {
+        return Err(ImportError::Time(time));
+    }
+    let map = scene
+        .clip_maps
+        .get(skeleton)
+        .and_then(|map| map.as_ref())
+        .ok_or(ImportError::SkeletonIndex(skeleton))?;
+    let clip_index = map.clip;
+    let clip_path = scene.clips[clip_index].path.clone();
+    let layer = select_clip_layer(stage, &clip_path)?;
+    if scene.clips[clip_index].channels.is_empty() {
+        return Err(ImportError::Clip {
+            path: clip_path,
+            reason: "it has no blend shape channels".to_owned(),
+        });
+    }
+
+    let clip = &scene.clips[clip_index];
+    let mut weights: Vec<f32> = (0..clip.channels.len())
+        .map(|channel| {
+            clip.channel_weights
+                .get(channel)
+                .and_then(|keys| spline::weight(keys, time))
+                .unwrap_or(0.0)
+        })
+        .collect();
+    for (name, weight) in updates {
+        let Some(channel) = clip.channel_index(name) else {
+            return Err(ImportError::UnknownChannel(name.clone()));
+        };
+        if !weight.is_finite() {
+            return Err(ImportError::Weight(*weight));
+        }
+        weights[channel] = *weight;
+    }
+    if updates.is_empty() {
+        return Ok(LayerId(layer));
+    }
+
+    let prim = stage
+        .prim(sdf::path(&clip_path).map_err(|error| ImportError::Usd(error.to_string()))?)
+        .map_err(|error| ImportError::Usd(error.to_string()))?;
+    prim.attribute("blendShapeWeights")
+        .set_at(SdfValue::FloatVec(weights.clone()), Some(TimeCode::new(time)))
+        .map_err(|error| ImportError::Usd(error.to_string()))?;
+
+    // Keep the in-memory keys in step with what was just authored, so the
+    // next read of the clip sees the key without re-reading USD.
+    let clip = &mut scene.clips[clip_index];
+    for (channel, weight) in weights.into_iter().enumerate() {
+        if let Some(keys) = clip.channel_weights.get_mut(channel) {
+            keys.insert(time, weight);
+        }
+    }
+    scene.authored_layers.insert(layer.clone());
+    Ok(LayerId(layer))
+}
+
 pub(crate) fn save(scene: &mut CharacterScene, stage: &Stage) -> Result<(), ImportError> {
     let layers = scene.authored_layers.iter().cloned().collect::<Vec<_>>();
     for identifier in layers {

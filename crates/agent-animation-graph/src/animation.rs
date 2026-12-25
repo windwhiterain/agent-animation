@@ -1,7 +1,7 @@
 //! The clip a graph reads and writes: every joint's three components, each
 //! keyed on its own times.
 
-use agent_usd::{CharacterScene, Components, JointPose, JointTrack, spline};
+use agent_usd::{CharacterScene, Components, JointPose, JointTrack, Keys, spline};
 use glam::Mat4;
 
 use crate::delta::Delta;
@@ -21,10 +21,13 @@ pub struct Pose {
 }
 
 /// A clip in a rig's own joint order: `tracks[j]` belongs to the rig's joint
-/// `j`. A joint with no keys stays at its rest pose.
+/// `j`, and `channels[c]` to its blend shape channel `c`, in the clip's own
+/// channel order. A joint with no keys stays at its rest pose; a channel with
+/// no keys keeps the weight the clip's rest sample carries.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Animation {
     tracks: Vec<JointTrack>,
+    channels: Vec<Keys<f32>>,
     range: Option<(f64, f64)>,
 }
 
@@ -48,21 +51,46 @@ impl Animation {
                     .unwrap_or_default()
             })
             .collect();
+        let channels = clip.map(|clip| clip.channel_weights.clone()).unwrap_or_default();
         Self {
             tracks,
+            channels,
             range: clip.and_then(|clip| clip.playback_range()),
         }
     }
 
-    /// An animation from tracks and a playback range, without re-reading a
-    /// scene: how `merge` keeps the exact union range of its inputs.
-    pub(crate) fn from_parts(tracks: Vec<JointTrack>, range: Option<(f64, f64)>) -> Self {
-        Self { tracks, range }
+    /// An animation from tracks, channels and a playback range, without
+    /// re-reading a scene: how `merge` keeps the exact union range of its
+    /// inputs.
+    pub(crate) fn from_parts(
+        tracks: Vec<JointTrack>,
+        channels: Vec<Keys<f32>>,
+        range: Option<(f64, f64)>,
+    ) -> Self {
+        Self {
+            tracks,
+            channels,
+            range,
+        }
     }
 
     /// The keys, one track per joint of the rig the animation was built for.
     pub fn tracks(&self) -> &[JointTrack] {
         &self.tracks
+    }
+
+    /// The blend shape weights, one track per channel of the rig's clip.
+    pub fn channel_tracks(&self) -> &[Keys<f32>] {
+        &self.channels
+    }
+
+    /// One channel's weight at `time`: what the clip keys it at, or the
+    /// expression its sample carries where the clip does not key it.
+    pub fn channel(&self, channel: usize, time: f64) -> f32 {
+        self.channels
+            .get(channel)
+            .and_then(|keys| spline::weight(keys, time))
+            .unwrap_or(0.0)
     }
 
     /// The stretch that plays: what the clip said, widened by every key a
@@ -77,22 +105,25 @@ impl Animation {
         self.key_times_in(None)
     }
 
-    /// The key times inside `span`, or all of them where there is none.
+    /// The key times inside `span`, or all of them where there is none: a
+    /// joint component's key and a channel weight's key are both keys.
     pub fn key_times_in(&self, span: Option<(f64, f64)>) -> Vec<f64> {
         let mut times = Vec::new();
+        let inside = |time: &f64| match span {
+            Some((start, end)) => *time >= start - TIME_EPSILON && *time <= end + TIME_EPSILON,
+            None => true,
+        };
         for track in &self.tracks {
             for keys in [
                 &track.translations.times,
                 &track.rotations.times,
                 &track.scales.times,
             ] {
-                times.extend(keys.iter().copied().filter(|time| match span {
-                    Some((start, end)) => {
-                        *time >= start - TIME_EPSILON && *time <= end + TIME_EPSILON
-                    }
-                    None => true,
-                }));
+                times.extend(keys.iter().copied().filter(inside));
             }
+        }
+        for keys in &self.channels {
+            times.extend(keys.times.iter().copied().filter(inside));
         }
         times.sort_by(f64::total_cmp);
         times.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
@@ -166,6 +197,14 @@ impl Animation {
     }
 
     fn write(&mut self, delta: &Delta, placements: bool) {
+        for (channel, keys) in delta.channels() {
+            let Some(track) = self.channels.get_mut(channel) else {
+                continue;
+            };
+            for (time, value) in keys.times.iter().zip(&keys.values) {
+                track.insert(*time, *value);
+            }
+        }
         for (joint, keys) in delta.joints() {
             let Some(track) = self.tracks.get_mut(joint) else {
                 continue;

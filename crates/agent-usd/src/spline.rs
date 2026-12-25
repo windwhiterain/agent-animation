@@ -126,6 +126,19 @@ pub fn rotation(keys: &Keys<[f64; 4]>, time: f64) -> Option<[f64; 4]> {
     quat(keys, time).map(|(value, _)| value)
 }
 
+/// A blend shape channel's weight at `time`: linear between its keys, held at
+/// the nearest key outside them, as USD interpolates `blendShapeWeights`. A
+/// channel the clip does not key is one value for the whole clip.
+pub fn weight(keys: &Keys<f32>, time: f64) -> Option<f32> {
+    let (lower, between) = locate(keys, time)?;
+    let from = *keys.values.get(lower)?;
+    let Some((upper, amount)) = between else {
+        return Some(from);
+    };
+    let to = *keys.values.get(upper)?;
+    Some(from + (to - from) * amount as f32)
+}
+
 /// The scale at `time`. Not a spline: linear between its keys.
 pub fn scale(keys: &Keys<[f64; 3]>, time: f64) -> Option<[f64; 3]> {
     let (lower, between) = locate(keys, time)?;

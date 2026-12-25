@@ -11,8 +11,8 @@ use crate::diagnostics::{Diagnostic, ImportError};
 use crate::math;
 use crate::weights::reduce_influences;
 use crate::{
-    CharacterScene, ClipDef, ClipJointMap, Interpolation, JointTrack, Keys, MAX_INFLUENCES,
-    MAX_JOINTS, MaterialHint, MeshDef, SkeletonDef, SkinDef, SkinningMethod,
+    BlendShapeDef, CharacterScene, ClipDef, ClipJointMap, Interpolation, JointTrack, Keys,
+    MAX_INFLUENCES, MAX_JOINTS, MaterialHint, MeshDef, SkeletonDef, SkinDef, SkinningMethod,
 };
 
 pub(crate) fn import(stage: &Stage) -> Result<CharacterScene, ImportError> {
@@ -21,7 +21,14 @@ pub(crate) fn import(stage: &Stage) -> Result<CharacterScene, ImportError> {
     let skeletons = import_skeletons(stage, &paths, &mut diagnostics)?;
     let clips = import_clips(stage, &paths, &mut diagnostics)?;
     let clip_maps = bind_clips(&skeletons, &clips, &mut diagnostics);
-    let meshes = import_meshes(stage, &paths, &skeletons, &mut diagnostics)?;
+    let meshes = import_meshes(
+        stage,
+        &paths,
+        &skeletons,
+        &clips,
+        &clip_maps,
+        &mut diagnostics,
+    )?;
     Ok(CharacterScene {
         skeletons,
         clips,
@@ -193,14 +200,96 @@ fn import_clips(
                 scales: scales[joint].clone(),
             })
             .collect();
+        let (channels, channel_weights) = read_channels(stage, path, clip, diagnostics)?;
         clips.push(ClipDef {
             path: clip.to_owned(),
             joints,
             tracks,
+            channels,
+            channel_weights,
             stage_range,
         });
     }
     Ok(clips)
+}
+
+/// The blend shape channels a clip's weights are for and each channel's
+/// weight keys: the animation's own channel names, and the `blendShapeWeights`
+/// array parallel to them, read at the times that array authored itself.
+///
+/// The names are `blendShapeChannels` in USD's skeleton schema and
+/// `blendShapes` on the animation prim of the asset this was built against;
+/// either spelling is read. A clip without channels has neither.
+fn read_channels(
+    stage: &Stage,
+    path: &sdf::Path,
+    clip: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Vec<String>, Vec<Keys<f32>>), ImportError> {
+    let Ok(prim) = stage.prim(path.clone()) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let channels = value(&prim, "blendShapeChannels")
+        .or_else(|| value(&prim, "blendShapes"))
+        .as_ref()
+        .and_then(token_names)
+        .unwrap_or_default();
+    if channels.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let attribute = prim.attribute("blendShapeWeights");
+    let times = attribute
+        .time_sample_times()
+        .map_err(|error| ImportError::Usd(error.to_string()))?;
+    let sample_times: Vec<Option<f64>> = if times.is_empty() {
+        vec![None]
+    } else {
+        times.iter().copied().map(Some).collect()
+    };
+    let mut per_channel: Vec<Vec<f32>> = vec![Vec::new(); channels.len()];
+    let mut reported = false;
+    for time in sample_times {
+        let array = attribute
+            .get_at::<SdfValue>(time.map(TimeCode::new))
+            .map_err(|error| ImportError::Usd(error.to_string()))?
+            .and_then(|value| value.cast::<Vec<f32>>().ok());
+        let array = match array {
+            Some(array) if array.len() == channels.len() => array,
+            Some(mut array) => {
+                if !reported {
+                    diagnostics.push(Diagnostic::ClipChannelWeights {
+                        path: clip.to_owned(),
+                        authored: array.len(),
+                        channels: channels.len(),
+                    });
+                    reported = true;
+                }
+                array.resize(channels.len(), 0.0);
+                array
+            }
+            None => vec![0.0; channels.len()],
+        };
+        for (channel, weight) in array.into_iter().enumerate() {
+            per_channel[channel].push(weight);
+        }
+    }
+    let weights = per_channel
+        .into_iter()
+        .map(|values| Keys {
+            times: times.clone(),
+            values,
+        })
+        .collect();
+    Ok((channels, weights))
+}
+
+/// A token or string array as names.
+fn token_names(value: &SdfValue) -> Option<Vec<String>> {
+    match value {
+        SdfValue::TokenVec(names) => Some(names.iter().map(|name| name.to_string()).collect()),
+        SdfValue::StringVec(names) => Some(names.clone()),
+        _ => None,
+    }
 }
 
 /// One of a clip's joint-transform arrays, read at the times the array itself
@@ -346,6 +435,8 @@ fn import_meshes(
     stage: &Stage,
     paths: &[sdf::Path],
     skeletons: &[SkeletonDef],
+    clips: &[ClipDef],
+    clip_maps: &[Option<ClipJointMap>],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Vec<MeshDef>, ImportError> {
     let mut meshes = Vec::new();
@@ -368,8 +459,17 @@ fn import_meshes(
             diagnostics.push(Diagnostic::MeshNotSkinned { path: path_text });
             continue;
         }
-        let Some(mesh) = import_mesh(stage, path, path_text, prim, points, skeletons, diagnostics)
-        else {
+        let Some(mesh) = import_mesh(
+            stage,
+            path,
+            path_text,
+            prim,
+            points,
+            skeletons,
+            clips,
+            clip_maps,
+            diagnostics,
+        ) else {
             continue;
         };
         meshes.push(mesh);
@@ -384,6 +484,8 @@ fn import_mesh(
     prim: Prim,
     positions: Vec<[f32; 3]>,
     skeletons: &[SkeletonDef],
+    clips: &[ClipDef],
+    clip_maps: &[Option<ClipJointMap>],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<MeshDef> {
     let skip = |diagnostics: &mut Vec<Diagnostic>, reason: String| {
@@ -618,13 +720,22 @@ fn import_mesh(
         );
     }
 
-    let blend_shapes = relationship_targets(stage, path, "skel:blendShapeTargets").len();
-    if blend_shapes > 0 {
-        diagnostics.push(Diagnostic::BlendShapesIgnored {
-            path: path_text.clone(),
-            count: blend_shapes,
-        });
-    }
+    // Blend shape targets: the channels the mesh's own `skel:blendShapes` names
+    // and the displacement each of them makes.
+    let channels: &[String] = clip_maps
+        .get(skeleton_index)
+        .and_then(|map| map.as_ref())
+        .map(|map| clips[map.clip].channels.as_slice())
+        .unwrap_or(&[]);
+    let blend_shapes = import_blend_shapes(
+        stage,
+        path,
+        &path_text,
+        &prim,
+        positions.len(),
+        channels,
+        diagnostics,
+    );
 
     let display_color = value(&prim, "primvars:displayColor")
         .or_else(|| value(&prim, "displayColor"))
@@ -654,7 +765,135 @@ fn import_mesh(
         material: display_color.map(|display_color| MaterialHint {
             display_color: Some(display_color),
         }),
+        blend_shapes,
     })
+}
+
+/// Read a mesh's blend shape targets: one [`BlendShapeDef`] per entry of
+/// `skel:blendShapeTargets`, named by the parallel `skel:blendShapes` list,
+/// with the points each target moves and how far.
+///
+/// The names are the mesh's own list, which is a subset of the clip's channels
+/// in the mesh's own order — so each name is resolved against the clip's
+/// channels here, by name. A target whose channel the clip has no weight for,
+/// or whose arrays disagree, is left out and reported: a blend shape nothing
+/// can drive is not one this pipeline can apply.
+fn import_blend_shapes(
+    stage: &Stage,
+    path: &sdf::Path,
+    path_text: &str,
+    prim: &Prim,
+    points: usize,
+    channels: &[String],
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<BlendShapeDef> {
+    let targets = relationship_targets(stage, path, "skel:blendShapeTargets");
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let names = value(prim, "skel:blendShapes")
+        .as_ref()
+        .and_then(token_names)
+        .unwrap_or_default();
+    if names.len() != targets.len() {
+        diagnostics.push(Diagnostic::BlendShapeNamesMismatch {
+            mesh: path_text.to_owned(),
+            names: names.len(),
+            targets: targets.len(),
+        });
+        return Vec::new();
+    }
+    let mut shapes = Vec::new();
+    let mut inbetweens = 0usize;
+    let mut without_normals = 0usize;
+    for (index, target) in targets.iter().enumerate() {
+        let channel = names[index].clone();
+        let Ok(target_prim) = stage.prim(target.clone()) else {
+            diagnostics.push(Diagnostic::BlendShapeSkipped {
+                mesh: path_text.to_owned(),
+                channel,
+                reason: format!("its target {target:?} could not be read"),
+            });
+            continue;
+        };
+        if target_prim
+            .attributes()
+            .unwrap_or_default()
+            .iter()
+            .any(|attribute| attribute.name().starts_with("inbetweens"))
+        {
+            inbetweens += 1;
+        }
+        if value(&target_prim, "normalOffsets").is_none() {
+            without_normals += 1;
+        }
+        let Some(offsets) = value(&target_prim, "offsets").as_ref().and_then(points_of) else {
+            diagnostics.push(Diagnostic::BlendShapeSkipped {
+                mesh: path_text.to_owned(),
+                channel,
+                reason: "it authors no offsets".into(),
+            });
+            continue;
+        };
+        // A target with no `pointIndices` displaces every point in order.
+        let indices = match value(&target_prim, "pointIndices").as_ref().and_then(ints) {
+            Some(indices) => indices,
+            None if offsets.len() == points => (0..points as i32).collect(),
+            None => {
+                diagnostics.push(Diagnostic::BlendShapeSkipped {
+                    mesh: path_text.to_owned(),
+                    channel,
+                    reason: format!("it has {} offsets and no pointIndices", offsets.len()),
+                });
+                continue;
+            }
+        };
+        if indices.len() != offsets.len() {
+            diagnostics.push(Diagnostic::BlendShapeSkipped {
+                mesh: path_text.to_owned(),
+                channel,
+                reason: format!(
+                    "{} pointIndices for {} offsets",
+                    indices.len(),
+                    offsets.len()
+                ),
+            });
+            continue;
+        }
+        if indices.iter().any(|index| *index < 0 || *index as usize >= points) {
+            diagnostics.push(Diagnostic::BlendShapeSkipped {
+                mesh: path_text.to_owned(),
+                channel,
+                reason: format!("it moves a point outside the mesh's {points}"),
+            });
+            continue;
+        }
+        if !channels.iter().any(|name| name == &channel) {
+            diagnostics.push(Diagnostic::BlendShapeChannelUnknown {
+                mesh: path_text.to_owned(),
+                channel,
+            });
+            continue;
+        }
+        shapes.push(BlendShapeDef {
+            channel,
+            point_indices: indices.into_iter().map(|index| index as u32).collect(),
+            offsets,
+        });
+    }
+    if inbetweens > 0 {
+        diagnostics.push(Diagnostic::BlendShapeInbetweens {
+            path: path_text.to_owned(),
+            count: inbetweens,
+        });
+    }
+    if without_normals > 0 {
+        diagnostics.push(Diagnostic::BlendShapeNormalsMissing {
+            path: path_text.to_owned(),
+            count: without_normals,
+        });
+    }
+    shapes
 }
 
 /// Parent-relative rest pose from a bind pose: `inverse(bind[parent]) * bind[j]`.

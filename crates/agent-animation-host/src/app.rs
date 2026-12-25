@@ -1220,7 +1220,16 @@ fn diagnostic_kind(diagnostic: &Diagnostic) -> (&'static str, Option<&str>) {
         Diagnostic::MeshNotSkinned { path } => ("MeshNotSkinned", Some(path)),
         Diagnostic::InfluenceTruncated { path, .. } => ("InfluenceTruncated", Some(path)),
         Diagnostic::NormalsComputed { path } => ("NormalsComputed", Some(path)),
-        Diagnostic::BlendShapesIgnored { path, .. } => ("BlendShapesIgnored", Some(path)),
+        Diagnostic::BlendShapeNamesMismatch { mesh, .. } => ("BlendShapeNamesMismatch", Some(mesh)),
+        Diagnostic::BlendShapeSkipped { mesh, .. } => ("BlendShapeSkipped", Some(mesh)),
+        Diagnostic::BlendShapeChannelUnknown { mesh, .. } => {
+            ("BlendShapeChannelUnknown", Some(mesh))
+        }
+        Diagnostic::BlendShapeInbetweens { path, .. } => ("BlendShapeInbetweens", Some(path)),
+        Diagnostic::BlendShapeNormalsMissing { path, .. } => {
+            ("BlendShapeNormalsMissing", Some(path))
+        }
+        Diagnostic::ClipChannelWeights { path, .. } => ("ClipChannelWeights", Some(path)),
         Diagnostic::JointSubsetRemapped { mesh, .. } => ("JointSubsetRemapped", Some(mesh)),
         Diagnostic::JointSubsetUnknown { mesh, .. } => ("JointSubsetUnknown", Some(mesh)),
         Diagnostic::GeomBindMissing { path } => ("GeomBindMissing", Some(path)),

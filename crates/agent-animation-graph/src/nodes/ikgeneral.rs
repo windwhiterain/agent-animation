@@ -3410,6 +3410,8 @@ mod tests {
                             scales: agent_usd::Keys::constant(pose.scale),
                         })
                         .collect(),
+                    channels: Vec::new(),
+                    channel_weights: Vec::new(),
                     stage_range: None,
                 }]
             })

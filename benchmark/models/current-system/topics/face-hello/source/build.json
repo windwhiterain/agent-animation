@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "description": "Build current-system's answer to face-hello from graph.json.",
+  "command": [
+    "cargo",
+    "run",
+    "--release",
+    "--quiet",
+    "--manifest-path",
+    "{workspace}/Cargo.toml",
+    "-p",
+    "agent-animation-tool",
+    "--",
+    "run",
+    "{asset}",
+    "--graph",
+    "{source}/graph.json",
+    "--out",
+    "{work}/animation.usdc"
+  ]
+}

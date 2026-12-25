@@ -33,6 +33,8 @@ fn scene(definition: SkeletonDef, times: &[f64]) -> CharacterScene {
         path: definition.clip.clone().unwrap_or_default(),
         joints: definition.joints.clone(),
         tracks,
+        channels: Vec::new(),
+        channel_weights: Vec::new(),
         stage_range: None,
     };
     CharacterScene {
@@ -122,6 +124,8 @@ fn clone_scene(scene: &CharacterScene) -> CharacterScene {
                 path: clip.path.clone(),
                 joints: clip.joints.clone(),
                 tracks: clip.tracks.clone(),
+                channels: clip.channels.clone(),
+                channel_weights: clip.channel_weights.clone(),
                 stage_range: clip.stage_range,
             })
             .collect(),
@@ -166,6 +170,45 @@ fn missing_id_and_missing_input_and_unknown_input_are_errors() {
         { "id": "a", "type": "import", "asset": "a.usda", "input": "x" }
     ] }"#;
     assert!(GraphConfig::from_json(import_with_input).is_err());
+}
+
+/// The channels of two merged inputs are one list — the first's in order,
+/// then whichever of the second's it does not already speak — and a name both
+/// speak is one channel, keeping the first input's weights.
+#[test]
+fn merge_unions_the_channels_the_two_inputs_speak() {
+    let (mut a, mut b) = two_skeleton_scenes();
+    a.clips[0].channels = vec!["face:jaw".to_owned(), "face:smile".to_owned()];
+    a.clips[0].channel_weights = vec![
+        Keys {
+            times: vec![0.0, 10.0],
+            values: vec![0.0, 0.5],
+        },
+        Keys::constant(0.25),
+    ];
+    b.clips[0].channels = vec!["face:jaw".to_owned(), "face:blink".to_owned()];
+    b.clips[0].channel_weights = vec![Keys::constant(0.9), Keys::constant(1.0)];
+
+    let stack = compose(&a, &b, "forward");
+    assert_eq!(
+        stack.rig().channels(),
+        &[
+            "face:jaw".to_owned(),
+            "face:smile".to_owned(),
+            "face:blink".to_owned()
+        ]
+    );
+    let channel = |name: &str| stack.rig().channel(name).expect(name);
+    let jaw = channel("face:jaw");
+    assert_eq!(stack.animation().channel(jaw, 0.0), 0.0);
+    assert_eq!(stack.animation().channel(jaw, 10.0), 0.5);
+    assert_eq!(stack.animation().channel(channel("face:smile"), 5.0), 0.25);
+    assert_eq!(stack.animation().channel(channel("face:blink"), 5.0), 1.0);
+    assert_eq!(
+        stack.scene().clips[0].channels.len(),
+        3,
+        "the merged clip speaks them too, so a bake can write them"
+    );
 }
 
 #[test]

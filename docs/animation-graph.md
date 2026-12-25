@@ -223,6 +223,13 @@ the limb it solves.
 | `aim` | Swings a joint's stick toward a world direction, keeping the twist its parent gives it. |
 | `ik_2bone` | Solves a two-bone limb so its end sits at a target and its middle joint is pushed toward a pole. |
 | `ik_general` | Optimizes configured joint-local translation, rotation and scale components against weighted world targets, subject to world constraints and joint limits, by an interior-point method. A parameter may be one joint or a chain of adjacent joints moved as one rigid unit. |
+| `blendshape` | Keys blend shape channel weights. A name is a channel of the clip's `blendShapes` list (its full path, whose track is the weight written) or an alias of the asset's sidecar (`jawOpen`), which drives one channel or several, each at a `base` — where the channel sits when the alias is 0, its rest weight — plus the alias's `scale` times the track. Two names that share a channel add their weights on it. `from` names a file of more of the same tracks, for a list too long for the graph file. Every channel it does not name keeps the weight the clip's rest sample carries. |
+
+A blend shape channel is not a joint: a node's delta carries a second map beside its joints, one
+weight track per channel, and `bake` writes those into the clip's `blendShapeWeights` array (one
+array per time, so a key at a time is the whole 536 values). A name neither the rig nor the alias
+table has is an error that names the nearest — the way `UnknownJoint` does. `docs/facial-animation.md`
+records the face: what the asset carries, the alias table, and what is still to build.
 
 An anchor is a fixed world point, a world point over time, a place in a joint's own frame, a joint of
 the animation the node reads, or a handle a previous node handed on. Every node but `import` writes
@@ -898,6 +905,10 @@ worth seeing.
 
 ## Not in it
 
-`SPEC.md` names a Blendshape node; there is none yet. `agent-usd` still only reports blend shapes as
-a diagnostic. Props — the thing the hand closes around — are not drawn either, which is what
+The face is imported, keyed by a `blendshape` node — by channel path or by the 52 ARKit aliases the
+sidecar table defines — baked and drawn: `agent-animation-render` sums the shapes into the vertices
+on the CPU, because its bindings are uniform buffers and the targets are 6 MB. `docs/facial-animation.md`
+records that and what of the face is still to come (the `inbetweens:IBT_0` correctives, the missing
+`normalOffsets`, the `Auto*` channels). No drivers: nothing here captures a face or infers one from
+audio. Props — the thing the hand closes around — are not drawn either, which is what
 `docs/agent-editing.md` still lists as open.

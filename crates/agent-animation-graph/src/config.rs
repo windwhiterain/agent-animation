@@ -19,6 +19,8 @@
 //! other node takes one `input`. A step node is built against its input flow's
 //! rig, so the joints it names are settled against the rig it actually reads.
 
+use std::collections::BTreeMap;
+
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +29,8 @@ use crate::animation::{Animation, TIME_EPSILON};
 use crate::graph::Graph;
 use crate::node::{GraphError, Node};
 use crate::nodes::{
-    Aim, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint, IkGeneral, IkLimit,
-    IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
+    Aim, Blendshape, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint,
+    IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
 };
 use crate::rig::Rig;
 use crate::span::Spans;
@@ -235,6 +237,26 @@ pub enum NodeConfig {
         recenter: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<String>,
+    },
+    /// Key blend shape channel weights. A name is a channel of the rig's clip
+    /// — its full path, whose track is the weight written — or an alias of the
+    /// asset's face table (`jawOpen`), which drives one channel or several,
+    /// each at a base (where the channel sits when the alias is 0, its rest
+    /// weight) plus the alias's scale times the track. Two names that share a
+    /// channel add their weights on it. Every channel the node does not name
+    /// keeps the weight the clip's rest sample carries.
+    Blendshape {
+        id: String,
+        input: String,
+        /// Channel or alias tracks, written in the graph.
+        #[serde(default)]
+        channels: BTreeMap<String, Track<f32>>,
+        /// A file of more of the same: a JSON object of `[time, value]` keys
+        /// by channel or alias name, for a list of keys too long to sit in the
+        /// graph file. What `channels` names is written after the file, so it
+        /// wins.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
 }
 
@@ -578,7 +600,8 @@ impl NodeConfig {
             | Self::Pin { id, .. }
             | Self::Aim { id, .. }
             | Self::Ik2Bone { id, .. }
-            | Self::IkGeneral { id, .. } => id,
+            | Self::IkGeneral { id, .. }
+            | Self::Blendshape { id, .. } => id,
         }
     }
 
@@ -594,7 +617,8 @@ impl NodeConfig {
             | Self::Pin { input, .. }
             | Self::Aim { input, .. }
             | Self::Ik2Bone { input, .. }
-            | Self::IkGeneral { input, .. } => Some(input),
+            | Self::IkGeneral { input, .. }
+            | Self::Blendshape { input, .. } => Some(input),
         }
     }
 
@@ -611,6 +635,7 @@ impl NodeConfig {
             Self::Aim { .. } => "aim",
             Self::Ik2Bone { .. } => "ik_2bone",
             Self::IkGeneral { .. } => "ik_general",
+            Self::Blendshape { .. } => "blendshape",
         }
     }
 
@@ -750,6 +775,47 @@ impl NodeConfig {
                 recenter: *recenter,
                 emit: emit.clone(),
             }),
+            Self::Blendshape {
+                channels, from, ..
+            } => {
+                let mut tracks: BTreeMap<String, Track<f32>> = BTreeMap::new();
+                if let Some(path) = from {
+                    let text = std::fs::read_to_string(path).map_err(|error| {
+                        GraphError::Config(format!("blendshape node {}: {path}: {error}", self.id()))
+                    })?;
+                    let file: BTreeMap<String, Track<f32>> =
+                        serde_json::from_str(&text).map_err(|error| {
+                            GraphError::Config(format!("blendshape node {}: {path}: {error}", self.id()))
+                        })?;
+                    tracks.extend(file);
+                }
+                tracks.extend(channels.clone());
+                // Two names may drive the same channel — two aliases that
+                // share a lip, a blink and a squint that share a lid — and
+                // their weights add on it: each is a delta from the base the
+                // channel sits at when nothing is keyed.
+                let mut resolved: BTreeMap<usize, (f32, Vec<(f32, Track<f32>)>)> = BTreeMap::new();
+                for (name, track) in &tracks {
+                    for (channel, base, scale) in face_channels(rig, name)? {
+                        let entry = resolved.entry(channel).or_insert((base, Vec::new()));
+                        if (entry.0 - base).abs() > 1.0e-6 {
+                            return Err(GraphError::Config(format!(
+                                "blendshape node {}: {name} puts {} at {base}, but another name puts it at {}",
+                                self.id(),
+                                rig.channel_name(channel),
+                                entry.0
+                            )));
+                        }
+                        entry.1.push((scale, track.clone()));
+                    }
+                }
+                Box::new(Blendshape {
+                    channels: resolved
+                        .into_iter()
+                        .map(|(channel, (base, contributions))| (channel, base, contributions))
+                        .collect(),
+                })
+            }
         })
     }
 }
@@ -868,6 +934,68 @@ impl Graph {
 fn joint(rig: &Rig, name: &str) -> Result<usize, GraphError> {
     rig.joint(name)
         .ok_or_else(|| GraphError::UnknownJoint(name.to_owned()))
+}
+
+/// What a name in a `blendshape` node keys: a channel of the rig's clip (by
+/// its full path), or an alias of the asset's face table — one or more
+/// channels, each with the base it sits at and the scale the alias puts on
+/// it.
+fn face_channels(rig: &Rig, name: &str) -> Result<Vec<(usize, f32, f32)>, GraphError> {
+    if let Some(channel) = rig.channel(name) {
+        return Ok(vec![(channel, 0.0, 1.0)]);
+    }
+    if let Some(targets) = rig.face().targets(name) {
+        let mut resolved = Vec::with_capacity(targets.len());
+        for target in targets {
+            let channel = rig.channel(&target.channel).ok_or_else(|| {
+                GraphError::Config(format!(
+                    "face alias {name} names {}, which the rig's clip does not have",
+                    target.channel
+                ))
+            })?;
+            resolved.push((channel, target.base, target.scale));
+        }
+        return Ok(resolved);
+    }
+    Err(GraphError::UnknownChannel(with_nearest(rig, name)))
+}
+
+/// `name`, and the names the rig does have that look like it: the nearest
+/// channels and aliases, so a typo says what it might have meant.
+fn with_nearest(rig: &Rig, name: &str) -> String {
+    let near = nearest(rig, name);
+    if near.is_empty() {
+        return name.to_owned();
+    }
+    format!("{name}; the rig has {}", near.join(", "))
+}
+
+/// Up to five channels and aliases whose last `:`-separated part, or whole
+/// name, matches `name`'s.
+fn nearest(rig: &Rig, name: &str) -> Vec<String> {
+    let tail = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
+    if tail.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<String> = rig
+        .channels()
+        .iter()
+        .map(String::as_str)
+        .chain(rig.face().names())
+        .filter(|candidate| {
+            let last = candidate
+                .rsplit(':')
+                .next()
+                .unwrap_or(candidate)
+                .to_ascii_lowercase();
+            last == tail
+                || last.contains(&tail)
+                || candidate.to_ascii_lowercase().contains(&tail)
+        })
+        .map(str::to_owned)
+        .collect();
+    hits.truncate(5);
+    hits
 }
 
 /// A world direction a configuration gives: finite, and not zero.
