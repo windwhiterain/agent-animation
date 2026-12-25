@@ -202,10 +202,10 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
                     server.update_remotes().raise_for_status()
                 except Exception:
                     pass
-            try:
-                isolated_authoring.cleanup(isolation)
-            except Exception as error:
-                result["cleanup_error"] = str(error)
+        try:
+            isolated_authoring.cleanup(isolation)
+        except Exception as error:
+            result["cleanup_error"] = str(error)
         try:
             server.close()
         except Exception:

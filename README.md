@@ -4,12 +4,12 @@ USD skinned character loading, animation editing through `agent-editor`, and GPU
 
 ## Crates
 
-- `agent-usd`: the USD importer. Opens a stage with OpenUSD, imports skeletons, clips and skinned meshes once into plain data, evaluates joint poses and skinning matrices per frame from that data, and writes edited joint keys back to USD.
-- `agent-animation`: maps one evaluated skeleton into `agent-editor` points without giving the editor a transform hierarchy: every joint gets a world position and every controller gets its own context, and every joint the clip keys carries a switch whose group holds that joint's key points.
+- `agent-usd`: the USD importer. Opens a stage with OpenUSD, imports skeletons, clips and skinned meshes once into plain data, evaluates joint poses and skinning matrices per frame from that data, and writes edited joint keys back to USD. Its `camera` module authors a *camera bone* — a one-joint skeleton whose world transform is a camera — as ordinary USD prims; it stays camera-agnostic otherwise (no view math).
+- `agent-animation`: maps one evaluated skeleton into `agent-editor` points without giving the editor a transform hierarchy: every joint gets a world position and every controller gets its own context, and every joint the clip keys carries a switch whose group holds that joint's key points. Its `camera` module turns a camera bone's world transform into a view, and `Character` can grow one, select it for editing and look through it (`camera_bone`, `add_camera_bone`, `camera_view_projection`). See `docs/camera-bone.md`.
 - `agent-animation-render`: packs imported meshes into `agent-renderer` resources. Static geometry, joint influences and material uniforms are uploaded once; one uniform per skeleton is rewritten in place every frame. The vertex shader performs linear-blend skinning on the GPU.
 - `agent-animation-graph`: an animation graph. A node reads the animation composed so far, its own configuration and the controllers the nodes before it handed on, and answers a sparse delta — the keys it changes, and nothing else — with the handles it hands on; a graph is a stack of such nodes, and composing it gives the animation they add up to. `bake` writes that into the clip it came from. `docs/animation-graph.md` records the shape and the reasons for it.
-- `agent-animation-tool`: the command line an agent uses instead of a scratch example — `describe` a rig, `measure` a clip, `run` a graph written as JSON.
-- `agent-animation-host`: winit host combining the skinned mesh pass, editor gizmos, ID-texture picking, playback, and USD save. `VideoWriter` pipes rendered frames to `ffmpeg` as a video file; it lives here, beside the tools that drive the renderer, so no encoder is linked into the renderer.
+- `agent-animation-tool`: the command line an agent uses instead of a scratch example — `describe` a rig, `measure` a clip, `run` a graph written as JSON, `camera add`/`info` a camera bone.
+- `agent-animation-host`: winit host combining the skinned mesh pass, editor gizmos, ID-texture picking, playback, and USD save. `K` adds a camera bone from the current view, `B` switches editing between it and the character, and `V` looks through it to preview the shot. `VideoWriter` pipes rendered frames to `ffmpeg` as a video file; it lives here, beside the tools that drive the renderer, so no encoder is linked into the renderer. `clip_video` shoots through a camera bone when the asset has one.
 
 ## Run
 
@@ -37,6 +37,9 @@ Controls:
 - `Space`: tap to play or pause. Playback follows the wall clock — one time code a second — so a slow frame skips rather than playing in slow motion.
 - Hold `Space` and drag: scrub the clip's time by the vertical drag, a quarter of a time code per pixel, down is forward. The clip's ends stop it, a scrub pauses playback, and while `Space` is held no controller or camera gesture runs.
 - `Ctrl+S`: save edited USD animation layers, and the time curves into the asset's sidecar.
+- `K`: add a **camera bone** — a one-joint skeleton whose world transform is a camera — seeded from the current view, and edit it. Its switch, key points and {T, R} curves are the ones every other bone has; a key-point drag writes a camera key. If one already exists, `K` selects it. See `docs/camera-bone.md`.
+- `B`: switch editing between the camera bone and the character. The camera is a skeleton like any other, so selecting it puts its joint's switch and keys on screen.
+- `V`: look through the camera bone (preview the shot), or back to the free orbit. While the shot is on screen the view is the bone's and nothing edits or turns the camera; edit the bone's keys in the free orbit and press `V` to watch the camerawork. Playback and scrubbing still work during the preview.
 - `Esc`: exit.
 
 ## Data flow
@@ -107,7 +110,7 @@ cargo run --release -p agent-animation-host --example render_check
 cargo run -p agent-animation-host --example curve_check
 ```
 
-`clip_video` renders a clip to an H.264 file, one frame per clip time through a camera fixed on the whole motion, and needs `ffmpeg` on the PATH. It is how a motion is reviewed without a window:
+`clip_video` renders a clip to an H.264 file, one frame per clip time, and needs `ffmpeg` on the PATH. When the asset carries a camera bone the video is shot through it, so the camerawork its keys animate is what plays; without one (or with `--no-camera`) the camera is fixed on the whole motion, so a foot that slides shows. It is how a motion is reviewed without a window:
 
 ```powershell
 cargo run -p agent-animation-host --example clip_video -- examples/HumanFemale.walk.usdc --out .dev/clip.mp4
@@ -127,6 +130,15 @@ cargo run -p agent-animation-tool -- measure examples/HumanFemale.squat_pick.usd
 cargo run -p agent-animation-tool -- run --graph squat.json --out copy.usdc
 ```
 
-`docs/animation-graph.md` records the graph's shape and the reasons for it; `docs/agent-editing.md` records what authoring this clip took before it, and what the editor would have to offer for an agent to do it by asking instead of solving.
+`camera add` seeds a camera bone into a copy of an asset — framed on the motion, or placed with `--eye`/`--target` — which a graph then animates (`run --skeleton /CameraRig/Camera`) and `clip_video` shoots through. `camera info` reports the bone an asset has:
+
+```powershell
+cargo run -p agent-animation-tool -- camera add examples/HumanFemale.walk.usdc --out shot.usdc
+cargo run -p agent-animation-tool -- run --graph camera.json --skeleton /CameraRig/Camera --out shot.usdc
+cargo run -p agent-animation-host --example clip_video -- shot.usdc --out shot.mp4
+cargo run -p agent-animation-tool -- camera info shot.usdc
+```
+
+`docs/animation-graph.md` records the graph's shape and the reasons for it; `docs/agent-editing.md` records what authoring this clip took before it, and what the editor would have to offer for an agent to do it by asking instead of solving. `docs/camera-bone.md` records the camera bone: why it is a bone, its frame, how it is edited and how a video is shot through it.
 
 `curve_check` clicks a joint's switch the way a hand would: it asks for a pick at the pixel the switch is drawn at, asserts the ID texture answers with that switch rather than with the joint, presses, and checks the joint's key points came out of its group. Then it writes the viewport with the curves and the nodes into `.dev/curve_<joint>.png`, through the host's own frame.

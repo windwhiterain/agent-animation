@@ -303,6 +303,11 @@ pub struct AnimationApp {
     smoke: bool,
     smoke_checked: bool,
     control: bool,
+    /// `V`: looking through the camera bone instead of the orbit camera. A
+    /// preview of the shot — the view is the bone's, and nothing edits or turns
+    /// the camera until it is off; the creator edits the bone's keys in the free
+    /// orbit and presses `V` to watch the camerawork.
+    look_through: bool,
 }
 
 impl AnimationApp {
@@ -331,7 +336,7 @@ impl AnimationApp {
         let curves = CurveLines::new(4);
         let evaluation = character.evaluate();
         let mut camera = Camera::default();
-        frame_skeleton(&mut camera, &evaluation);
+        frame_skeleton(&mut camera, &evaluation, character.camera_bone());
         let app = Self {
             character,
             editor,
@@ -371,6 +376,7 @@ impl AnimationApp {
             smoke,
             smoke_checked: false,
             control: false,
+            look_through: false,
         };
         app.report_import();
         Ok(app)
@@ -452,11 +458,25 @@ impl AnimationApp {
         View {
             width: self.width,
             height: self.height,
-            view_projection: self
-                .camera
-                .view_projection(self.width, self.height)
-                .to_cols_array(),
+            view_projection: self.shot_view_projection().to_cols_array(),
         }
+    }
+
+    /// The view the frame is drawn through: the camera bone's when `V` is
+    /// looking through it, the orbit camera's otherwise. The far plane follows
+    /// the orbit camera's distance so a shot framed on the motion is not clipped.
+    fn shot_view_projection(&self) -> Mat4 {
+        if self.look_through {
+            let aspect = self.width.max(1) as f32 / self.height.max(1) as f32;
+            let far = (self.camera.distance() * 4.0 + 100.0).max(100.0);
+            if let Some(view_projection) =
+                self.character
+                    .camera_view_projection(FOV_Y, aspect, 0.05, far)
+            {
+                return view_projection;
+            }
+        }
+        self.camera.view_projection(self.width, self.height)
     }
 
     /// The controller gizmo's style for the frame about to be drawn.
@@ -575,7 +595,7 @@ impl AnimationApp {
         }
         if self.dirty.pose || self.dirty.camera || self.dirty.structure {
             let evaluation = self.character.evaluate();
-            let view_projection = self.camera.view_projection(self.width, self.height);
+            let view_projection = self.shot_view_projection();
             if let Err(error) =
                 self.skin
                     .update_pose(&evaluation, view_projection, &mut self.resources)
@@ -859,7 +879,7 @@ impl AnimationApp {
             }
             InputEvent::CursorMoved { x, y } => self.on_cursor_moved(x, y),
             InputEvent::Wheel { lines } => {
-                if self.camera.zoom(lines) {
+                if !self.look_through && self.camera.zoom(lines) {
                     self.dirty.camera = true;
                 }
             }
@@ -894,7 +914,10 @@ impl AnimationApp {
         // The host owns the camera gestures; the editor mirrors them so that it
         // never picks or drags while the view turns or slides — and never turns
         // or slides behind a drag.
-        self.editor.interaction_mut().orbiting = self.orbit || self.pan;
+        // Looking through the camera bone is a preview: the editor picks and
+        // drags nothing while the shot is on screen, the way it holds still
+        // while the view turns.
+        self.editor.interaction_mut().orbiting = self.orbit || self.pan || self.look_through;
         if self.editor.interaction().dragging.is_some() && self.playing {
             // A drag must not fight the clock for the pose.
             self.pause_playback();
@@ -910,6 +933,83 @@ impl AnimationApp {
             self.dirty.pose = true;
             self.dirty.editor = true;
         }
+    }
+
+    /// `V`: look through the camera bone, or back to the free orbit. A preview
+    /// of the shot: while it is on the view is the bone's and nothing edits or
+    /// turns the camera; the bone's keys are edited in the free orbit.
+    fn toggle_look_through(&mut self) {
+        if self.character.camera_bone().is_none() {
+            self.report("camera", "no camera bone; press K to add one from this view");
+            return;
+        }
+        self.look_through = !self.look_through;
+        self.dirty.camera = true;
+        self.needs_frame = true;
+        println!(
+            "{}",
+            if self.look_through {
+                "looking through the camera bone (V to edit)"
+            } else {
+                "free orbit (V previews the shot)"
+            }
+        );
+    }
+
+    /// `K`: add a camera bone seeded from the current view and edit it. The
+    /// bone is a one-joint skeleton, so its switch, key points and curves are
+    /// the ones every other bone has; `B` switches back to the character.
+    fn create_camera_bone(&mut self) {
+        if self.character.camera_bone().is_some() {
+            // Already there: just edit it.
+            self.character.select_camera_bone();
+            self.look_through = false;
+            self.dirty.editor = true;
+            self.dirty.pose = true;
+            self.needs_frame = true;
+            return;
+        }
+        let world = agent_animation::camera::world_from_look_at(
+            self.camera.eye(),
+            self.camera.target,
+            Vec3::Z,
+        );
+        match self.character.add_camera_bone(world) {
+            Ok(()) => {
+                self.look_through = false;
+                self.dirty.structure = true;
+                self.dirty.pose = true;
+                self.dirty.editor = true;
+                self.needs_frame = true;
+                println!("camera bone added; editing it (B: character, V: preview the shot)");
+            }
+            Err(error) => self.report("add camera bone", error),
+        }
+    }
+
+    /// `B`: edit the camera bone, or the character. The camera is a skeleton
+    /// like any other, so selecting it puts its joint's switch and keys on
+    /// screen; selecting the character puts the character's back.
+    fn switch_edit_skeleton(&mut self) {
+        if self.character.camera_bone().is_none() {
+            self.report("camera", "no camera bone; press K to add one from this view");
+            return;
+        }
+        if self.character.editing_camera() {
+            let character = self
+                .character
+                .scene()
+                .skeletons
+                .iter()
+                .find(|skeleton| !agent_usd::camera::is_camera(skeleton))
+                .map(|skeleton| skeleton.path.clone());
+            self.character.select_skeleton(character);
+        } else {
+            self.character.select_camera_bone();
+        }
+        self.dirty.editor = true;
+        self.dirty.pose = true;
+        self.needs_frame = true;
     }
 
     /// `C`: put every switch's points away, or bring back the joints that had
@@ -940,6 +1040,11 @@ impl AnimationApp {
         // and cleared only where the cursor may have jumped.
         match button {
             PointerButton::Secondary => {
+                // The shot is the camera bone's; the orbit gesture is off while
+                // it is on screen.
+                if self.look_through {
+                    return;
+                }
                 self.orbit = pressed;
                 if pressed {
                     self.pan = false;
@@ -947,6 +1052,9 @@ impl AnimationApp {
                 }
             }
             PointerButton::Middle => {
+                if self.look_through {
+                    return;
+                }
                 self.pan = pressed;
                 if pressed {
                     self.orbit = false;
@@ -1057,6 +1165,30 @@ impl AnimationApp {
             if let Err(error) = self.character.save() {
                 self.report("animation save", error);
             }
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = event
+            && event.state == ElementState::Pressed
+            && !event.repeat
+            && let winit::keyboard::Key::Character(character) = &event.logical_key
+            && character.eq_ignore_ascii_case("v")
+        {
+            self.toggle_look_through();
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = event
+            && event.state == ElementState::Pressed
+            && !event.repeat
+            && let winit::keyboard::Key::Character(character) = &event.logical_key
+            && character.eq_ignore_ascii_case("k")
+        {
+            self.create_camera_bone();
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = event
+            && event.state == ElementState::Pressed
+            && !event.repeat
+            && let winit::keyboard::Key::Character(character) = &event.logical_key
+            && character.eq_ignore_ascii_case("b")
+        {
+            self.switch_edit_skeleton();
         }
         if let Some(input) = input_from_window_event(event) {
             self.on_input(input);
@@ -1284,6 +1416,72 @@ mod tests {
         });
         app.on_space_key(false);
         assert!(!app.is_playing());
+    }
+
+    /// `K` grows a camera bone from the current view and edits it; `V` previews
+    /// the shot through the bone (refusing the orbit gesture meanwhile); `B`
+    /// switches back to the character; and the bone survives a save and reopen.
+    #[test]
+    fn a_camera_bone_is_added_previewed_and_kept() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-animation-host-camera-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let asset = directory.join("skin_character.usda");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/skin_character.usda");
+        std::fs::copy(&source, &asset).unwrap();
+        let mut app = AnimationApp::new(&asset, false).unwrap();
+        app.prepare_frame();
+        assert!(app.character.camera_bone().is_none());
+
+        // K adds the bone, seeded from this view, and edits it.
+        app.create_camera_bone();
+        app.prepare_frame();
+        assert!(app.character.camera_bone().is_some());
+        assert!(app.character.editing_camera());
+        assert!(!app.look_through);
+        let seeded = app.shot_view_projection();
+
+        // Move the orbit camera away, so the shot (the bone's) and the orbit
+        // view are no longer the same picture.
+        app.camera.orbit(200.0, 50.0);
+        let orbit_now = app.camera.view_projection(app.width, app.height);
+        let differs = |a: Mat4, b: Mat4| {
+            a.to_cols_array()
+                .iter()
+                .zip(b.to_cols_array())
+                .any(|(a, b)| (a - b).abs() > 1.0e-4)
+        };
+        assert!(differs(seeded, orbit_now));
+
+        // V previews the bone's shot, not the moved orbit; the orbit gesture is
+        // refused while the shot is on screen.
+        app.toggle_look_through();
+        assert!(app.look_through);
+        let shot = app.shot_view_projection();
+        assert!(differs(shot, orbit_now), "the preview is the bone's view");
+        assert!(!differs(shot, seeded), "the bone still looks where it was seeded");
+        app.on_input(InputEvent::PointerButton {
+            button: PointerButton::Secondary,
+            pressed: true,
+        });
+        assert!(!app.orbit, "the orbit gesture is off during the preview");
+        app.toggle_look_through();
+        assert!(!app.look_through);
+
+        // B switches back to the character.
+        app.switch_edit_skeleton();
+        app.prepare_frame();
+        assert!(!app.character.editing_camera());
+
+        // The bone survives a save and reopen.
+        app.character.save().unwrap();
+        let reopened = AnimationApp::new(&asset, false).unwrap();
+        assert!(reopened.character.camera_bone().is_some());
+
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
@@ -2227,11 +2425,20 @@ mod tests {
     }
 }
 
-fn frame_skeleton(camera: &mut Camera, evaluation: &agent_animation::Evaluation) {
+fn frame_skeleton(
+    camera: &mut Camera,
+    evaluation: &agent_animation::Evaluation,
+    camera_bone: Option<usize>,
+) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut count = 0usize;
-    for skeleton in &evaluation.skeletons {
+    for (index, skeleton) in evaluation.skeletons.iter().enumerate() {
+        // The camera bone is the viewpoint, not part of the motion framed: a
+        // camera far down a track would otherwise stretch the bounds to itself.
+        if Some(index) == camera_bone {
+            continue;
+        }
         for matrix in &skeleton.world {
             let point = matrix.w_axis.truncate();
             min = min.min(point);

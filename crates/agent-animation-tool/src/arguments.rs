@@ -42,6 +42,11 @@ impl Arguments {
         self.positional.first().map(String::as_str)
     }
 
+    /// The positional argument at `index`, if there is one.
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.positional.get(index).map(String::as_str)
+    }
+
     /// The value of an option, if it was given.
     pub fn value(&self, name: &str) -> Option<&str> {
         self.options

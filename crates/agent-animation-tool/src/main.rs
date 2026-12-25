@@ -43,6 +43,7 @@ macro_rules! say {
 
 mod arguments;
 mod asset;
+mod camera;
 mod corner;
 mod describe;
 mod jumps;
@@ -56,6 +57,8 @@ mod run;
 use arguments::Arguments;
 
 const USAGE: &str = "usage:
+  agent-animation-tool camera   add <asset> --out <copy> [--eye x,y,z --target x,y,z]
+      [--yaw R] [--pitch R] [--distance D] [--start T] [--end T] | info <asset>
   agent-animation-tool describe <asset> [--skeleton <path>] [--json]
   agent-animation-tool measure  <asset> [--skeleton <path>] [--from T] [--to T] [--step S] [--json]
       (--distance <joint>:<x>,<y>,<z> | --height <joint>:<ground>
@@ -86,6 +89,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = Arguments::parse(arguments)?;
     match command.as_str() {
         "describe" => describe::describe(&arguments),
+        "camera" => camera::camera(&arguments),
         "measure" => measure::measure(&arguments),
         "jumps" => jumps::jumps(&arguments),
         "layers" => layers::layers(&arguments),

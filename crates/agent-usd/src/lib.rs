@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use glam::Mat4;
 
 mod author;
+pub mod camera;
 mod diagnostics;
 mod evaluate;
 mod import;

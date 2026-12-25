@@ -7,8 +7,11 @@
 //! ```
 //!
 //! Each frame is the character at one clip time, rendered offscreen and piped to
-//! `ffmpeg`. The camera does not move and is framed on the whole motion, so a
-//! foot that slides shows. `--fps` is the rate the video plays at and defaults
+//! `ffmpeg`. When the asset carries a **camera bone** — a one-joint skeleton
+//! whose world transform is a camera, edited like any other bone — the video is
+//! shot through it, so the camerawork its keys animate is what plays; without
+//! one (or with `--no-camera`) the camera does not move and is framed on the
+//! whole motion, so a foot that slides shows. `--fps` is the rate the video plays at and defaults
 //! to the asset's own time-code rate; `--step` is the clip time between two
 //! frames and defaults to one time code, so the clip plays as fast as the asset
 //! says it does. Twice that plays it at double speed.
@@ -34,10 +37,11 @@ struct Options {
     height: u32,
     yaw: f32,
     pitch: f32,
+    no_camera: bool,
 }
 
 const USAGE: &str = "usage: clip_video [asset.usdc] [--out clip.mp4] [--start 101] [--end 129] \
-    [--fps 24] [--step 1] [--width 960] [--height 720] [--yaw 0.65] [--pitch 0.25]";
+    [--fps 24] [--step 1] [--width 960] [--height 720] [--yaw 0.65] [--pitch 0.25] [--no-camera]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse(std::env::args().skip(1))?;
@@ -69,7 +73,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut resources,
     )?;
 
-    let view_projection = camera(&mut character, &times, &options);
+    // A camera bone shoots the video through its animated transform; without
+    // one the camera is fixed on the whole motion. Either way the far plane is
+    // sized from the motion's bounds so nothing the camera sees is clipped.
+    let (center, radius) = motion_bounds(&mut character, &times);
+    let use_camera = !options.no_camera && character.camera_bone().is_some();
+    let far = (radius * 4.0 + 100.0).max(100.0);
+    let fixed = fixed_camera(center, radius, &options);
+    let aspect = options.width as f32 / options.height as f32;
+    if use_camera {
+        println!("shooting through the camera bone");
+    }
     let output = Path::new(&options.out);
     if let Some(directory) = output
         .parent()
@@ -81,6 +95,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for time in &times {
         character.set_time(*time);
         let evaluation = character.evaluate();
+        let view_projection = if use_camera {
+            character
+                .camera_view_projection(FOV_Y, aspect, 0.05, far)
+                .unwrap_or(fixed)
+        } else {
+            fixed
+        };
         skin.update_pose(&evaluation, view_projection, &mut resources)?;
         let png = renderer.render_png(skin.graph(), &resources, options.width, options.height)?;
         video.write_frame(&png)?;
@@ -107,6 +128,7 @@ fn parse(
         height: 720,
         yaw: 0.65,
         pitch: 0.25,
+        no_camera: false,
     };
     let mut start = None;
     let mut end = None;
@@ -126,6 +148,7 @@ fn parse(
             "--height" => options.height = value("--height")?.parse()?,
             "--yaw" => options.yaw = value("--yaw")?.parse()?,
             "--pitch" => options.pitch = value("--pitch")?.parse()?,
+            "--no-camera" => options.no_camera = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -162,13 +185,23 @@ fn stage_rate(asset: &str) -> f64 {
         .unwrap_or(24.0)
 }
 
-/// A fixed camera that holds every joint of every sampled frame.
-fn camera(character: &mut Character, times: &[f64], options: &Options) -> Mat4 {
+/// The vertical field of view the video is shot with, matching the viewport.
+const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
+
+/// The centre and half-diagonal of every joint of every sampled frame: what a
+/// fixed camera frames, and what sizes the far plane a camera bone draws with.
+/// The camera bone's own joints are left out — a camera far down a track would
+/// otherwise stretch the bounds to itself.
+fn motion_bounds(character: &mut Character, times: &[f64]) -> (Vec3, f32) {
+    let camera = character.camera_bone();
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for time in times {
         character.set_time(*time);
-        for pose in &character.evaluate().skeletons {
+        for (index, pose) in character.evaluate().skeletons.iter().enumerate() {
+            if Some(index) == camera {
+                continue;
+            }
             for matrix in &pose.world {
                 let point = matrix.w_axis.truncate();
                 min = min.min(point);
@@ -176,9 +209,16 @@ fn camera(character: &mut Character, times: &[f64], options: &Options) -> Mat4 {
             }
         }
     }
-    let center = (min + max) * 0.5;
-    let radius = min.distance(max) * 0.5;
-    let distance = (radius / (std::f32::consts::FRAC_PI_4 * 0.5).tan() * 1.2).max(2.0);
+    if !min.is_finite() {
+        return (Vec3::ZERO, 1.0);
+    }
+    ((min + max) * 0.5, min.distance(max) * 0.5)
+}
+
+/// A fixed camera that holds the whole motion, for an asset with no camera
+/// bone (or `--no-camera`).
+fn fixed_camera(center: Vec3, radius: f32, options: &Options) -> Mat4 {
+    let distance = (radius / (FOV_Y * 0.5).tan() * 1.2).max(2.0);
     let eye = center
         + Vec3::new(
             distance * options.yaw.sin() * options.pitch.cos(),
@@ -187,7 +227,7 @@ fn camera(character: &mut Character, times: &[f64], options: &Options) -> Mat4 {
         );
     let view = Mat4::look_at_rh(eye, center, Vec3::Z);
     let projection = Mat4::perspective_rh(
-        std::f32::consts::FRAC_PI_4,
+        FOV_Y,
         options.width as f32 / options.height as f32,
         0.05,
         (distance * 4.0 + 100.0).max(100.0),

@@ -7,6 +7,7 @@
 //! and hands edited controller data back as joint keys.
 
 mod axes;
+pub mod camera;
 mod curve;
 mod time;
 
