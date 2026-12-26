@@ -57,17 +57,17 @@
 //! How the rig stands is read from the asset: which way the hips face, where
 //! the ground is, where the ankles and toe tips are, and the pelvis' own axes,
 //! which the places in its frame are written in. `--json` prints the same
-//! graph for `agent-animation-tool run`.
+//! graph for `run_graph`.
 
 use std::collections::BTreeMap;
 
 use agent_animation::MainAxes;
 use agent_animation_graph::{
     AnchorConfig, Animation, AxisConfig, Curve, GraphConfig, IkComponentConfig, IkConstraintConfig,
-    IkLimitConfig, IkParameterConfig, IkTargetConfig, Measure, NodeConfig, OrientationConfig, Rig,
-    Spans, Times, Track, animated_skeleton, bake, ground, measure, quat, swing_twist,
-};
-use agent_usd::{CharacterScene, SkeletonDef, SkeletonPose, Stage};
+    IkLimitConfig, IkParameterConfig, IkTargetConfig, Measure, MixClipConfig, NodeConfig,
+    OrientationConfig, Rig, Times, Track, animated_skeleton, bake, ground, measure, quat,
+    swing_twist,
+};use agent_usd::{CharacterScene, SkeletonDef, SkeletonPose, Stage};
 use glam::{Mat3, Quat, Vec3};
 
 /// The first and last time code of the authored clip.
@@ -374,6 +374,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scene = CharacterScene::import(&stage)?;
     let stack = config.build()?.compose()?;
     let solved = stack.animation();
+    let summary = solved.curve_summary();
+    println!(
+        "curves after graph (step 1): {} sampled uniformly on the operation grid, {} still sparse authored",
+        summary.sampled, summary.authored
+    );
     let report = bake(&mut scene, &stage, skeleton, stack.rig(), solved)?;
     stage.set_time_range(FIRST, LAST)?;
     scene.save(&stage)?;
@@ -1169,11 +1174,84 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
         .map(|node| node.id().to_owned())
         .unwrap_or_else(|| "char".to_owned());
     nodes.push(coarse_body(stand, "coarse".to_owned(), last_input));
-    let coarse_id = nodes
-        .last()
-        .map(|node| node.id().to_owned())
-        .unwrap_or_else(|| "coarse".to_owned());
-    nodes.push(fine_body(stand, "fine".to_owned(), coarse_id));
+    // The fine layer is solved a stretch at a time: the contacts are in force
+    // for parts of the clip only, and a constraint holds at every time its
+    // node is given. So each stretch is cut out of the coarse solve by a mix,
+    // solved with the contacts that hold there, and the stretches are laid
+    // back over one clip in order.
+    let stretches: [((f64, f64), Contacts); 5] = [
+        (
+            (FIRST, TOE_OFF),
+            Contacts {
+                standing: true,
+                fist: false,
+            },
+        ),
+        (
+            (TOE_OFF + 1.0, TOUCHDOWN - 1.0),
+            Contacts {
+                standing: false,
+                fist: false,
+            },
+        ),
+        (
+            (TOUCHDOWN, FIST_DOWN.1 - 1.0),
+            Contacts {
+                standing: true,
+                fist: false,
+            },
+        ),
+        (
+            (FIST_DOWN.1, ARM_RELEASE.0),
+            Contacts {
+                standing: true,
+                fist: true,
+            },
+        ),
+        (
+            (ARM_RELEASE.0 + 1.0, LAST),
+            Contacts {
+                standing: true,
+                fist: false,
+            },
+        ),
+    ];
+    let mut solved: Vec<(String, f64, f64)> = Vec::with_capacity(stretches.len());
+    for (index, &((start, end), contacts)) in stretches.iter().enumerate() {
+        let cut_id = format!("cut{index}");
+        nodes.push(NodeConfig::Mix {
+            id: cut_id.clone(),
+            inputs: vec!["coarse".to_owned()],
+            clips: vec![MixClipConfig {
+                input: "coarse".to_owned(),
+                from: Some(start),
+                to: Some(end),
+                at: Some(start),
+                stretch: None,
+                duration: None,
+                blend: None,
+            }],
+        });
+        let fine_id = format!("fine{index}");
+        nodes.push(fine_body(stand, fine_id.clone(), cut_id, contacts));
+        solved.push((fine_id, start, end));
+    }
+    nodes.push(NodeConfig::Mix {
+        id: "back".to_owned(),
+        inputs: solved.iter().map(|(id, _, _)| id.clone()).collect(),
+        clips: solved
+            .iter()
+            .map(|(id, start, end)| MixClipConfig {
+                input: id.clone(),
+                from: Some(*start),
+                to: Some(*end),
+                at: Some(*start),
+                stretch: None,
+                duration: None,
+                blend: None,
+            })
+            .collect(),
+    });
     // The right hand closes into a fist as it comes down to the ground.
     for (index, joint) in [
         "RIndex", "RIndexMid", "RIndexTip", "RMiddle", "RMiddleMid", "RMiddleTip", "RRing",
@@ -1194,52 +1272,51 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             emit: None,
         });
     }
-
     GraphConfig {
         times: times(),
         nodes: with_char_import(nodes, source),
     }
 }
 
-/// The exact contacts: the ankles where the feet stand and the right wrist
-/// where the fist is on the ground, each inside its own spans. A constraint
-/// has no weight: the solve meets it exactly or it fails and says which joint
-/// is off and by how far.
-fn contact_constraints(stand: &Stand) -> Vec<IkConstraintConfig> {
-    // What touches is a constraint: each ankle where its foot stands, from the
-    // first time to the one the foot leaves the ground and from the one it
-    // lands to the last, and the right wrist where the fist is on the ground.
-    // A constraint has no weight: the solve meets it exactly or it fails and
-    // says which joint is off and by how far, and it is in force only inside
-    // its spans — in the air the foot is free, and the curve it follows there
-    // is a target.
-    let spans = |pairs: &[(f64, f64)]| {
-        Spans::new(pairs.to_vec()).unwrap_or_else(|error| panic!("{error}"))
-    };
-    let held = |joint: &str, position: AnchorConfig, active: Spans| IkConstraintConfig::Position {
-        joint: joint.to_owned(),
-        position,
-        active,
-    };
-    let standing = spans(&[(FIRST, TOE_OFF), (TOUCHDOWN, LAST)]);
+/// Which contacts are in force in a stretch of the fine solve.
+#[derive(Clone, Copy)]
+struct Contacts {
+    /// Both ankles where the feet stand.
+    standing: bool,
+    /// The right wrist where the fist is on the ground.
+    fist: bool,
+}
+
+/// The exact contacts in force in a stretch of the fine solve: the ankles
+/// where the feet stand and, in the stretch that lands on the fist, the right
+/// wrist where it is on the ground. A constraint has no weight: the solve
+/// meets it exactly or it fails and says which joint is off and by how far.
+/// It holds at every sampled time of the node, which is why the fine solve is
+/// cut into the stretches the contacts are in force for: in the air the feet
+/// are free, and the curve they follow there is a target.
+fn contact_constraints(stand: &Stand, contacts: Contacts) -> Vec<IkConstraintConfig> {
     let mut constraints = Vec::new();
-    for side in [LEFT, RIGHT] {
-        constraints.push(held(
-            ["LFoot", "RFoot"][side],
-            AnchorConfig::Path(every_time(|time| stand.ankle_at(side, time).to_array())),
-            standing.clone(),
-        ));
+    if contacts.standing {
+        for side in [LEFT, RIGHT] {
+            constraints.push(IkConstraintConfig::Position {
+                joint: ["LFoot", "RFoot"][side].to_owned(),
+                position: AnchorConfig::Path(every_time(|time| {
+                    stand.ankle_at(side, time).to_array()
+                })),
+            });
+        }
     }
     // The right wrist is a contact too: the fist is on the ground for as long
     // as the landing pose is held, and the landing folds the torso flat over
     // the thighs so the shoulder comes down far enough for the arm to put it
     // there. A contact the arm cannot reach is a contact the solve cannot
     // meet, and it says so.
-    constraints.push(held(
-        "RHand",
-        AnchorConfig::Point(stand.fist.to_array()),
-        spans(&[(FIST_DOWN.1, ARM_RELEASE.0)]),
-    ));
+    if contacts.fist {
+        constraints.push(IkConstraintConfig::Position {
+            joint: "RHand".to_owned(),
+            position: AnchorConfig::Point(stand.fist.to_array()),
+        });
+    }
     constraints
 }
 
@@ -1251,12 +1328,10 @@ fn bone_constraints(stand: &Stand) -> Vec<IkConstraintConfig> {
     for joint in &stand.bones {
         constraints.push(IkConstraintConfig::Bone {
             joint: joint.clone(),
-            active: Spans::always(),
         });
     }
     constraints
 }
-
 /// Everything the motion asks for is a target: where each end is to go, where
 /// each knee and elbow folds to carry it there, and — when `toes` is set — where
 /// each toe tip is, which is what keeps each foot flat where it stands.
@@ -1417,15 +1492,12 @@ fn body_node(
     stand: &Stand,
     parameters: Vec<IkParameterConfig>,
     targets: Vec<IkTargetConfig>,
-    contacts: bool,
+    contacts: Contacts,
     warm_weight: f32,
 ) -> NodeConfig {
     let mut constraints = bone_constraints(stand);
-    if contacts {
-        constraints.extend(contact_constraints(stand));
-    }
-    let limits = body_limits(&parameters);
-    NodeConfig::IkGeneral {
+    constraints.extend(contact_constraints(stand, contacts));
+    let limits = body_limits(&parameters);    NodeConfig::IkGeneral {
         id,
         input,
         parameters,
@@ -1446,7 +1518,8 @@ fn body_node(
 
 /// The coarse solve: the limbs, with fewer degrees of freedom. It carries the
 /// same temporal prior as the fine layer so the folds it finds are continuous
-/// across times, not a fresh answer to every frame.
+/// across times, not a fresh answer to every frame. No contact is a constraint
+/// in it: it is one node over the whole clip.
 fn coarse_body(stand: &Stand, id: String, input: String) -> NodeConfig {
     body_node(
         id,
@@ -1454,17 +1527,21 @@ fn coarse_body(stand: &Stand, id: String, input: String) -> NodeConfig {
         stand,
         coarse_parameters(),
         body_targets(stand, false),
-        false,
+        Contacts {
+            standing: false,
+            fist: false,
+        },
         COARSE_WARM_WEIGHT,
     )
 }
 
-/// The fine solve: every joint free, the detail. The warm start stays on and
+/// The fine solve of one stretch: every joint free, the detail, with the
+/// contacts that are in force in that stretch. The warm start stays on and
 /// is also a temporal prior: the previous time's delta starts this time's solve
 /// and the loss prefers this time's delta to stay near it. The body joints are
 /// held to the world orientation the nodes wrote by targets, so the fine motion
 /// refines the contacts and limbs rather than inventing a new trend.
-fn fine_body(stand: &Stand, id: String, input: String) -> NodeConfig {
+fn fine_body(stand: &Stand, id: String, input: String, contacts: Contacts) -> NodeConfig {
     let mut targets = body_targets(stand, true);
     // An orientation target that names the joint itself reads the animation
     // this node is handed, and the coarse layer before it left the body where
@@ -1484,11 +1561,10 @@ fn fine_body(stand: &Stand, id: String, input: String) -> NodeConfig {
         stand,
         fine_parameters(),
         targets,
-        true,
+        contacts,
         FINE_WARM_WEIGHT,
     )
 }
-
 /// Where the hips are at `time`: centimetres behind and above the stand.
 ///
 /// The crouch eases down, the push is a constant acceleration that ends with

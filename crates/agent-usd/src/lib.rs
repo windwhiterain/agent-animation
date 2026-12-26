@@ -33,12 +33,14 @@ pub mod assemble;
 pub mod camera;
 mod diagnostics;
 mod evaluate;
-mod import;mod math;
+mod import;
+mod math;
 pub mod spline;
+mod textures;
+pub mod units;
 mod weights;
 
-pub use assemble::{append_asset, copy_asset};
-pub use diagnostics::{Diagnostic, ImportError};
+pub use assemble::{append_asset, copy_asset};pub use diagnostics::{Diagnostic, ImportError};
 pub use spline::JointRate;
 pub use weights::{ReducedInfluences, reduce_influences};
 /// The most joint influences per vertex the renderer's widest vertex format
@@ -459,14 +461,71 @@ pub struct Truncation {
     pub dropped_max_weight: f32,
 }
 
-/// Where a mesh's colour could come from. A slot only: nothing here is
-/// interpreted yet, and the renderer keeps its constant material for now.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// How a `UsdUVTexture` repeats or clamps coordinates outside `[0, 1]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureWrap {
+    #[default]
+    Repeat,
+    Clamp,
+    Mirror,
+}
+
+/// One base-colour image map read from a material's `UsdUVTexture`.
+///
+/// Only the base-colour channel is read today: the file, the UV set it samples,
+/// the output scale/bias, wrap modes and whether the file is sRGB-encoded. The
+/// pixels themselves are loaded by the renderer; import never opens the image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialTexture {
+    /// The file asset path as authored in the stage.
+    pub file: String,
+    /// The same path resolved against the stage's own directory when it is
+    /// relative. This is what the renderer opens; `file` is kept for diagnostics.
+    pub path: String,
+    /// The primvar the texture's `st` reader names (usually `st`).
+    pub uv_primvar: String,
+    /// `UsdUVTexture` `inputs:scale` (default 1).
+    pub scale: [f32; 4],
+    /// `UsdUVTexture` `inputs:bias` (default 0).
+    pub bias: [f32; 4],
+    pub wrap_s: TextureWrap,
+    pub wrap_t: TextureWrap,
+    /// Whether the file stores sRGB-encoded colour that must be decoded to
+    /// linear before lighting.
+    pub srgb: bool,
+}
+
+impl Default for MaterialTexture {
+    fn default() -> Self {
+        Self {
+            file: String::new(),
+            path: String::new(),
+            uv_primvar: "st".into(),
+            scale: [1.0; 4],
+            bias: [0.0; 4],
+            wrap_s: TextureWrap::Repeat,
+            wrap_t: TextureWrap::Repeat,
+            srgb: true,
+        }
+    }
+}
+
+/// What a mesh's material says about its base colour.
+///
+/// `display_color` is the authored `primvars:displayColor` fallback.
+/// `base_color_factor` is the constant `UsdPreviewSurface.diffuseColor`/`baseColor`
+/// factor when the material authors one, and `base_color_texture` is the image
+/// map when that input is connected to a `UsdUVTexture`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MaterialHint {
     /// `primvars:displayColor` / `displayColor`, if authored.
     pub display_color: Option<[f32; 3]>,
+    /// Constant `diffuseColor` / `baseColor` factor of a `UsdPreviewSurface`.
+    pub base_color_factor: Option<[f32; 3]>,
+    /// Base-colour image map, when the surface's colour input is connected to a
+    /// `UsdUVTexture`.
+    pub base_color_texture: Option<MaterialTexture>,
 }
-
 /// One blend shape target: how far one channel moves the points it moves.
 ///
 /// The store is sparse the way USD's is: `offsets[i]` is what
@@ -498,6 +557,10 @@ pub struct MeshDef {
     /// count, computed from the triangles otherwise (see
     /// [`Diagnostic::NormalsComputed`]).
     pub normals: Option<Vec<[f32; 3]>>,
+    /// Per-point texture coordinates (`primvars:st` or the material's UV
+    /// primvar), when the mesh authors one. A `faceVarying` primvar shares one
+    /// vertex's coordinates: the first corner authored for that point wins.
+    pub uvs: Option<Vec<[f32; 2]>>,
     /// Triangle list, three indices per triangle.
     pub indices: Vec<u32>,
     pub skin: SkinDef,
@@ -575,9 +638,8 @@ pub struct CharacterScene {
 impl CharacterScene {
     /// Read a stage into plain data. One pass; nothing here reads USD again.
     pub fn import(stage: &Stage) -> Result<Self, ImportError> {
-        import::import(stage.inner())
+        import::import(stage.inner(), stage.source())
     }
-
     /// Evaluate one skeleton at `time` (in stage time codes). Each joint of an
     /// animated track is on the curve of the [`spline`] module: its translation
     /// and rotation splined through their own keys, its scale linear.

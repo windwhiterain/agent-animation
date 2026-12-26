@@ -2,6 +2,8 @@
 .dev/
 /examples/HumanFemale.walk.usdc
 /examples/HumanFemale.squat_pick.usdc
+/examples/HumanFemale.static.usdc
+/examples/HumanFemale.static.axes.json
 /benchmark/.staging/
 /benchmark/runs/*/
 /benchmark/runs/*.json
@@ -10,3 +12,4 @@
 /.agents/skills/*/.venv/
 /.agents/skills/*/.cache/
 **/__pycache__/
+/assets/

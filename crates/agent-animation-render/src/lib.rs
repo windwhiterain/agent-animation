@@ -35,9 +35,25 @@ use agent_renderer_core::{
     TextureUsage, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayoutSpec,
     VertexFormat, VertexStepMode,
 };
-use agent_usd::{CharacterScene, Interpolation, MAX_JOINTS, MeshDef, SkeletonPose, SkinningMethod};
+use agent_usd::{
+    CharacterScene, Interpolation, MAX_JOINTS, MaterialTexture, MeshDef, SkeletonPose,
+    SkinningMethod, TextureWrap,
+};
 use glam::{Mat4, Vec3};
 use thiserror::Error;
+
+mod bones;
+mod curves;
+mod layer;
+mod texture;
+
+pub use bones::{
+    BoneLines, BoneReport, BoneStyle, DEFAULT_COLOR, DEFAULT_RADIUS, DEFAULT_WIDTH, name_matches,
+};
+pub use curves::{
+    CURVE_WIDTH, CurveLines, CurveStyle, KEY_NODE_COLOR, NODE_RADIUS, ROTATION_COLOR, SPOKE_WIDTH,
+    TIME_NODE_COLOR, TRANSLATION_COLOR,
+};
 
 const NAMESPACE: u32 = 2;
 const DEPTH: TextureId = TextureId::new((NAMESPACE << 16) | 1);
@@ -61,9 +77,10 @@ const SKELETON_HEADER_SIZE: usize = 64 + 16 + 16;
 const SKIN_SIZE: usize = 128;
 /// The whole per-skeleton uniform: everything that changes between frames.
 const SKELETON_UNIFORM_SIZE: usize = SKELETON_HEADER_SIZE + MAX_JOINTS * SKIN_SIZE;
-/// `geom_bind` + `geom_normal` + `base_color` + the morph flag: everything
-/// that never changes for a mesh. This is `struct Material` in the shaders.
-const MATERIAL_UNIFORM_SIZE: usize = 64 + 64 + 16 + 16;
+/// `geom_bind` + `geom_normal` + `base_color` + the morph/texture flag pack +
+/// texture scale, bias and wrap: everything that never changes for a mesh.
+/// This is `struct Material` in the shaders.
+const MATERIAL_UNIFORM_SIZE: usize = 64 + 64 + 16 + 16 + 16 + 16 + 16;
 /// One sparse blendshape entry: position delta (12 bytes) and channel (4).
 /// This is `struct MorphEntry` in the vertex shader.
 const MORPH_ENTRY_SIZE: usize = 16;
@@ -79,6 +96,11 @@ const MESH_SLOT_BASE: u32 = 16;
 const MESH_SLOT_STRIDE: u32 = 6;
 /// The first id reserved for per-skeleton buffers, above every mesh slot.
 const SKELETON_SLOT_BASE: u32 = 1 << 14;
+/// The first id reserved for decoded base-colour textures (RGBA8 storage
+/// buffers), above the skeleton slots.
+const TEXTURE_SLOT_BASE: u32 = 1 << 15;
+/// How many texture buffers the fixed slots hold before the namespace is full.
+const MAX_TEXTURES: usize = u16::MAX as usize + 1 - TEXTURE_SLOT_BASE as usize;
 /// Each skeleton occupies its pose uniform and its blend shape weights.
 const SKELETON_SLOT_STRIDE: u32 = 2;
 /// How many meshes the fixed slots hold before they would reach the skeleton
@@ -230,6 +252,50 @@ pub struct SyncReport {
     pub skeletons: usize,
     /// Every skip and every degraded path, in the order they were found.
     pub diagnostics: Vec<String>,
+}
+
+/// One decoded base-colour image uploaded as a storage buffer.
+#[derive(Clone, Debug)]
+struct LoadedTexture {
+    buffer: BufferId,
+    width: u32,
+    height: u32,
+}
+
+/// The texture parameters one mesh's material uniform and bind group carry.
+#[derive(Clone, Copy, Debug)]
+struct MeshMaterialTexture {
+    buffer: BufferId,
+    width: u32,
+    height: u32,
+    scale: [f32; 4],
+    bias: [f32; 4],
+    wrap_s: f32,
+    wrap_t: f32,
+    srgb: bool,
+}
+
+impl MeshMaterialTexture {
+    fn from_material(texture: &MaterialTexture, loaded: &LoadedTexture) -> Self {
+        Self {
+            buffer: loaded.buffer,
+            width: loaded.width,
+            height: loaded.height,
+            scale: texture.scale,
+            bias: texture.bias,
+            wrap_s: wrap_code(texture.wrap_s),
+            wrap_t: wrap_code(texture.wrap_t),
+            srgb: texture.srgb,
+        }
+    }
+}
+
+fn wrap_code(wrap: TextureWrap) -> f32 {
+    match wrap {
+        TextureWrap::Repeat => 0.0,
+        TextureWrap::Clamp => 1.0,
+        TextureWrap::Mirror => 2.0,
+    }
 }
 
 /// A mesh that made it into the graph.
@@ -431,6 +497,9 @@ impl SkinRenderer {
         }];
         let mut uploaded = 0;
         let mut skipped = 0;
+        let mut textures: std::collections::BTreeMap<String, LoadedTexture> =
+            std::collections::BTreeMap::new();
+        let mut next_texture_slot = TEXTURE_SLOT_BASE;
         for (index, mesh) in scene.meshes.iter().enumerate() {
             // The channels of the clip the mesh's skeleton is bound to: what a
             // blend shape target's name resolves to.
@@ -441,7 +510,82 @@ impl SkinRenderer {
                 .and_then(|map| scene.clips.get(map.clip))
                 .map(|clip| clip.channels.as_slice())
                 .unwrap_or(&[]);
-            match build_mesh(index, mesh, &self.skeletons, channels, resources) {
+
+            let material_texture = match mesh
+                .material
+                .as_ref()
+                .and_then(|material| material.base_color_texture.as_ref())
+            {
+                Some(texture) => {
+                    let has_uvs = mesh
+                        .uvs
+                        .as_ref()
+                        .is_some_and(|uvs| uvs.len() == mesh.positions.len());
+                    if !has_uvs {
+                        self.diagnose(format!(
+                            "mesh {} names base colour texture {} but has no matching UVs; \
+                             its flat colour is used",
+                            mesh.path, texture.file
+                        ));
+                        None
+                    } else {
+                        let key = texture.path.clone();
+                        if let Some(loaded) = textures.get(&key) {
+                            Some(MeshMaterialTexture::from_material(texture, loaded))
+                        } else {
+                            match texture::load(std::path::Path::new(&texture.path)) {
+                                Ok(decoded) => {
+                                    if next_texture_slot as usize
+                                        >= TEXTURE_SLOT_BASE as usize + MAX_TEXTURES
+                                    {
+                                        self.diagnose(
+                                            "too many distinct base colour textures; the rest \
+                                             fall back to their flat colour"
+                                                .to_owned(),
+                                        );
+                                        None
+                                    } else {
+                                        let buffer = texture_buffer_id(next_texture_slot);
+                                        next_texture_slot += 1;
+                                        resources.insert_buffer(
+                                            buffer,
+                                            decoded.packed(),
+                                            BufferUsage::STORAGE,
+                                        );
+                                        let loaded = LoadedTexture {
+                                            buffer,
+                                            width: decoded.width,
+                                            height: decoded.height,
+                                        };
+                                        let material =
+                                            MeshMaterialTexture::from_material(texture, &loaded);
+                                        textures.insert(key, loaded);
+                                        Some(material)
+                                    }
+                                }
+                                Err(error) => {
+                                    self.diagnose(format!(
+                                        "mesh {}: base colour texture {} could not be read \
+                                         ({error}); its flat colour is used",
+                                        mesh.path, texture.file
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            match build_mesh(
+                index,
+                mesh,
+                &self.skeletons,
+                channels,
+                material_texture.as_ref(),
+                resources,
+            ) {
                 Ok((draw, slot)) => {
                     passes.push(Pass::Draw(draw));
                     self.meshes.push(slot);
@@ -610,6 +754,10 @@ fn skeleton_weights_id(index: usize) -> BufferId {
     )
 }
 
+fn texture_buffer_id(slot: u32) -> BufferId {
+    BufferId::new((NAMESPACE << 16) | slot)
+}
+
 fn tier_index(influences: u8) -> usize {
     TIERS
         .iter()
@@ -623,6 +771,7 @@ fn build_mesh(
     mesh: &MeshDef,
     skeletons: &[Option<SkeletonSlot>],
     channels: &[String],
+    texture: Option<&MeshMaterialTexture>,
     resources: &mut Resources,
 ) -> Result<(DrawPass, MeshSlot), SkinRenderError> {
     if mesh.skin.method == SkinningMethod::DualQuaternion {
@@ -664,7 +813,7 @@ fn build_mesh(
     resources.insert_buffer(index_buffer, indices, INDEX_AND_STORAGE);
     resources.insert_buffer(
         material_buffer,
-        pack_material(mesh, has_morph)?,
+        pack_material(mesh, has_morph, texture)?,
         BufferUsage::UNIFORM,
     );
 
@@ -710,12 +859,22 @@ fn build_mesh(
                 ],
             },
             BindGroupBinding {
-                entries: vec![UniformBinding {
-                    binding: 0,
-                    buffer: material_buffer,
-                    offset: 0,
-                    size: None,
-                }],
+                entries: vec![
+                    UniformBinding {
+                        binding: 0,
+                        buffer: material_buffer,
+                        offset: 0,
+                        size: None,
+                    },
+                    UniformBinding {
+                        binding: 1,
+                        buffer: texture
+                            .map(|texture| texture.buffer)
+                            .unwrap_or(EMPTY_STORAGE),
+                        offset: 0,
+                        size: None,
+                    },
+                ],
             },
             BindGroupBinding {
                 entries: vec![
@@ -926,7 +1085,8 @@ fn pack_vertices(mesh: &MeshDef, tier: u8, joints: usize) -> Result<Vec<u8>, Ski
 
     let groups = (tier / 4) as usize;
     let normals = mesh.normals.as_deref().unwrap_or(&[]);
-    let mut bytes = Vec::with_capacity(vertex_count * (24 + 32 * groups));
+    let uvs = mesh.uvs.as_deref().unwrap_or(&[]);
+    let mut bytes = Vec::with_capacity(vertex_count * (32 + 32 * groups));
     for vertex in 0..vertex_count {
         let row = match skin.interpolation {
             Interpolation::Constant => 0,
@@ -937,6 +1097,7 @@ fn pack_vertices(mesh: &MeshDef, tier: u8, joints: usize) -> Result<Vec<u8>, Ski
             &mut bytes,
             normals.get(vertex).copied().unwrap_or([0.0, 0.0, 1.0]),
         );
+        push_f32(&mut bytes, uvs.get(vertex).copied().unwrap_or([0.0, 0.0]));
         for slot in 0..tier as usize {
             if slot < influences {
                 let source = row * influences + slot;
@@ -958,22 +1119,56 @@ fn pack_vertices(mesh: &MeshDef, tier: u8, joints: usize) -> Result<Vec<u8>, Ski
 }
 
 /// Pack one mesh's static material uniform: `geom_bind`, its normal matrix,
-/// the base colour, and whether the vertex shader should evaluate blend shapes
-/// (`morph.x` is 1 or 0).
-fn pack_material(mesh: &MeshDef, has_morph: bool) -> Result<Vec<u8>, SkinRenderError> {
+/// the base colour, the morph/texture flag pack, and the texture scale, bias
+/// and wrap. `morph.x` is 1 when the vertex shader evaluates blend shapes,
+/// `morph.y` is 1 when the fragment shader samples a base-colour texture, and
+/// `morph.z`/`morph.w` are that texture's width and height.
+fn pack_material(
+    mesh: &MeshDef,
+    has_morph: bool,
+    texture: Option<&MeshMaterialTexture>,
+) -> Result<Vec<u8>, SkinRenderError> {
     let geom_normal = normal_matrix(mesh.skin.geom_bind).ok_or_else(|| {
         SkinRenderError::SingularMatrix(format!("{}'s geomBindTransform", mesh.path))
     })?;
-    let color = base_color(mesh);
+    let color = if texture.is_some() {
+        mesh.material
+            .as_ref()
+            .and_then(|material| material.base_color_factor)
+            .unwrap_or([1.0, 1.0, 1.0])
+    } else {
+        base_color(mesh)
+    };
     let mut bytes = vec![0u8; MATERIAL_UNIFORM_SIZE];
     let mut offset = write_matrix(&mut bytes, 0, mesh.skin.geom_bind);
     offset = write_matrix(&mut bytes, offset, geom_normal);
     offset = write_vec4(&mut bytes, offset, [color[0], color[1], color[2], 1.0]);
-    write_vec4(
+    offset = write_vec4(
         &mut bytes,
         offset,
-        [if has_morph { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        [
+            if has_morph { 1.0 } else { 0.0 },
+            if texture.is_some() { 1.0 } else { 0.0 },
+            texture.map_or(0.0, |texture| texture.width as f32),
+            texture.map_or(0.0, |texture| texture.height as f32),
+        ],
     );
+    let (scale, bias, wrap) = match texture {
+        Some(texture) => (
+            texture.scale,
+            texture.bias,
+            [
+                texture.wrap_s,
+                texture.wrap_t,
+                if texture.srgb { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        ),
+        None => ([1.0; 4], [0.0; 4], [0.0; 4]),
+    };
+    offset = write_vec4(&mut bytes, offset, scale);
+    offset = write_vec4(&mut bytes, offset, bias);
+    write_vec4(&mut bytes, offset, wrap);
     Ok(bytes)
 }
 
@@ -990,18 +1185,13 @@ fn initial_skeleton_uniform() -> Vec<u8> {
     bytes
 }
 
-/// The base colour a mesh is drawn with: its authored `primvars:displayColor`
-/// where there is one, the pre-split placeholder otherwise.
-///
-/// Every mesh of the example character authors a colour (skin, hair, shirt,
-/// skirt, shoes differ), which is the "materials may differ" case the per-mesh
-/// material uniform exists for. Anything richer than a flat colour —
-/// `UsdPreviewSurface`, textures, an external material library — is still open
-/// (DESIGN §11.5); this function is the only place that decides.
+/// The flat base colour a mesh is drawn with when it has no base-colour
+/// texture: its `UsdPreviewSurface` `baseColorFactor` where authored, else
+/// `primvars:displayColor`, else the pre-split placeholder.
 fn base_color(mesh: &MeshDef) -> [f32; 3] {
     mesh.material
         .as_ref()
-        .and_then(|material| material.display_color)
+        .and_then(|material| material.base_color_factor.or(material.display_color))
         .unwrap_or(FALLBACK_BASE_COLOR)
 }
 
@@ -1072,7 +1262,7 @@ fn write_vec4(bytes: &mut [u8], offset: usize, value: [f32; 4]) -> usize {
 
 fn pipeline(tier: u8) -> PipelineSpec {
     let groups = (tier / 4) as usize;
-    let stride = 24 + 32 * groups;
+    let stride = 32 + 32 * groups;
     let mut attributes = vec![
         VertexAttribute {
             location: 0,
@@ -1084,19 +1274,24 @@ fn pipeline(tier: u8) -> PipelineSpec {
             format: VertexFormat::Float32x3,
             offset: 12,
         },
+        VertexAttribute {
+            location: 2,
+            format: VertexFormat::Float32x2,
+            offset: 24,
+        },
     ];
     for group in 0..groups {
         attributes.push(VertexAttribute {
-            location: 2 + group as u32,
+            location: 3 + group as u32,
             format: VertexFormat::Float32x4,
-            offset: (24 + 16 * group) as u64,
+            offset: (32 + 16 * group) as u64,
         });
     }
     for group in 0..groups {
         attributes.push(VertexAttribute {
-            location: (2 + groups + group) as u32,
+            location: (3 + groups + group) as u32,
             format: VertexFormat::Float32x4,
-            offset: (24 + 16 * groups + 16 * group) as u64,
+            offset: (32 + 16 * groups + 16 * group) as u64,
         });
     }
     let (vertex_shader, fragment_shader) = shaders(tier);
@@ -1133,12 +1328,20 @@ fn pipeline(tier: u8) -> PipelineSpec {
                 ],
             },
             BindGroupLayoutSpec {
-                entries: vec![BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    binding_type: BufferBindingType::Uniform,
-                    min_binding_size: Some(MATERIAL_UNIFORM_SIZE as u64),
-                }],
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX_FRAGMENT,
+                        binding_type: BufferBindingType::Uniform,
+                        min_binding_size: Some(MATERIAL_UNIFORM_SIZE as u64),
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        binding_type: BufferBindingType::Storage { read_only: true },
+                        min_binding_size: Some(4),
+                    },
+                ],
             },
             BindGroupLayoutSpec {
                 entries: vec![
@@ -1187,14 +1390,14 @@ fn shaders(tier: u8) -> (String, String) {
     for group in 0..groups {
         inputs.push_str(&format!(
             "    @location({}) joints{}: vec4<f32>,\n",
-            2 + group,
+            3 + group,
             group
         ));
     }
     for group in 0..groups {
         inputs.push_str(&format!(
             "    @location({}) weights{}: vec4<f32>,\n",
-            2 + groups + group,
+            3 + groups + group,
             group
         ));
     }
@@ -1231,8 +1434,12 @@ struct Material {
     geom_bind: mat4x4<f32>,
     geom_normal: mat4x4<f32>,
     base_color: vec4<f32>,
-    // x is 1 when the mesh has blendshape targets and 0 when it does not.
+    // x: blendshapes on; y: base-colour texture on; z/w: texture width/height.
     morph: vec4<f32>,
+    tex_scale: vec4<f32>,
+    tex_bias: vec4<f32>,
+    // x: wrapS (0 repeat, 1 clamp, 2 mirror); y: wrapT; z: sRGB flag.
+    tex_wrap: vec4<f32>,
 };
 
 // One sparse displacement in the mesh's own point space, before `geom_bind`.
@@ -1261,12 +1468,14 @@ struct VertexInput {
     @builtin(vertex_index) vertex_index: u32,
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 /* joint inputs */};
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 };
 
 fn morphed_position(vertex: u32) -> vec3<f32> {
@@ -1333,6 +1542,7 @@ fn vertex_main(input: VertexInput) -> VertexOutput {
     output.position = skel.view_proj * vec4<f32>(position, 1.0);
     output.normal = normalize(normal);
     output.color = mat.base_color.rgb;
+    output.uv = input.uv;
     return output;
 }
 "#;
@@ -1350,11 +1560,21 @@ struct Skeleton {
     skins: array<Skin, 256>,
 };
 
-// Group 1 is the per-mesh material, which this stage does not read: the vertex
-// stage has already applied it. The binding is declared there, and the layout
-// is shared by both stages, so nothing is missing here.
+struct Material {
+    geom_bind: mat4x4<f32>,
+    geom_normal: mat4x4<f32>,
+    base_color: vec4<f32>,
+    morph: vec4<f32>,
+    tex_scale: vec4<f32>,
+    tex_bias: vec4<f32>,
+    tex_wrap: vec4<f32>,
+};
 
 @group(0) @binding(0) var<uniform> skel: Skeleton;
+@group(1) @binding(0) var<uniform> mat: Material;
+// The base-colour image, decoded to RGBA8 and packed one texel per u32 in a
+// storage buffer; `mat.morph.y` says whether this mesh has one.
+@group(1) @binding(1) var<storage, read> texels: array<u32>;
 
 // The look of the stage, in one place: only `skel.key` and `skel.eye` move
 // between frames, so everything that does not is written here, beside the
@@ -1386,7 +1606,90 @@ const EXPOSURE: f32 = 1.5;
 struct FragmentInput {
     @location(0) normal: vec3<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) uv: vec2<f32>,
 };
+
+fn srgb_to_linear(color: vec3<f32>) -> vec3<f32> {
+    let low = color / 12.92;
+    let high = pow((color + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, color <= vec3<f32>(0.04045));
+}
+
+fn wrap_index(value: i32, size: i32, mode: f32) -> u32 {
+    if (mode > 1.5) {
+        let period = size * 2;
+        var wrapped = value % period;
+        if (wrapped < 0) {
+            wrapped = wrapped + period;
+        }
+        if (wrapped >= size) {
+            wrapped = period - 1 - wrapped;
+        }
+        return u32(wrapped);
+    }
+    if (mode > 0.5) {
+        return u32(clamp(value, 0, size - 1));
+    }
+    var wrapped = value % size;
+    if (wrapped < 0) {
+        wrapped = wrapped + size;
+    }
+    return u32(wrapped);
+}
+
+fn mirror_coordinate(value: f32) -> f32 {
+    let folded = value - 2.0 * floor(value * 0.5);
+    return select(2.0 - folded, folded, folded <= 1.0);
+}
+
+fn map_uv(uv: vec2<f32>, wrap: vec2<f32>) -> vec2<f32> {
+    var result = uv;
+    if (wrap.x > 0.5 && wrap.x < 1.5) {
+        result.x = clamp(result.x, 0.0, 1.0);
+    } else if (wrap.x > 1.5) {
+        result.x = mirror_coordinate(result.x);
+    }
+    if (wrap.y > 0.5 && wrap.y < 1.5) {
+        result.y = clamp(result.y, 0.0, 1.0);
+    } else if (wrap.y > 1.5) {
+        result.y = mirror_coordinate(result.y);
+    }
+    return result;
+}
+
+fn fetch_texel(x: i32, y: i32, size: vec2<i32>, wrap: vec2<f32>) -> vec4<f32> {
+    let px = wrap_index(x, size.x, wrap.x);
+    let py = wrap_index(y, size.y, wrap.y);
+    let word = texels[py * u32(size.x) + px];
+    return vec4<f32>(
+        f32(word & 0xffu),
+        f32((word >> 8u) & 0xffu),
+        f32((word >> 16u) & 0xffu),
+        f32((word >> 24u) & 0xffu),
+    ) / 255.0;
+}
+
+fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(i32(mat.morph.z), i32(mat.morph.w));
+    let wrap = mat.tex_wrap.xy;
+    // USD texture coordinates put v = 0 at the bottom; image rows start at the
+    // top, so flip v before sampling.
+    let mapped = map_uv(vec2<f32>(uv.x, 1.0 - uv.y), wrap);
+    let position = mapped * vec2<f32>(f32(size.x), f32(size.y)) - vec2<f32>(0.5);
+    let base = vec2<i32>(i32(floor(position.x)), i32(floor(position.y)));
+    let frac = fract(position);
+    let c00 = fetch_texel(base.x, base.y, size, wrap);
+    let c10 = fetch_texel(base.x + 1, base.y, size, wrap);
+    let c01 = fetch_texel(base.x, base.y + 1, size, wrap);
+    let c11 = fetch_texel(base.x + 1, base.y + 1, size, wrap);
+    let top = mix(c00, c10, frac.x);
+    let bottom = mix(c01, c11, frac.x);
+    var sampled = mix(top, bottom, frac.y);
+    if (mat.tex_wrap.z > 0.5) {
+        sampled = vec4<f32>(srgb_to_linear(sampled.rgb), sampled.a);
+    }
+    return sampled * mat.tex_scale + mat.tex_bias;
+}
 
 @fragment
 fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
@@ -1394,6 +1697,11 @@ fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
     let key = skel.key.xyz;
     let eye = skel.eye.xyz;
     let facing = max(dot(normal, eye), 0.0);
+
+    var albedo = input.color;
+    if (mat.morph.y > 0.5) {
+        albedo = albedo * sample_base_color(input.uv).rgb;
+    }
 
     // Key: Lambert, softened by `WRAP`.
     let lambert = max((dot(normal, key) + WRAP) / (1.0 + WRAP), 0.0);
@@ -1415,7 +1723,7 @@ fn fragment_main(input: FragmentInput) -> @location(0) vec4<f32> {
     // Exposure with a soft shoulder: it lifts the midtones and rolls the
     // highlights off, so nothing is crushed to black and nothing burns to a
     // flat white. The target is sRGB, so the encode is the hardware's job.
-    let lit = input.color * radiance;
+    let lit = albedo * radiance;
     return vec4<f32>(vec3<f32>(1.0) - exp(-lit * EXPOSURE), 1.0);
 }
 "#;
@@ -1474,6 +1782,7 @@ mod tests {
             path: path.into(),
             positions: corners.to_vec(),
             normals: Some(vec![[0.0, 0.0, 1.0]; corners.len()]),
+            uvs: None,
             indices: vec![0, 1, 2, 0, 2, 3],
             skin: SkinDef {
                 skeleton: 0,
@@ -1541,8 +1850,9 @@ mod tests {
         assert_eq!(SKELETON_HEADER_SIZE, 96);
         assert_eq!(SKIN_SIZE, 128);
         assert_eq!(SKELETON_UNIFORM_SIZE, 96 + 256 * 128);
-        // `geom_bind` + `geom_normal` + `base_color` + the morph flag.
-        assert_eq!(MATERIAL_UNIFORM_SIZE, 160);
+        // `geom_bind` + `geom_normal` + `base_color` + the morph/texture pack
+        // + texture scale, bias and wrap.
+        assert_eq!(MATERIAL_UNIFORM_SIZE, 208);
         assert_eq!(MORPH_ENTRY_SIZE, 16);
         assert_eq!(MORPH_VERTEX_SIZE, 32);
     }
@@ -1687,9 +1997,9 @@ mod tests {
 
     #[test]
     fn tiers_have_the_documented_strides() {
-        assert_eq!(24 + 32 * 1, 56);
-        assert_eq!(24 + 32 * 2, 88);
-        assert_eq!(24 + 32 * 4, 152);
+        assert_eq!(32 + 32 * 1, 64);
+        assert_eq!(32 + 32 * 2, 96);
+        assert_eq!(32 + 32 * 4, 160);
         assert_eq!(tier_index(1), 0);
         assert_eq!(tier_index(4), 0);
         assert_eq!(tier_index(5), 1);
@@ -1733,7 +2043,8 @@ mod tests {
             assert!(vertex.contains("@group(0) @binding(0)"), "tier {tier}");
             assert!(fragment.contains("@group(0) @binding(0)"), "tier {tier}");
             assert!(vertex.contains("@group(1) @binding(0)"), "tier {tier}");
-            assert!(!fragment.contains("@group(1)"), "tier {tier}");
+            assert!(fragment.contains("@group(1) @binding(0)"), "tier {tier}");
+            assert!(fragment.contains("@group(1) @binding(1)"), "tier {tier}");
         }
     }
 
@@ -1997,7 +2308,7 @@ mod tests {
             .iter()
             .find(|slot| slot.source == source)
             .expect("the mesh is drawn");
-        let stride = 24 + 32 * (TIERS[slot.tier] / 4) as usize;
+        let stride = 32 + 32 * (TIERS[slot.tier] / 4) as usize;
         let bytes = buffer_bytes(resources, vertex_buffer_id(slot.source));
         (0..vertices)
             .map(|vertex| {
@@ -2220,9 +2531,9 @@ mod tests {
         // The plain mesh binds the dummy storage, so its material keeps the
         // morph flag off.
         let material = buffer_bytes(&resources, material_buffer_id(plain));
-        assert_eq!(read_f32(material, MATERIAL_UNIFORM_SIZE - 16), 0.0);
+        assert_eq!(read_f32(material, 144), 0.0);
         let body_material = buffer_bytes(&resources, material_buffer_id(body));
-        assert_eq!(read_f32(body_material, MATERIAL_UNIFORM_SIZE - 16), 1.0);
+        assert_eq!(read_f32(body_material, 144), 1.0);
     }
 
     #[test]
@@ -2267,12 +2578,12 @@ mod tests {
                     let layout = &spec.vertex_buffer_layouts[0];
                     assert_eq!(
                         layout.array_stride,
-                        (24 + 32 * (*tier / 4)) as u64,
+                        (32 + 32 * (*tier / 4)) as u64,
                         "tier {tier} stride"
                     );
                     assert_eq!(
                         layout.attributes.len(),
-                        2 + 2 * (*tier / 4) as usize,
+                        3 + 2 * (*tier / 4) as usize,
                         "tier {tier} attribute count"
                     );
                 }
@@ -2326,30 +2637,123 @@ mod tests {
         let mut mesh = quad("/Quad", 2);
         mesh.material = Some(agent_usd::MaterialHint {
             display_color: Some([0.1, 0.2, 0.3]),
+            ..Default::default()
         });
-        let bytes = pack_material(&mesh, false).unwrap();
+        let bytes = pack_material(&mesh, false, None).unwrap();
         assert_eq!(bytes.len(), MATERIAL_UNIFORM_SIZE);
         let read =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        assert_eq!(read(MATERIAL_UNIFORM_SIZE - 32), 0.1);
-        assert_eq!(read(MATERIAL_UNIFORM_SIZE - 28), 0.2);
-        assert_eq!(read(MATERIAL_UNIFORM_SIZE - 24), 0.3);
-        assert_eq!(read(MATERIAL_UNIFORM_SIZE - 20), 1.0, "opaque");
-        assert_eq!(read(MATERIAL_UNIFORM_SIZE - 16), 0.0, "no blend shapes");
+        assert_eq!(read(128), 0.1);
+        assert_eq!(read(132), 0.2);
+        assert_eq!(read(136), 0.3);
+        assert_eq!(read(140), 1.0, "opaque");
+        assert_eq!(read(144), 0.0, "no blend shapes");
+        assert_eq!(read(148), 0.0, "no texture");
         assert_eq!(read(12 * 4), 0.0, "geom_bind's translation");
         assert_eq!(read(64), 1.0, "the normal matrix's leading term");
         assert_eq!(base_color(&mesh), [0.1, 0.2, 0.3]);
-        let morphed = pack_material(&mesh, true).unwrap();
-        let morph_flag =
-            f32::from_le_bytes(morphed[MATERIAL_UNIFORM_SIZE - 16..][..4].try_into().unwrap());
+        let morphed = pack_material(&mesh, true, None).unwrap();
+        let morph_flag = f32::from_le_bytes(morphed[144..148].try_into().unwrap());
         assert_eq!(morph_flag, 1.0);
 
         mesh.material = None;
         assert_eq!(base_color(&mesh), FALLBACK_BASE_COLOR);
         mesh.material = Some(agent_usd::MaterialHint {
             display_color: None,
+            ..Default::default()
         });
         assert_eq!(base_color(&mesh), FALLBACK_BASE_COLOR);
+    }
+
+    fn write_test_png(path: &std::path::Path, pixels: &[u8], width: u32, height: u32) {
+        let mut data = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut data, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn a_base_colour_texture_is_decoded_shared_and_bound() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-animation-render-texture-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("colour.png");
+        write_test_png(&path, &[255, 0, 0, 255, 0, 255, 0, 255], 2, 1);
+
+        let mut first = quad("/First", 2);
+        first.uvs = Some(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        first.material = Some(agent_usd::MaterialHint {
+            display_color: Some([0.1, 0.2, 0.3]),
+            base_color_texture: Some(agent_usd::MaterialTexture {
+                path: path.to_string_lossy().into_owned(),
+                file: "colour.png".into(),
+                scale: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut second = quad("/Second", 2);
+        second.uvs = first.uvs.clone();
+        second.material = first.material.clone();
+        let scene = scene_with(vec![skeleton("/Skeleton")], vec![first, second]);
+        let mut resources = Resources::default();
+        let mut renderer = SkinRenderer::new();
+        let report = renderer.sync(&scene, (64, 64), &mut resources).unwrap();
+        assert_eq!(report.meshes_uploaded, 2);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+
+        // The same file is decoded once and both meshes bind it.
+        let texture_id = texture_buffer_id(TEXTURE_SLOT_BASE);
+        assert_eq!(resources.buffer(texture_id).unwrap().bytes.len(), 8);
+        for (index, mesh) in scene.meshes.iter().enumerate() {
+            let material = buffer_bytes(&resources, material_buffer_id(index));
+            assert_eq!(read_f32(material, 148), 1.0, "mesh {index} has a texture");
+            assert_eq!(read_f32(material, 152), 2.0, "mesh {index} width");
+            assert_eq!(read_f32(material, 156), 1.0, "mesh {index} height");
+            match &renderer.graph().passes[index + 1] {
+                Pass::Draw(draw) => {
+                    assert_eq!(draw.bind_groups[1].entries[1].buffer, texture_id);
+                }
+                _ => panic!("expected a draw pass"),
+            }
+        }
+        renderer.graph().validate(&resources).unwrap();
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_missing_texture_falls_back_to_the_flat_colour() {
+        let mut mesh = quad("/Quad", 2);
+        mesh.uvs = Some(vec![[0.0, 0.0]; 4]);
+        mesh.material = Some(agent_usd::MaterialHint {
+            display_color: Some([0.1, 0.2, 0.3]),
+            base_color_texture: Some(agent_usd::MaterialTexture {
+                path: "definitely/missing/texture.png".into(),
+                file: "texture.png".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let scene = scene_with(vec![skeleton("/Skeleton")], vec![mesh]);
+        let mut resources = Resources::default();
+        let mut renderer = SkinRenderer::new();
+        let report = renderer.sync(&scene, (64, 64), &mut resources).unwrap();
+        assert_eq!(report.meshes_uploaded, 1);
+        assert!(
+            report.diagnostics.iter().any(|line| line.contains("could not be read")),
+            "{:?}",
+            report.diagnostics
+        );
+        let material = buffer_bytes(&resources, material_buffer_id(0));
+        assert_eq!(read_f32(material, 148), 0.0, "texture is off");
+        assert!((read_f32(material, 128) - 0.1).abs() < 1.0e-6);
     }
 
     #[test]
@@ -2446,10 +2850,10 @@ mod tests {
             .pipeline(draw.pipeline)
             .unwrap()
             .vertex_buffer_layouts[0];
-        assert_eq!(layout.array_stride, 152);
+        assert_eq!(layout.array_stride, 160);
         assert_eq!(
             resources.buffer(body_vertex_buffer).unwrap().bytes.len(),
-            character.scene().meshes[body_index].positions.len() * 152
+            character.scene().meshes[body_index].positions.len() * 160
         );
 
         // Every tier the scene needs is declared by some pipeline in the graph.

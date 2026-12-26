@@ -8,7 +8,7 @@
 //! `skel:animationSource`, a mesh's `skel:skeleton`, blend-shape targets and
 //! the rest stay pointing at the copied prims.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use openusd::sdf::{self, CopyChildren, CopyValue, SpecType, Specifier};
@@ -32,6 +32,12 @@ pub fn copy_asset(
             .map(str::to_ascii_lowercase)
             .unwrap_or_default()
     };
+    let source_dir = asset.parent().unwrap_or_else(|| Path::new("."));
+    let output_dir = output.parent().unwrap_or_else(|| Path::new("."));
+    let prefix = asset
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if extension(asset) == extension(output) && !extension(output).is_empty() {
         std::fs::copy(asset, output).map_err(|error| {
             ImportError::Usd(format!(
@@ -40,13 +46,23 @@ pub fn copy_asset(
                 output.display()
             ))
         })?;
+        let identifier = output.to_string_lossy().into_owned();
+        let mut layer = sdf::Layer::open(&identifier)
+            .map_err(|error| ImportError::Usd(error.to_string()))?;
+        let changed = crate::textures::relocate_textures(&mut layer, source_dir, output_dir, &prefix)?;
+        if changed > 0 {
+            layer
+                .save()
+                .map_err(|error| ImportError::Usd(error.to_string()))?;
+        }
         return Ok(());
     }
     let stage = Stage::open(asset)?;
-    let flattened = stage
+    let mut flattened = stage
         .inner()
         .flatten()
         .map_err(|error| ImportError::Usd(error.to_string()))?;
+    crate::textures::relocate_textures(&mut flattened, source_dir, output_dir, &prefix)?;
     let destination = output.to_string_lossy().into_owned();
     flattened
         .export(&destination)
@@ -115,6 +131,9 @@ pub fn append_asset(
     let identifier = target.to_string_lossy().into_owned();
     let mut layer = sdf::Layer::open(&identifier)
         .map_err(|error| ImportError::Usd(error.to_string()))?;
+    let source_dir = asset.parent().unwrap_or_else(|| Path::new("."));
+    let output_dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut texture_cache: HashMap<std::path::PathBuf, String> = HashMap::new();
     let edit = layer.edit(|edit| {
         sdf::PrimSpec::new(edit.data_mut(), &prefix, Specifier::Def, "Xform")?;
         for (source_root, destination_root) in &mapping {
@@ -125,6 +144,15 @@ pub fn append_asset(
                 edit.data_mut(),
                 destination_root,
                 |args| {
+                    if let Some(replaced) = crate::textures::relocate_value(
+                        args.value,
+                        source_dir,
+                        output_dir,
+                        &candidate,
+                        &mut texture_cache,
+                    ) {
+                        return CopyValue::Replace(replaced);
+                    }
                     if args.value.has_embedded_paths() {
                         let remapped = args.value.remap_paths(|path| {
                             for (source_root, destination_root) in roots {
@@ -268,6 +296,39 @@ mod tests {
         assert_eq!(scene.skeletons.len(), 3);
         assert_eq!(scene.meshes.len(), 3);
 
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// Flattening a textured asset into another extension copies its image
+    /// maps beside the output and rewrites the material's asset paths.
+    #[test]
+    fn copying_a_textured_asset_across_extensions_relocates_its_textures() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-usd-assemble-textures-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&directory).ok();
+        std::fs::create_dir_all(&directory).expect("temp directory");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/khronos/Fox/Fox.walk.usdc");
+        let target = directory.join("Fox.walk.usda");
+        copy_asset(&source, &target).expect("flattened copy");
+        let stage = Stage::open(&target).expect("open the flattened stage");
+        let scene = CharacterScene::import(&stage).expect("import the flattened stage");
+        let texture = scene.meshes[0]
+            .material
+            .as_ref()
+            .and_then(|material| material.base_color_texture.as_ref())
+            .expect("the flattened stage keeps its material texture");
+        let path = std::path::Path::new(&texture.path);
+        assert!(path.is_file(), "texture {} was not copied", path.display());
+        let canonical_path = path.canonicalize().expect("texture canonicalises");
+        let canonical_directory = directory.canonicalize().expect("directory canonicalises");
+        assert!(
+            canonical_path.starts_with(&canonical_directory),
+            "texture {} should live beside the output",
+            path.display()
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 

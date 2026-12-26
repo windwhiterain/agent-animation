@@ -8,8 +8,8 @@ benchmark matrix control stays in `.agents/skills/animation-benchmark`. Two of
 its functions make the survey one step: a **catalog** of every asset's facts,
 and a **casting sheet** that puts one rendered frame of each beside those facts.
 
-The skill calls the project's own `agent-animation-tool` and `clip_video`
-binaries from Python (building them on first use); nothing here is an agent
+The skill is a thin wrapper over `python/agent_animation.py`, which talks to the
+long-lived `agent-animation-daemon` over local IPC; nothing here is an agent
 command line.
 
 ## 1. `animation.catalog(paths=None)`
@@ -64,16 +64,16 @@ casting_sheet()          # writes assets/CASTING.md and assets/casting-sheet.png
 `casting_sheet(paths=None, out="assets", size=360, force=False)` runs
 `catalog(paths)`, renders one `size`×`size` frame per asset (the middle of its
 first clip, framed on its rest bounds at yaw 0.65 / pitch 0.25) with
-`clip_video`, and writes `CASTING.md` and `casting-sheet.png` under `out`. The
+`render_still`, and writes `CASTING.md` and `casting-sheet.png` under `out`. The
 title and two fact lines sit under each picture. Thumbnails are cached in
 `.agents/skills/animation/.cache/casting/`, keyed by the asset's size, mtime
 and pixel size; `force=True` re-renders. `thumbnail(asset, out, time=...,
 width=..., height=..., eye=..., target=...)` renders a single frame to a PNG.
 
-The sheet is how the look is shortlisted — a humanoid, a fox, a box person, the
-Rocketbox avatar with a face are distinguishable at a glance — while
-`CASTING.md` / the PNG carry the numbers `describe` reports. The sheet
-classifies nothing and adds no aliases.
+The sheet is how the look is shortlisted — the Khronos samples, the Rocketbox
+and Seed-san face avatars, the Quaternius and KayKit humanoids are
+distinguishable at a glance — while `CASTING.md` / the PNG carry the numbers
+`describe` reports. The sheet classifies nothing and adds no aliases.
 
 ## 3. From shortlist to shot
 
@@ -82,7 +82,8 @@ classifies nothing and adds no aliases.
    the thumbnail.
 2. **Inspect the shortlist**:
    - `describe(asset, skeleton=None)` → the full `describe` data: every joint,
-     its rest world position, bone length and stick, clip key times, channels.
+     its rest world position and rest basis, bone length and stick, clip key
+     times, channels.
    - `measure(asset, height=["Hips:0"], between=["A:B"], channel=[...], ...)` →
      numbers over a stretch of the clip.
    - `jumps(asset, ...)` → abrupt speed changes in a clip.
@@ -101,5 +102,6 @@ classifies nothing and adds no aliases.
 
 What the catalog does not do: it does not say what an asset is for (biped or
 quadruped, hero or crowd — that is in the picture and the joint names), it does
-not read image textures, and it shows one frame per asset; motion review is
-still `clip_video` on the chosen clip.
+not read image textures (each mesh draws in its authored `primvars:displayColor`),
+and it shows one frame per asset; motion review is still `clip_video` on the
+chosen clip.

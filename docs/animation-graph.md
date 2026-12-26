@@ -20,7 +20,9 @@ one time depends on that time alone.
 The graph is a DAG. Every node has a unique `id`; an `import` node brings one asset's scene in
 (its skeleton, the named prim path or the first animated skeleton, its clip and the axis rules
 beside the asset) and has no input; a `merge` node takes two `inputs` and joins two flows into
-one skeleton and one animation; every other node takes one `input` naming the node it reads. A
+one skeleton and one animation; a `mix` node takes any number of `inputs` and cuts their clips
+together on one timeline (see "The timeline: `mix`"); every other node takes one `input` naming the
+node it reads. A
 missing id, a missing input or an input naming no node is an error. A merged flow keeps the
 `Part`s its joints came from — import id, asset, skeleton path, joint range, folded world
 transform and own channels — so a graph node can address any part's joint as
@@ -35,10 +37,41 @@ holds every layer, the final flow, and the times resolved from the final flow's 
 writes that animation into the clip it came from. `Graph::compose_with` lets a caller supply an
 in-memory scene for an `import` node by id instead of opening its asset file.
 
-The animation at a node's boundary is a whole clip: every joint's three components, each keyed on
-its own times and joined by `agent_usd::spline`. A node that needs a pose evaluates one; a node that
-writes keys writes them at the times the graph samples. A joint the clip does not animate stays at
-its rest pose.
+The animation at a node's boundary is a whole clip, and every curve in it — a joint's
+translation, rotation or scale, or a blend shape channel's weight — is its own curve with its own
+`time -> parameter -> value` mapping: a `TimeCurve` from clip time into the parameter space of its
+value keys, evaluated by `agent_usd::spline`. Two kinds of curves meet at a node boundary:
+
+- **Authored curves** are for the agent to author by hand. Their value keys are sparse and
+  non-uniform, each component has its own key times and time curve, and `Animation::apply` inserts
+  or replaces parameter-space keys without forcing them onto a grid. Imported curves start authored
+  with an identity time curve; `Animation::set_time_curve` and `set_channel_time_curve` set a
+  curve's time remap.
+- **Sampled curves** come out of an operation node. They are dense and uniform on the operation's
+  sample grid, carry an identity time curve (`CurveOrigin::Sampled`), and are not hand-authored.
+
+A node's `Delta` is sparse over the joints, components and channels it writes — `sparse` is about
+which curves the layer touches, not about keeping sparse keys on a curve an operation solved.
+`Graph` stacks a delta in value space on the operation's sample grid: for each curve the delta
+touches, grid points the delta keys take the delta's value and other grid points (for example when a
+`Window` thins the sample times) sample the previous curve, producing one uniform curve instead of
+unioning the base curve's sparse key times with the delta's. Curves the delta does not name are left
+exactly as they were — still sparse and non-uniform, with their own time curves. A later operation
+samples that curve through `sample(time)` on its own grid, so different curves can sit on different
+time densities and different layers on the same curve replace values without re-fitting a spline
+through coarse and fine keys together. `Animation::apply` (and `apply_edits`) remains the manual
+authoring path that writes keys straight into parameter space. `Animation::curve_summary` counts the
+authored and sampled curves for a stack.
+
+`crates/agent-animation-graph/examples/curve_layers.rs` runs through both halves in one go — a
+hand-authored curve with a non-uniform `TimeCurve` edited by `apply`, then a `blendshape` and a `move`
+whose `Track` knots sit off the integer grid running on `step = 1`, showing which curves became
+uniform `Sampled` curves and which stayed sparse, and reading the result back on a separate `step = 4`
+reporting grid:
+
+```text
+cargo run -p agent-animation-graph --example curve_layers
+```
 
 ## Residuals
 
@@ -191,9 +224,7 @@ that emitted it has done its work, each with the context its data is read in
 an editor can put a point on it.
 
 A handle is keyed at every time the node that emits it runs, and `Controllers::at` reads it at a
-time: the sample keyed there, or the one it carried at the latest time before it. A handle a node
-emits only while its weight is above zero has no sample before that, and a node that asks for one
-there is told so.
+time: the sample keyed there, or the one it carried at the latest time before it.
 
 ## Placements and edits
 
@@ -219,13 +250,14 @@ the limb it solves.
 |---|---|
 | `import` | Brings one asset's scene into the graph: its skeleton (the named prim path, or the first animated skeleton), its clip animation, and the axis rules beside the asset. The only node that names an asset path. |
 | `merge` | Merges two scene flows into one: the first input's joints followed by the second's (the second skeleton's `to_world` folded into its roots), one animation holding both inputs' tracks and the union of their ranges, and the list of imported `Part`s the merged rig is made of. Every part's joints are addressable as `<import id>:<joint>`, which disambiguates two characters with the same joint names. |
+| `mix` | The editor: cuts a stretch of each input clip, places the cuts on one output clock (optionally stretched) and blends them, in the order written, into one clip of its own — the stretch the cuts cover, which the flow carries as its `span` so a node after it reads only those times. The first input is what plays where no cut covers the time inside that stretch; a cut's `blend` window is how it eases in over what is under it. |
 | `freeze` | Keys every joint, at every sampled time, with the pose the animation has at one time. What a motion is built on when it starts from a stand rather than from the clip's own movement. |
 | `move` | Places a joint at a world position plus an offset over time. |
 | `turn` | Turns a joint by an angle about an axis in the world or in the joint's own frame. Relative: from where the joint is. |
 | `pivot` | Turns a joint's whole world transform about a point elsewhere — a heel about the ball of the foot. |
 | `pin` | Holds a joint's world position, its world orientation, or both, whatever its parents do. |
 | `aim` | Swings a joint's stick toward a world direction, keeping the twist its parent gives it. |
-| `ik_2bone` | Solves a two-bone limb so its end sits at a target and its middle joint is pushed toward a pole. |
+| `ik_2bone` | Solves a two-bone limb so its end sits at a target and its middle joint is pushed toward a pole. It turns the `root` and the `middle`; the end joint keeps the orientation the animation has on it, so a hand's facing is a `pin` (or `aim`) after the node — and `twist` is the roll of the middle joint about its bone. |
 | `ik_general` | Optimizes configured joint-local translation, rotation and scale components against weighted world targets, subject to world constraints and joint limits, by an interior-point method. A parameter may be one joint or a chain of adjacent joints moved as one rigid unit. |
 | `blendshape` | Keys blend shape channel weights. A name is a channel of the clip's `blendShapes` list (its full path, whose track is the weight written) or an alias of the asset's sidecar (`jawOpen`), which drives one channel or several, each at a `base` — where the channel sits when the alias is 0, its rest weight — plus the alias's `scale` times the track. Two names that share a channel add their weights on it. `from` names a file of more of the same tracks, for a list too long for the graph file. Every channel it does not name keeps the weight the clip's rest sample carries. |
 
@@ -257,8 +289,13 @@ it is keyed at, so a weight never leaves the range its keys give it. A track of 
 smoothstep between them. In JSON a track is either the bare value or a list of `[time, value]` pairs
 rising in time.
 
-The times a graph samples are the clip's own key times inside the configured span, plus the uniform
-grid of the configured step. A graph that has to replace a clip's movement samples on the grid.
+With `step` configured, the times an operation samples are strictly the uniform grid
+`start + k * step` inside `start..end` (optionally narrowed by a `Window`): input curves are sampled
+on that grid through their own `time -> parameter -> value` curves, and their own sparse or
+non-uniform key times are **not** merged into the sampling times. The grid's resolution belongs to
+the operation, so a dense layer never makes the next node's solve times denser. Without `step`, the
+sample times are the input animation's key times inside the span (or all of them), for runs that
+explicitly want key-driven non-uniform sampling.
 
 ## What the solver refuses
 
@@ -270,7 +307,14 @@ rotation cannot produce a world rotation through a shear — and `turn`, `orient
 
 `ik_2bone` swings each bone onto its direction in the parent's frame, as the smallest arc that
 carries it there, so a knee keeps the twist its parent gives it and stays a hinge. A target out of
-reach leaves the limb straight, pointing at it.
+reach leaves the limb straight, pointing at it. It writes the rotations of its `root` and its
+`middle` and no others: the end joint is the point the solve aims at, not a joint it turns, so a
+hand the limb carries still faces whatever the clip's own rotation gave it. Authoring that facing is
+not IK — a `pin` with an `orientation` (or an `aim`) placed after the node sets it, and leaves the
+wrist where the solve put it. `twist` is the one roll the solve does offer, because no target can
+see it: an angle in radians about the bone from the middle joint to the end, which turns the middle
+joint (and the end with it) about that bone without moving the end off its mark. A limb whose roll
+is inherited says 0, the same as leaving `twist` out.
 
 `ik_general` is a constraint solver. What it minimizes is the loss: the sum of weighted squared
 residuals. A position target contributes three world-space differences, an orientation target
@@ -303,11 +347,13 @@ stay at the local poses the animation gives them. What decides how far a unit mo
 step — a unit whose variables cannot move a constraint has no column in it, sees no gradient from
 it, and stays where the animation has it.
 
-A constraint is in the program only in the times its `active` spans cover, and outside them it is
-not in the program at all — not a hard row, and not a soft one either. A foot that is planted on the
-ground, in the air and planted again is then one node whose constraints come and go, rather than one
-node per phase. Spans are closed intervals written as `[[start, end], ...]`; a constraint without
-`active` is in the program at every sampled time.
+A constraint is in the program at every sampled time the node is given, and a constraint has no
+weight: the solve meets it or fails and says which joint is off and by how far. A foot that is
+planted on the ground, in the air and planted again is not one node whose constraints come and go:
+it is a stretch cut out with a `mix` (see "The timeline: `mix`"), solved on a clock of its own
+where the constraint holds, and cut back into the timeline by a second `mix`. A `mix` cuts a clip
+to the stretch its cuts cover and a node after it reads only the times in that stretch, so the
+constraint never has to be dropped in the air.
 
 Every sampled time is its own program. With the default `"warm_start": true`, each one starts from
 the previous time's solution *delta*: the previous solution relative to the animation it was solved
@@ -427,7 +473,9 @@ at a sampled time is absent from that time's loss.
 `type`. Every node has a unique `id`; an `import` node has an `asset` (and optionally a `skeleton`
 prim path) and no input; a `merge` node has `inputs`; every other node has `input`, naming the
 node whose flow it reads. `Graph::from_json` reads one without a rig in hand: a joint a node
-names is looked up when that node is built, against its input flow's rig.
+names is looked up when that node is built, against its input flow's rig. The same document can
+be built in Python instead of written by hand — see *Building a graph in Python* under "The
+Python API" below.
 
 ```json
 {
@@ -476,7 +524,7 @@ blend-shape target re-rooted beneath the prefix. Each character's slice of the f
 un-folded into that character's own frame (undoing the merge fold on its roots) and baked into its
 own clip, and the stage's time range is set to the union of the graph's range. The output is thus a
 `CharacterScene` with two skeletons, two clips and both characters' meshes, which `describe` lists
-in full, `measure --skeleton <path>` reads one skeleton at a time, `clip_video` frames and renders
+in full, `measure(skeleton=...)` reads one skeleton at a time, `render_clip` frames and renders
 together, and `SkinRenderer` gives a uniform per skeleton.
 
 The trade-off is deliberate. Writing the merged single skeleton would mean re-binding the second
@@ -557,9 +605,73 @@ and `weight` how hard the bound is held. A target and a soft bound may carry `"p
 number, a larger one a higher priority, `0` when left out — rows at one priority are one level of
 the hierarchy described above, and each level holds what the ones above it reached. A target or a constraint may name a
 `path` instead of a `point` — a world position over time — so a knee can be asked to follow the
-circle its two bone lengths leave it on rather than a single spot it cannot reach. A constraint may
-also carry `"active": [[101.0, 120.0], [137.0, 182.0]]`, the times it is in the program; an anchor
+circle its two bone lengths leave it on rather than a single spot it cannot reach. A constraint
+holds at every sampled time its node is given: a contact that is in force only for part of the clip
+is a stretch cut out with a `mix` and solved on its own (see "The timeline: `mix`"). An anchor
 may be `{"frame": {"joint": "Hips", "offset": [0.0, 17.8, 19.6]}}`, a place in a joint's own frame.
+
+### The timeline: `mix`
+
+An animation is a clip: curves of value against parameter, with no time of their own and no
+opacity. Where a clip plays, how fast, and what it fades over is `mix`'s work — the editor of the
+graph. It reads any number of input clips of **one rig** (merge characters first; two rigs are
+refused), and its `clips` list is the edit, applied in order:
+
+```json
+{
+  "id": "shot", "type": "mix",
+  "inputs": ["base", "reach"],
+  "clips": [
+    { "input": "reach", "from": 140, "to": 168, "at": 132, "stretch": 1.25,
+      "blend": [132, 140] }
+  ]
+}
+```
+
+- `input` names one of the mix's `inputs`; `from`/`to` cut that stretch of the clip out (the whole
+  clip when left out); `at` places the cut on the **output** clock (the previous cut's end, and the
+  first sampled time for the first cut, when left out).
+- `stretch` is output time per input time — 2 plays the cut at half speed — and `duration` is the
+  same thing said as the output length; `input_time = from + (t - at) / stretch`.
+- `blend` is a window `[start, end]` in output time across which the cut rises from weight 0 to 1
+  over what is under it; `{"from": …, "to": …, "ease": "smooth" | "linear"}` names the easing
+  (smoothstep when left out). Any window may be given — one that starts before the cut, or runs
+  past it. A cut with no `blend` is a hard replacement over its span.
+- The cuts are laid over one another in the order written: pose is blended per joint — positions
+  and scales lerp, rotations slerp the short way — and every blend shape channel is lerped with
+  them. The **first input is what plays** wherever no cut covers the time — inside the stretch the
+  cuts cover.
+
+The output is a clip of its own, and **the clip is the stretch its cuts cover**: from the earliest
+cut's start to the latest one's end, every joint and channel keyed at every sampled time inside it,
+the range set to that stretch, no controllers. The flow carries that stretch as its `span`, and a
+node after the mix reads only the times in it — so a stretch of a clip can be **cut out with one
+mix, solved and keyed on a clock of its own, and cut back into the timeline by another**:
+
+```json
+[
+  { "id": "cut", "type": "mix", "inputs": ["clip"],
+    "clips": [ { "input": "clip", "from": 120, "to": 140, "at": 0 } ] },
+  { "id": "solve", "type": "ik_general", "input": "cut", "parameters": [ … ], "targets": [ … ] },
+  { "id": "back", "type": "mix", "inputs": ["clip", "solve"],
+    "clips": [ { "input": "clip", "from": 101, "to": 182, "at": 101 },
+               { "input": "solve", "from": 0, "to": 20, "at": 120, "blend": [114, 126] } ] }
+]
+```
+
+That is what a constraint which is only in force for part of the clip needs: the solve node works
+on the cut stretch alone, where its constraints hold, and the second mix lays the result back over
+the whole timeline with a `blend` window on each seam. A cut that places a clip playing straight
+(from == at, stretch 1) returns the first input to the clock; a later cut of it with a `blend`
+window is how a transition out of an authored stretch is written.
+
+A step node carries no weight of its own: `ik_2bone`, `aim` and the rest fill their delta at every
+sampled time they are given, and a limb that comes and goes in time is a branch of the graph cut in
+by a `mix` — the same graph with the node in it, and without it, on either side of a cut whose
+`blend` window is the fade. `ik_general`'s weights are the loss's, not the clip's: they say what a
+target pulls with against the other terms of the solve. Its constraints are in force whenever its
+node runs, which is why a contact that is only in force for part of a clip is a stretch cut out to
+be solved and cut back in — as the backflip's fine layer does below.
 
 ### Coarse to fine: chains as rigid units
 
@@ -640,21 +752,27 @@ frees the elbow and wrist, so they can bend while the shoulder still carries the
 defaults every unmentioned joint to the animation it reads, so the second node's result is a
 refinement of the first's pose, not a fresh independent solve.
 
-## The command line
+## The Python API
 
-`crates/agent-animation-tool` is the entry point an agent uses instead of a scratch example:
+`crates/agent-animation-daemon` is the entry point an agent uses instead of a scratch example;
+`python/agent_animation.py` is its flat Python client and starts the daemon on demand:
 
-```powershell
-cargo run -p agent-animation-tool -- describe examples/HumanFemale.walk.usdc
-cargo run -p agent-animation-tool -- measure examples/HumanFemale.squat_pick.usdc --height Hips:0 --angle LLeg:LKnee:LFoot
-cargo run -p agent-animation-tool -- run --graph squat.json --out copy.usdc
-cargo run -p agent-animation-tool -- paths --graph squat.json --layer 14 --joint LFoot --out paths.png
-cargo run -p agent-animation-tool -- layers --graph squat.json --at 131
+```python
+import agent_animation
+
+client = agent_animation.connect()
+client.describe(asset="examples/HumanFemale.walk.usdc")
+client.measure(asset="examples/HumanFemale.squat_pick.usdc", height=["Hips:0"], angle=["LLeg:LKnee:LFoot"])
+client.run_graph(graph="squat.json", out="copy.usdc")
+client.paths(graph="squat.json", layer=14, joint=["LFoot"], out="paths.png")
+client.layers(graph="squat.json", at=131)
 ```
 
-`describe` prints what a graph has to be written against: joints and their parents, where they sit
-at rest and in the bind pose, how long their bones are, the axis rules' stick for each, the clip's
-keys and the stretch that plays, and the stage's rate. `measure` prints numbers over a stretch of a
+`describe` returns what a graph has to be written against: joints and their parents, where they sit
+at rest and in the bind pose, which way they face at rest (`rest_basis`, the joint's rest world
+linear map as three columns — the form an `orientation` target's `world` takes, and what a hand's
+world orientation is built from), how long their bones are, the axis rules' stick for each, the
+clip's keys and the stretch that plays, and the stage's rate. `measure` prints numbers over a stretch of a
 clip: a joint's height above a ground level, its distance from a point, the distance between two
 joints, the angle at a joint between two others. `run` composes a graph and, with `--out`, bakes it
 into a copy of the asset the graph's own `import` brought in — the source is never written to. A
@@ -692,15 +810,62 @@ carries the node's `id` and the milliseconds its `apply` took; `--at`, `--from`,
 decide which sampled times the graph runs over (as above); and an error from a node names it —
 `error: node solve: …`. `run` takes the same time flags and the same per-node `id` and `ms`.
 
-`clip_video` in `agent-animation-host` is still how a motion is looked at: it renders a clip to an
-H.264 file through a camera fixed on the whole motion.
+The daemon's `render_clip` command is still how a motion is looked at: it renders a clip to an
+H.264 file, through the asset's camera bone when it has one and through a fixed camera framed on
+the whole motion otherwise; `render_still` renders one PNG through the same warm renderer.
+
+### Building a graph in Python
+
+Hand-writing the JSON is fine for a graph of three nodes and painful for one of forty.
+`python/agent_animation_graph.py` builds the same document: `Graph` is that dict — `times` and
+`nodes` — with one method per node kind, and the module names the small vocabulary the nodes are
+written in. Every method returns the node's id, which is what the next node's `input` names; pass
+`id=` to name one yourself.
+
+```python
+import agent_animation
+import agent_animation_graph as ag
+
+client = agent_animation.connect()
+graph = ag.Graph(start=101, end=173, step=1)        # or a span, or no times at all
+char = graph.import_asset("examples/HumanFemale.walk.usdc")
+hold = graph.freeze(char, at=101)
+foot = graph.move(hold, "LFoot", to=[6.5, 0.4, 10.5], emit="foot.L")
+planted = graph.pin(foot, "LFoot", orientation="reference", emit="foot.L")
+hips = graph.move(planted, "Hips", by=ag.track((101, [0, 0, 0]), (173, [0, 0, -12])), emit="hips")
+leg = graph.ik_2bone(hips, "LLeg", "LKnee", "LFoot",
+                     target=ag.controller("foot.L"), pole=[-0.7, -0.7, 0.0])
+graph.save("squat.json")
+report = graph.run(client=client, out="baked.usdc")
+```
+
+A field takes what its JSON form takes: a `[x, y, z]` anchor is a fixed point and a bare name is a
+joint, a bare number or vector is a track held at that value, and a list of `[time, value]` pairs
+is a track through them. `point`, `path`, `joint`, `frame`, `controller`, `reference`, `world`,
+`local`, `direction`, `toward` and `track` say the same things explicitly; `parameter` and `chain`
+build `ik_general` parameters, `position_target`/`orientation_target` its targets,
+`position_constraint`/`orientation_constraint`/`bone_constraint` its constraints, and
+`axes_limit`/`swing_twist_limit` its limits. A kind the class has no method for goes in with
+`graph.add({...})`, and `Graph.load(path)` reads a graph already written as JSON.
+
+The `animation` skill carries the same builder as `animation.graph(start, end, step)`, for a
+script that already imports the skill.
+
+The graph is a `dict`, so nothing converts it: `client.run_graph(graph=graph, out=...)` and
+`client.layers(graph=graph)` take it where they take a path, and so do the `animation` skill's
+`run_graph`, `layers` and `paths`. Nodes are checked as they are added — an id used twice, an
+`input` that names no earlier node, a pin with neither position nor orientation, a track whose
+keys do not rise — so a slip is an exception in the script that wrote it, not an error from the
+daemon three steps later.
 
 ## The squat and pick example
 
 `crates/agent-animation-graph/examples/squat_pick.rs` writes the clip the ad-hoc example used to
-write, as a graph of an import node and 36 step nodes: the feet are planted and turned out, the hips descend and pitch, the
-spine and head lean, each leg is solved to its planted foot, the right arm reaches a point on the
-ground and the fingers close. What it reads from the asset is the stance — which way the character
+write, as a graph of an import node, 36 step nodes and one `mix`: the feet are planted and turned
+out, the hips descend and pitch, the spine and head lean, each leg is solved to its planted foot,
+the right arm reaches a point on the ground and the fingers close — that arm and its fingers are a
+branch of the graph, cut into the timeline over the reach with a `blend` window and cut out again
+as the hand comes home. What it reads from the asset is the stance — which way the character
 faces, where the ground is, how long the legs are, the world orientation a flat foot lies in — and
 everything else is nodes and tracks.
 
@@ -750,13 +915,13 @@ The first version asked for two fixed points, up and forward of the feet, weight
 knee can reach from a hip 16 cm above its ankle; the solve compromised, the ankle 3.4 cm short, and
 the `pin` after it stretched the shin to make up the distance.
 
-```powershell
-cargo run -p agent-animation-tool -- run `
-  --graph crates/agent-animation-graph/examples/ik_general_squat.json `
-  --out .dev/HumanFemale.ik_general_squat.usdc
-
-cargo run -p agent-animation-host --example clip_video -- `
-  .dev/HumanFemale.ik_general_squat.usdc --out .dev/HumanFemale.ik_general_squat.mp4
+```python
+import agent_animation
+client = agent_animation.connect()
+client.run_graph(graph="crates/agent-animation-graph/examples/ik_general_squat.json",
+                 out=".dev/HumanFemale.ik_general_squat.usdc")
+client.render_clip(asset=".dev/HumanFemale.ik_general_squat.usdc",
+                   out=".dev/HumanFemale.ik_general_squat.mp4")
 ```
 
 The baked clip plays 101..173, with every joint keyed at all 73 times. At time 131 the hips are
@@ -829,9 +994,14 @@ solve's rather than the motion's. It is printed rather than refused, because the
 it, smoothly, and the number says how much of the landing is the solver's invention: here the
 body gives the shoulder the last 17.9 cm over four frames, 2 to 3 cm a frame at the chest.
 
-What touches is a constraint — each ankle where its foot stands, in the spans it is planted in, and
-the right wrist where the fist is on the ground — and every bone is a constraint too, so that a
-limb cannot be stretched to reach. What the motion asks for is a target: where each wrist and each
+What touches is a constraint — each ankle where its foot stands, in the stretches it is planted in,
+and the right wrist where the fist is on the ground — and every bone is a constraint too, so that a
+limb cannot be stretched to reach. A constraint holds at every time its node is given, so the fine
+layer is solved a stretch at a time: the stretches the contacts divide the clip into (`101..121`
+standing, `122..136` in the air, `137..144` standing, `145..158` standing and fist, `159..182`
+standing) are each cut out of the coarse solve with a `mix`, solved with the contacts that are in
+force there, and laid back over one clip by a last `mix`. The temporal prior is what the cuts cost:
+the warm start carries across the frames of one stretch and not across a seam. What the motion asks for is a target: where each wrist and each
 ankle is to go, where each knee and elbow folds to carry it there, and where each toe tip is, which
 is what keeps the foot flat where it stands. A contact a limb cannot reach alone is met by the body
 giving, not by the hand stopping short.
@@ -889,12 +1059,12 @@ with it, and a spine that opens in the middle of the turn sends the head back up
 on turning. So the fold is written into the motion rather than left to the solve — the spine's pitch
 is 95 to 100 degrees through the turn, and the tuck folds the thigh 120 degrees instead of the 145
 the first version asked for, so that the fold is shared between the spine and the hip the way a body
-shares it. With the bounds in place the torso reaches 1.37 rad of swing at the fold and the hips
-1.90, and the head stays below the hips from time 128 to time 135.
+shares it. With the bounds in place the torso reaches 1.41 rad of swing at the fold and the hips
+1.83, and the head stays below the hips from time 128 to time 135.
 
 What the first version of that one curve still got wrong is worth keeping, because none of it shows up
 in the size of a step. A step size says how far a joint moved between two frames; it cannot tell a
-curve from a polyline, and it was a polyline. `agent-animation-tool paths --out` draws a trajectory as
+curve from a polyline, and it was a polyline. `paths(out=...)` draws a trajectory as
 a line through its samples with a dot at each, and the picture of the first version was a chain of
 straight pieces with corners at every key. Three things made it so, and all three are now curves:
 
@@ -938,12 +1108,17 @@ same place its constraint holds it at, and the body gives the 17.9 cm the arm is
 
 ```powershell
 cargo run --release -p agent-animation-graph --example ik_general_backflip
-cargo run --release -p agent-animation-host --example clip_video -- `
-  .dev/HumanFemale.ik_general_backflip.usdc --out .dev/backflip.mp4 --yaw -0.704 --pitch 0.12
+```
+
+```python
+import agent_animation
+client = agent_animation.connect()
+client.render_clip(asset=".dev/HumanFemale.ik_general_backflip.usdc",
+                   out=".dev/backflip.mp4", yaw=-0.704, pitch=0.12)
 ```
 
 Measured back from the baked file: the hips peak 123.8 cm above the ground at time 129; the toes clear
-the ground by 15.3 cm at least in the air; the planted ankle slips 0.0000 cm at most before the jump
+the ground by 15.4 cm at least in the air; the planted ankle slips 0.0000 cm at most before the jump
 and 0.0000 cm after it. The turn is in the file and not only in the graph: from time 128 to time 135
 the head is below the hips — 19.5 cm below them at time 129 and 34.5 cm at time 131 — and above
 them again at time 136 — the body goes over backwards and comes back. At the bottom of the landing,
@@ -955,8 +1130,9 @@ bounds the solve could not keep. A run is read against the numbers it prints rat
 these.
 
 Four bounds the solve cannot keep are named in that table, all small and all at time 129, in the
-tuck: the left and right knees' hinge swing reach 0.367 rad, 0.017 rad past the 0.35 they are held
-to; the left foot's swing 1.760 and the right foot's 1.765, 0.010 and 0.015 rad past their 1.75.
+tuck: the left and right knees' hinge swing reach 0.362 and 0.364 rad, 0.012 and 0.014 rad past the
+0.35 they are held to; the left foot's swing 1.760 and the right foot's 1.761, 0.010 and 0.011 rad
+past their 1.75.
 The bound is reported rather than raised, because a knee that bends off its hinge is
 worth seeing.
 

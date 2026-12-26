@@ -100,6 +100,11 @@ pub struct Flow {
     pub controllers: Controllers,
     /// The imported characters this flow's skeleton concatenates.
     pub parts: Vec<Part>,
+    /// The stretch of the output clock the clip on this flow covers, when a
+    /// node cut it — `mix` sets it to the hull of its cuts. A step node reads
+    /// only times inside it, so a clip cut out to be solved is solved on its
+    /// own span and nothing else.
+    pub span: Option<(f64, f64)>,
 }
 
 /// One layer of a composed graph: what a step node changed, what it handed
@@ -174,6 +179,26 @@ impl Graph {
         self.compose_window_impl(window, sources)
     }
 
+    /// The times a node reading `flow` samples: the graph's own, kept by the
+    /// window and cut down to the span the flow's clip covers where a `mix`
+    /// cut it — a clip cut out to be solved is solved on its own span only.
+    fn sample_times(&self, flow: &Flow, window: &Window) -> Result<Vec<f64>, GraphError> {
+        let times = window.keep(self.times.resolve(&flow.animation)?)?;
+        let Some((start, end)) = flow.span else {
+            return Ok(times);
+        };
+        let kept: Vec<f64> = times
+            .into_iter()
+            .filter(|time| *time >= start - TIME_EPSILON && *time <= end + TIME_EPSILON)
+            .collect();
+        if kept.is_empty() {
+            return Err(GraphError::Config(format!(
+                "the graph samples no time in the span {start}..{end} a clip was cut to"
+            )));
+        }
+        Ok(kept)
+    }
+
     /// Run every node in topological order, using an in-memory scene from
     /// `sources` for an `import` node of the same id instead of opening its
     /// asset file. This is how tests and examples run a graph over scenes they
@@ -227,6 +252,30 @@ impl Graph {
                     })?;
                     flows.insert(id.clone(), merge::merge(first, second));
                 }
+                NodeConfig::Mix { id, inputs, clips } => {
+                    let mut sources = Vec::with_capacity(inputs.len());
+                    for input_id in inputs {
+                        let flow = flows.get(input_id).ok_or_else(|| {
+                            GraphError::Config(format!("mix input {input_id} has no flow"))
+                        })?;
+                        sources.push(flow);
+                    }
+                    let base = match sources.first() {
+                        Some(flow) => (*flow).clone(),
+                        None => {
+                            return Err(GraphError::Config(format!(
+                                "mix node {id} has no inputs"
+                            )));
+                        }
+                    };
+                    // A mix lays its cuts on the whole graph clock, whatever
+                    // span its first input happens to cover: the cuts carry
+                    // their own stretches.
+                    let times = window.keep(self.times.resolve(&base.animation)?)?;
+                    let mixed = crate::mix::mix(&base, inputs, clips, &sources, &times)
+                        .map_err(|error| error.at(id))?;
+                    flows.insert(id.clone(), mixed);
+                }
                 _ => {
                     let input_id = node.input().ok_or_else(|| {
                         GraphError::Config(format!("node {} is missing input", node.id()))
@@ -240,7 +289,7 @@ impl Graph {
                     let built = node
                         .build(&input_flow.rig)
                         .map_err(|error| error.at(node.id()))?;
-                    let times = window.keep(self.times.resolve(&input_flow.animation)?)?;
+                    let times = self.sample_times(&input_flow, window)?;
                     let started = Instant::now();
                     let output = built
                         .apply(Input {
@@ -254,9 +303,9 @@ impl Graph {
                     durations.push(started.elapsed());
 
                     let mut animation = input_flow.animation.clone();
-                    animation.apply(&output.delta);
+                    animation.apply_operation(&output.delta, &times, self.times.step, true);
                     let mut unplaced = input_flow.unplaced.clone();
-                    unplaced.apply_edits(&output.delta);
+                    unplaced.apply_operation(&output.delta, &times, self.times.step, false);
                     let mut controllers = input_flow.controllers.clone();
                     controllers.extend(&output.controllers);
 
@@ -280,6 +329,7 @@ impl Graph {
                             unplaced,
                             controllers,
                             parts: input_flow.parts,
+                            span: input_flow.span,
                         },
                     );
                 }
@@ -298,7 +348,7 @@ impl Graph {
             .ok_or_else(|| GraphError::Config(format!("final node {last_id} has no flow")))?;
         // The graph's times are the times of the animation the whole DAG
         // delivers: the final flow's animation.
-        let times = window.keep(self.times.resolve(&flow.animation)?)?;
+        let times = self.sample_times(&flow, window)?;
 
         let mut imports = Vec::new();
         for node in &self.nodes {
@@ -476,6 +526,7 @@ fn import_flow(
         unplaced: animation.clone(),
         animation,
         controllers: Controllers::new(),
+        span: None,
         parts,
     })
 }
@@ -526,6 +577,26 @@ pub(crate) fn topological_order(nodes: &[NodeConfig]) -> Result<Vec<usize>, Grap
                 }
                 for input_id in inputs {
                     connect(input_id, index)?;
+                }
+            }
+            NodeConfig::Mix { inputs, clips, .. } => {
+                if inputs.is_empty() {
+                    return Err(GraphError::Config(format!(
+                        "mix node {} needs one input at least in `inputs`",
+                        node.id()
+                    )));
+                }
+                for input_id in inputs {
+                    connect(input_id, index)?;
+                }
+                for clip in clips {
+                    if !inputs.contains(&clip.input) {
+                        return Err(GraphError::Config(format!(
+                            "mix node {} cuts {} which is not one of its inputs",
+                            node.id(),
+                            clip.input
+                        )));
+                    }
                 }
             }
             _ => {

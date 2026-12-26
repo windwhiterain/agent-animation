@@ -35,6 +35,9 @@
         },
         "keep_sessions": {
           "type": "boolean"
+        },
+        "timeout": {
+          "type": "integer"
         }
       },
       "harness_control": true
@@ -71,6 +74,88 @@
         }
       },
       "harness_control": false
+    },
+    "new": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "model",
+        "topic"
+      ],
+      "harness_control": true
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "use_submitted_video": {
+          "type": "boolean"
+        },
+        "executor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "topic"
+      ],
+      "harness_control": true
+    },
+    "latest": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        }
+      },
+      "harness_control": false
+    },
+    "refresh": {
+      "type": "object",
+      "properties": {},
+      "harness_control": true
+    },
+    "adopt": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "video": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "topic",
+        "source",
+        "video"
+      ],
+      "harness_control": true
     }
   }
 }

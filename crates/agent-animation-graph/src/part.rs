@@ -50,6 +50,7 @@ impl Flow {
         let part = self.parts.get(index)?;
         let definition = self.rig.skeleton();
         let mut tracks = Vec::with_capacity(part.joint_count);
+        let mut meta = crate::animation::AnimationMeta::default();
         for local in 0..part.joint_count {
             let global = part.joint_offset + local;
             let mut track: JointTrack = self
@@ -58,27 +59,58 @@ impl Flow {
                 .get(global)
                 .cloned()
                 .unwrap_or_default();
-            let root = definition
-                .parents
-                .get(global)
-                .copied()
-                .unwrap_or(-1)
-                < 0;
+            let root = definition.parents.get(global).copied().unwrap_or(-1) < 0;
             if root && part.fold != Mat4::IDENTITY {
                 track = fold_track(&track, part.fold.inverse());
             }
             tracks.push(track);
+            meta.time_curves.push(
+                self.animation
+                    .meta
+                    .time_curves
+                    .get(global)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            meta.origins.push(
+                self.animation
+                    .meta
+                    .origins
+                    .get(global)
+                    .copied()
+                    .unwrap_or_default(),
+            );
         }
-        let channels = part
-            .channels
-            .iter()
-            .map(|name| {
-                self.rig
-                    .channel(name)
+        let mut channels = Vec::with_capacity(part.channels.len());
+        for name in &part.channels {
+            let channel = self.rig.channel(name);
+            channels.push(
+                channel
                     .and_then(|channel| self.animation.channel_tracks().get(channel).cloned())
-                    .unwrap_or_else(|| Keys::constant(0.0))
-            })
-            .collect();
-        Some(Animation::from_parts(tracks, channels, self.animation.range()))
+                    .unwrap_or_else(|| Keys::constant(0.0)),
+            );
+            meta.channel_time_curves.push(
+                channel
+                    .and_then(|channel| {
+                        self.animation
+                            .meta
+                            .channel_time_curves
+                            .get(channel)
+                            .cloned()
+                    })
+                    .unwrap_or_default(),
+            );
+            meta.channel_origins.push(
+                channel
+                    .and_then(|channel| self.animation.meta.channel_origins.get(channel).copied())
+                    .unwrap_or_default(),
+            );
+        }
+        Some(Animation::from_parts(
+            tracks,
+            channels,
+            self.animation.range(),
+            meta,
+        ))
     }
 }

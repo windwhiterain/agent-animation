@@ -97,7 +97,7 @@ R3 相对化之后，"父→子"的骨骼连线不再是编辑器的线段（静
 
 ## 六、迁移顺序（每一步都保持工作区可跑）
 
-1. **骨架连线**（`agent-animation-host/src/bones.rs`）：新增 layer，不改变任何现有行为。
+1. **骨架连线**（`agent-animation-render/src/bones.rs`）：新增 layer，不改变任何现有行为。
 2. **测试先行**：三条（见第七节），其中两条在现状下必须是红的。
 3. **host 侧**：`rest_frames` 塌成"每关节 `{Frame, axis}`"；删第四节列的 agent-animation 部分；
    `edited_pose` 变四行；`evaluate`/`commit` 的往返逐位可比。
@@ -108,7 +108,7 @@ R3 相对化之后，"父→子"的骨骼连线不再是编辑器的线段（静
 
 ## 进度
 
-- [x] 0. 骨架连线（`agent-animation-host/src/bones.rs`，namespace 3，无 id pass）
+- [x] 0. 骨架连线（`agent-animation-render/src/bones.rs`，namespace 3，无 id pass）
 - [x] 1. `Frame { origin, linear }` 进 `agent-editor`（`to_world`/`to_frame`/`vector`/`vector_back`），带镜像+非均匀缩放的往返测试
 - [x] 2. `DataEnum::R3` 的 context 换成 `Frame`；gizmo 走 frame；所有调用点（含 `agent-editor-host`）
 - [x] 3. R3 相对化：`edited = local.translation − rest_t`，`context = Frame{origin: 静止位置, linear: L_parent}`，写回是加法；删 `Parent`/`show`/`hide`/`parent_of`

@@ -1,0 +1,21 @@
+[package]
+name = "agent-animation-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Animation engine daemon and IPC service for agent clients"
+
+[dependencies]
+agent-animation.workspace = true
+agent-animation-graph.workspace = true
+agent-animation-render.workspace = true
+agent-renderer.workspace = true
+agent-usd.workspace = true
+glam.workspace = true
+pollster.workspace = true
+serde_json = "1"
+
+[[bin]]
+name = "agent-animation-daemon"
+path = "src/main.rs"

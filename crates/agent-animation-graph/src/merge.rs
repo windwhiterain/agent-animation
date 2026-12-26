@@ -47,7 +47,7 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         bind.push(fold * bind_matrix);
     }
 
-    let (channels, channel_tracks) = merge_channels(first, second);
+    let (channels, channel_tracks, second_channel_sources) = merge_channels(first, second);
     let rig_channels = channels.clone();
     // The aliases of both assets: a name in both is one alias, and the first
     // input's row stands.
@@ -59,8 +59,16 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         b,
         fold,
         channel_tracks.clone(),
+        &second_channel_sources,
     );
-    let (unplaced, _) = merge_animation(&first.unplaced, &second.unplaced, b, fold, channel_tracks);
+    let (unplaced, _) = merge_animation(
+        &first.unplaced,
+        &second.unplaced,
+        b,
+        fold,
+        channel_tracks,
+        &second_channel_sources,
+    );
     let mut controllers = first.controllers.clone();
     controllers.extend(&second.controllers);
     let mut parts = first.parts.clone();
@@ -145,6 +153,7 @@ pub(crate) fn merge(first: &Flow, second: &Flow) -> Flow {
         unplaced,
         controllers,
         parts,
+        span: None,
     }
 }
 
@@ -154,8 +163,13 @@ fn merge_animation(
     b: &SkeletonDef,
     fold: Mat4,
     channels: Vec<Keys<f32>>,
+    second_channel_sources: &[usize],
 ) -> (Animation, Option<(f64, f64)>) {
     let mut tracks = first.tracks().to_vec();
+    let mut meta = crate::animation::AnimationMeta::default();
+    meta.time_curves
+        .extend(first.meta.time_curves.iter().cloned());
+    meta.origins.extend(first.meta.origins.iter().copied());
     for (local, track) in second.tracks().iter().enumerate() {
         let is_root = b.parents.get(local).copied().unwrap_or(-1) < 0;
         if is_root && fold != Mat4::IDENTITY {
@@ -163,18 +177,50 @@ fn merge_animation(
         } else {
             tracks.push(track.clone());
         }
+        meta.time_curves.push(
+            second
+                .meta
+                .time_curves
+                .get(local)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        meta.origins
+            .push(second.meta.origins.get(local).copied().unwrap_or_default());
+    }
+    meta.channel_time_curves
+        .extend(first.meta.channel_time_curves.iter().cloned());
+    meta.channel_origins
+        .extend(first.meta.channel_origins.iter().copied());
+    for &source in second_channel_sources {
+        meta.channel_time_curves.push(
+            second
+                .meta
+                .channel_time_curves
+                .get(source)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        meta.channel_origins.push(
+            second
+                .meta
+                .channel_origins
+                .get(source)
+                .copied()
+                .unwrap_or_default(),
+        );
     }
     let range = union_range(first.range(), second.range());
-    (Animation::from_parts(tracks, channels, range), range)
+    (Animation::from_parts(tracks, channels, range, meta), range)
 }
 
 /// The two inputs' blend shape channels in one list: the first's in order,
-/// then whichever of the second's it does not already speak. A channel both
-/// speak keeps the first's weights — the names are the asset's own controls,
-/// so a name in both is one channel, not two.
-fn merge_channels(first: &Flow, second: &Flow) -> (Vec<String>, Vec<Keys<f32>>) {
+/// then whichever of the second's it does not already speak. Returns also the
+/// second-flow channel indices appended after the first's.
+fn merge_channels(first: &Flow, second: &Flow) -> (Vec<String>, Vec<Keys<f32>>, Vec<usize>) {
     let mut names: Vec<String> = first.rig.channels().to_vec();
     let mut tracks: Vec<Keys<f32>> = first.animation.channel_tracks().to_vec();
+    let mut second_sources = Vec::new();
     tracks.resize(names.len(), Keys::constant(0.0));
     for (index, name) in second.rig.channels().iter().enumerate() {
         if names.iter().any(|channel| channel == name) {
@@ -189,8 +235,9 @@ fn merge_channels(first: &Flow, second: &Flow) -> (Vec<String>, Vec<Keys<f32>>) 
                 .cloned()
                 .unwrap_or_else(|| Keys::constant(0.0)),
         );
+        second_sources.push(index);
     }
-    (names, tracks)
+    (names, tracks, second_sources)
 }
 
 /// Fold a left-multiplied world transform into a root joint's local track.
@@ -212,10 +259,7 @@ pub(crate) fn fold_track(track: &JointTrack, fold: Mat4) -> JointTrack {
     out
 }
 
-fn union_range(
-    first: Option<(f64, f64)>,
-    second: Option<(f64, f64)>,
-) -> Option<(f64, f64)> {
+fn union_range(first: Option<(f64, f64)>, second: Option<(f64, f64)>) -> Option<(f64, f64)> {
     match (first, second) {
         (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
         (Some(range), None) | (None, Some(range)) => Some(range),

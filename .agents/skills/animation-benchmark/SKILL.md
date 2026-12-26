@@ -15,11 +15,14 @@ source; the harness builds and renders it in an isolated Docker container.
 Preview the runnable matrix without starting a model session. Only registry
 entries with a `model` roster name are runnable.
 
-### `start(model=None, topic=None, keep_sessions=False)`
+### `start(model=None, topic=None, keep_sessions=False, timeout=None)`
 
 Start the matrix runner in the background. With no filters it runs every
-runnable model against every topic. Returns `run_id`, `pid`, `command`, and
-`log`. This call does not wait for the model or Docker build.
+runnable model against every topic. `timeout` overrides the per-session
+`timeout_seconds`; `keep_sessions` is retained for compatibility — the matrix
+runner never deletes candidate sessions (a timeout only interrupts the turn). When the matrix finishes (success or failure) it sends a completion
+message to the calling gongga session via `GONGGA_SESSION`. Returns
+`run_id`, `pid`, `command`, and `log`. This call does not wait for the model or Docker build.
 
 ### `status(model=None, topic=None)`
 
@@ -36,6 +39,34 @@ Stop the latest or specified background matrix process and its children.
 ### `verify(model=None, topic=None)`
 
 Verify that published source and video files still match their manifests.
+
+### `new(model, topic, force=False)`
+
+Create the default `graph.json` source bundle for one model/topic pair (runs the
+benchmark script on the worker). `force=True` replaces an existing source
+directory.
+
+### `run(model, topic, use_submitted_video=False, executor=None)`
+
+Build and render one model/topic pair. `use_submitted_video=True` publishes the
+video delivered in the source slot and keeps the harness render as
+`video/rendered.mp4`; `executor` overrides the configured executor (`host` or
+`docker`).
+
+### `latest(model=None, topic=None)`
+
+List the latest published video for each matching pair as structured entries
+(`pair`, `status`, `video`). `status` is the same view built from the worker.
+
+### `refresh()`
+
+Regenerate the benchmark gallery index (`index.json` / `index.html`).
+
+### `adopt(model, topic, source, video)`
+
+Register an existing source directory and video as an imported (archival)
+result. Paths are resolved on the benchmark worker when the workspace is
+remote.
 
 ## Asynchronous job API
 

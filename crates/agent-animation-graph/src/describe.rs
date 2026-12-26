@@ -2,7 +2,7 @@
 
 use agent_animation::{FaceAliases, MainAxes};
 use agent_usd::{CharacterScene, JointPose, Stage};
-use glam::Mat4;
+use glam::{Mat3, Mat4};
 use serde::Serialize;
 
 /// What an asset holds, in the words a graph is written in.
@@ -74,6 +74,13 @@ pub struct JointDescription {
     pub parent: Option<String>,
     /// Where the joint is in the world at its rest pose.
     pub rest_world: [f32; 3],
+    /// Which way the joint faces at its rest pose: its world linear map as
+    /// its three columns, the form an `orientation` target's `world` takes.
+    /// A joint's own axes as the rest pose carries them into the world, so
+    /// `delta · rest_basis` is the world basis the joint has after a world
+    /// rotation `delta` — a hand turned to face something is written this
+    /// way, and `rest_basis` itself is the orientation the rest pose held.
+    pub rest_basis: [[f32; 3]; 3],
     /// Where the joint is in the world in the bind pose.
     pub bind_world: [f32; 3],
     /// How long the bone arriving at the joint is, in the bind pose.
@@ -125,7 +132,8 @@ pub fn describe(
                     JointDescription {
                         name: definition.joints[joint].clone(),
                         parent: parent.map(|parent| definition.joints[parent].clone()),
-                        rest_world: rest[joint].to_array(),
+                        rest_world: rest[joint].w_axis.truncate().to_array(),
+                        rest_basis: Mat3::from_mat4(rest[joint]).to_cols_array_2d(),
                         bind_world: bind[joint].to_array(),
                         bone_length: parent.map(|parent| bind[joint].distance(bind[parent])),
                         stick: axes
@@ -210,8 +218,9 @@ pub fn describe(
     }
 }
 
-/// Where every joint of a skeleton sits in the world at its rest pose.
-fn rest_world(definition: &agent_usd::SkeletonDef) -> Vec<glam::Vec3> {
+/// Where every joint of a skeleton sits, and how it faces, in the world at its
+/// rest pose.
+fn rest_world(definition: &agent_usd::SkeletonDef) -> Vec<Mat4> {
     let count = definition.joints.len();
     let mut chain = vec![Mat4::IDENTITY; count];
     for joint in 0..count {
@@ -227,6 +236,6 @@ fn rest_world(definition: &agent_usd::SkeletonDef) -> Vec<glam::Vec3> {
     }
     chain
         .iter()
-        .map(|matrix| (definition.to_world * *matrix).w_axis.truncate())
+        .map(|matrix| definition.to_world * *matrix)
         .collect()
 }

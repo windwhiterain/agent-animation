@@ -4,10 +4,10 @@ Everything an agent needs to survey the character assets, pick a cast, inspect
 or author an animation graph, and render a frame or a clip is a function here.
 The benchmark matrix is a separate skill (``animation-benchmark``).
 
-The functions drive the project's own binaries (``agent-animation-tool`` and the
-``clip_video`` example, built on demand) from Python; no command line is the
-agent-facing API. Paths are resolved against the repository root unless they are
-absolute.
+All animation work goes through the agent-animation daemon over its Python IPC
+client (``python/agent_animation.py``). This skill is a thin convenience layer:
+it adds catalogue/casting helpers and maps the client's data into Python
+values; it does not spawn command-line tools or reimplement animation logic.
 """
 
 from __future__ import annotations
@@ -16,17 +16,53 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import subprocess
 import sys
-import uuid
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-_ROOT = Path(__file__).resolve().parents[3]
+def _repository_root() -> Path:
+    """The checkout this skill works in.
+
+    The skill is used where it lives (``.agents/skills/animation`` inside the
+    checkout) or as a copy a harness made in its own skill set; either way the
+    checkout is found by its files — the Python client and the crate workspace —
+    looking from this file out, then from the working directory out.
+    """
+    here = Path(__file__).resolve()
+    working = Path.cwd().resolve()
+    for parent in (*here.parents, working, *working.parents):
+        if (parent / "python" / "agent_animation.py").is_file() and (parent / "Cargo.toml").is_file():
+            return parent
+    return here.parents[3] if len(here.parents) > 3 else here.parent
+
+
+_ROOT = _repository_root()
 # The skill runner executes this package at a low integrity level on Windows,
-# which cannot write under `.dev`; its own directory is writable.
+# which cannot write under `.dev`; its own directory is writable. A benchmark
+# container mounts the checkout read-only, so the cache falls back to the
+# temporary directory.
 _CACHE = _ROOT / ".agents" / "skills" / "animation" / ".cache" / "casting"
+_TEMP_CACHE = Path(tempfile.gettempdir()) / "agent-animation-casting"
+
+
+def _writable(directory: Path) -> Path | None:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return directory if os.access(directory, os.W_OK) else None
+
+
+def _cache_dir() -> Path:
+    """A writable thumbnail cache: the checkout's, or one in the temp directory."""
+    return _writable(_CACHE) or _writable(_TEMP_CACHE) or Path(tempfile.gettempdir())
+
+if str(_ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "python"))
+import agent_animation as _ipc  # noqa: E402
+from agent_animation_graph import Graph  # noqa: E402
 
 __all__ = [
     "catalog",
@@ -35,13 +71,19 @@ __all__ = [
     "describe",
     "measure",
     "jumps",
+    "graph",
+    "Graph",
     "layers",
     "paths",
     "run_graph",
+    "render_still",
     "clip_video",
     "camera_add",
     "camera_info",
+    "units",
     "fetch_open_assets",
+    "strip_animation",
+    "set_display_color",
 ]
 
 # The yaw/pitch and vertical field of view `clip_video` frames with by default;
@@ -52,7 +94,7 @@ _PITCH = 0.25
 _FOV_Y = math.pi / 4
 
 
-# --- paths and binaries ----------------------------------------------------
+# --- paths and client -------------------------------------------------------
 
 
 def _resolve(path: str | os.PathLike[str]) -> Path:
@@ -70,108 +112,41 @@ def _display(path: str | os.PathLike[str]) -> str:
         return str(resolved)
 
 
-def _release_dirs() -> list[Path]:
-    dirs: list[Path] = []
-    environment = os.environ.get("CARGO_TARGET_DIR")
-    if environment:
-        dirs.append(Path(environment) / "release")
-    dirs.append(_ROOT / "target" / "release")
-    dirs.append(_ROOT / ".dev" / "target" / "release")
-    seen: set[str] = set()
-    unique: list[Path] = []
-    for directory in dirs:
-        key = str(directory)
-        if key not in seen:
-            seen.add(key)
-            unique.append(directory)
-    return unique
+_client_cache: _ipc.Client | None = None
 
 
-def _build_env() -> dict[str, str]:
-    environment = os.environ.copy()
-    if "CARGO_TARGET_DIR" not in environment and (_ROOT / ".dev" / "target").is_dir():
-        environment["CARGO_TARGET_DIR"] = str(_ROOT / ".dev" / "target")
-    return environment
+def _client() -> _ipc.Client:
+    global _client_cache
+    if _client_cache is None:
+        _client_cache = _ipc.connect()
+    return _client_cache
 
 
-def _find_binary(name: str, example: bool = False) -> str:
-    override = os.environ.get(
-        "AGENT_ANIMATION_CLIP_VIDEO" if example else "AGENT_ANIMATION_TOOL"
-    )
-    if override:
-        return override
-    suffix = ".exe" if os.name == "nt" else ""
-    for directory in _release_dirs():
-        candidate = (directory / "examples" if example else directory) / (name + suffix)
-        if candidate.is_file():
-            return str(candidate)
-
-    command = ["cargo", "build", "--release"]
-    if example:
-        command += ["-p", "agent-animation-host", "--example", name]
-    else:
-        command += ["-p", "agent-animation-tool"]
-    completed = subprocess.run(
-        command,
-        cwd=_ROOT,
-        env=_build_env(),
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode:
-        raise RuntimeError(
-            "cargo build failed: " + (completed.stdout + completed.stderr)[-4000:]
-        )
-    for directory in _release_dirs():
-        candidate = (directory / "examples" if example else directory) / (name + suffix)
-        if candidate.is_file():
-            return str(candidate)
-    raise RuntimeError(f"built {name} but could not find the binary")
+def _call(name: str, **arguments: Any) -> Any:
+    global _client_cache
+    try:
+        return _client().call(name, **arguments).raise_for_status().data
+    except _ipc.Unreachable:
+        # The daemon may have stopped between calls; connect starts a new one.
+        _client_cache = _ipc.connect()
+        return _client_cache.call(name, **arguments).raise_for_status().data
 
 
-def _run(
-    command: Sequence[str],
-    input_text: str | None = None,
-    cwd: Path | None = None,
-) -> str:
-    completed = subprocess.run(
-        [str(part) for part in command],
-        cwd=cwd or _ROOT,
-        input=input_text,
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode:
-        raise RuntimeError(
-            f"{Path(str(command[0])).name} exited {completed.returncode}: "
-            + (completed.stdout + completed.stderr)[-4000:]
-        )
-    return completed.stdout
-
-
-def _tool(*arguments: Any, input_text: str | None = None, json_output: bool = True) -> Any:
-    output = _run(
-        [_find_binary("agent-animation-tool"), *arguments],
-        input_text=input_text,
-    )
-    return json.loads(output) if json_output else output
-
-
-def _window_args(
+def _window(
     from_time: float | None = None,
     to_time: float | None = None,
     step: float | None = None,
     at_time: float | None = None,
-) -> list[str]:
-    arguments: list[str] = []
+) -> dict[str, Any]:
+    arguments: dict[str, Any] = {}
     if at_time is not None:
-        arguments += ["--at", str(at_time)]
+        arguments["at"] = at_time
     if from_time is not None:
-        arguments += ["--from", str(from_time)]
+        arguments["from"] = from_time
     if to_time is not None:
-        arguments += ["--to", str(to_time)]
+        arguments["to"] = to_time
     if step is not None:
-        arguments += ["--step", str(step)]
+        arguments["step"] = step
     return arguments
 
 
@@ -183,7 +158,7 @@ def _list(value: Any) -> list[Any]:
     return list(value)
 
 
-def _point(value: Any) -> str:
+def _point_csv(value: Any) -> str:
     if isinstance(value, str):
         return value
     parts = [float(part) for part in value]
@@ -192,20 +167,35 @@ def _point(value: Any) -> str:
     return ",".join(f"{part:.6g}" for part in parts)
 
 
-def _graph_arg(graph: Any) -> tuple[str, str | None]:
-    """A `--graph` value and what to write to its stdin, if anything."""
+def _graph_value(graph: Any) -> Any:
+    """A graph argument the daemon understands: a path, JSON text or an object."""
     if isinstance(graph, (dict, list)):
-        return "-", json.dumps(graph)
+        return graph
     text = str(graph)
     candidate = Path(text)
     if candidate.is_file():
-        return str(candidate), None
+        return str(candidate)
     root_candidate = _ROOT / text
     if root_candidate.is_file():
-        return str(root_candidate), None
+        return str(root_candidate)
     if text.lstrip().startswith(("{", "[")):
-        return "-", text
-    return text, None
+        return text
+    return text
+
+
+def _run(command: Sequence[str]) -> str:
+    completed = subprocess.run(
+        [str(part) for part in command],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode:
+        raise RuntimeError(
+            f"{Path(str(command[0])).name} exited {completed.returncode}: "
+            + (completed.stdout + completed.stderr)[-4000:]
+        )
+    return completed.stdout
 
 
 # --- character catalog ------------------------------------------------------
@@ -378,7 +368,7 @@ def _framing(entry: dict[str, Any]) -> tuple[list[float], list[float]] | None:
 
 def _thumbnail_key(asset: Path, size: int) -> str:
     stat = asset.stat()
-    raw = f"framed-v2|{asset.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{size}"
+    raw = f"framed-v3|{asset.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{size}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
@@ -394,30 +384,19 @@ def _render_thumbnail(
     if png.exists() and not force:
         return png
     cache_dir.mkdir(parents=True, exist_ok=True)
-    mp4 = cache_dir / f"{key}.mp4"
     time = _preview_time(entry)
     camera = _framing(entry)
     options: dict[str, Any] = {
-        "asset": str(asset),
-        "out": str(mp4),
-        "start": time,
-        "end": time,
-        "fps": 1,
-        "step": 1,
+        "asset": _display(asset),
+        "out": str(png),
+        "time": time,
         "width": size,
         "height": size,
     }
     if camera:
         options["eye"] = camera[0]
         options["target"] = camera[1]
-    clip_video(**options)
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg is not on PATH")
-    subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", "-i", str(mp4), "-frames:v", "1", str(png)],
-        check=True,
-    )
+    render_still(**options)
     return png
 
 
@@ -428,7 +407,9 @@ def _clips_text(entry: dict[str, Any]) -> str:
     for clip in entry["clips"]:
         name = str(clip["path"]).rsplit("/", 1)[-1]
         span = clip.get("playback_range")
-        if span:
+        if not clip["key_times"]:
+            parts.append(f"{name} rest pose (no motion keys)")
+        elif span:
             parts.append(f"{name} {span[0]:g}..{span[1]:g} [{clip['key_times']} keys]")
         else:
             parts.append(f"{name} [{clip['key_times']} keys]")
@@ -509,21 +490,24 @@ def casting_sheet(
 ) -> dict[str, Any]:
     """Write a labelled contact sheet and its markdown table for the assets.
 
-    Runs `catalog(paths)`, renders one thumbnail per asset with `clip_video`
+    Runs `catalog(paths)`, renders one thumbnail per asset with `render_still`
     (the middle of its first clip, framed on the skeleton's rest bounds), and
     writes ``casting-sheet.png`` and ``CASTING.md`` under `out`. Thumbnails are
-    cached in ``.dev/casting-cache/`` keyed by size and mtime; `force` renders
-    again. Returns the two paths and the entries that were drawn.
+    cached in ``.agents/skills/animation/.cache/casting/`` keyed by size and
+    mtime; `force` renders again. Returns the two paths and the entries that
+    were drawn.
     """
     entries = catalog(paths)
-    out_dir = _resolve(out)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _writable(_resolve(out))
+    if out_dir is None:
+        out_dir = _writable(Path(tempfile.gettempdir()) / "casting") or Path(tempfile.gettempdir())
+    cache = _cache_dir()
     rows: list[tuple[dict[str, Any], Path]] = []
     for entry in entries:
         if entry.get("error"):
             continue
         asset = _resolve(entry["asset"])
-        rows.append((entry, _render_thumbnail(asset, entry, size, _CACHE, force)))
+        rows.append((entry, _render_thumbnail(asset, entry, size, cache, force)))
 
     sheet_png = out_dir / "casting-sheet.png"
     _compose_sheet(rows, size, sheet_png)
@@ -559,7 +543,7 @@ def casting_sheet(
         "",
         "The thumbnail of each asset is one frame at the middle of its first clip "
         "(or of its stage range when the clip has no keys), rendered at "
-        f"{size}×{size} by `clip_video`, framed on the skeleton's rest bounds at "
+        f"{size}×{size} by `render_still`, framed on the skeleton's rest bounds at "
         "yaw 0.65 / pitch 0.25.",
         "",
     ]
@@ -605,43 +589,29 @@ def thumbnail(
             if camera:
                 eye, target = camera
     output_png = _resolve(out)
-    output_png.parent.mkdir(parents=True, exist_ok=True)
-    handle = uuid.uuid4().hex
-    mp4 = _CACHE / f"still-{handle}.mp4"
     options: dict[str, Any] = {
-        "asset": asset,
-        "out": str(mp4),
-        "start": time,
-        "end": time,
-        "fps": 1,
-        "step": 1,
+        "asset": _display(asset),
+        "out": str(output_png),
+        "time": time,
         "width": width,
         "height": height,
     }
     if eye is not None and target is not None:
-        options["eye"] = eye
-        options["target"] = target
-    clip_video(**options)
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg is not on PATH")
-    subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", "-i", str(mp4), "-frames:v", "1", str(output_png)],
-        check=True,
-    )
-    mp4.unlink(missing_ok=True)
+        options["eye"] = list(eye) if not isinstance(eye, str) else eye
+        options["target"] = list(target) if not isinstance(target, str) else target
+    render_still(**options)
     return {"out": _display(output_png), "time": time}
 
 
-# --- project tool commands as Python ---------------------------------------
+# --- project commands as Python ---------------------------------------------
 
 
 def describe(asset: str, skeleton: str | None = None) -> dict[str, Any]:
     """What a graph has to be written against: joints, clips, channels, aliases."""
-    arguments: list[Any] = ["describe", _display(asset), "--json"]
+    arguments: dict[str, Any] = {"asset": _display(asset)}
     if skeleton:
-        arguments += ["--skeleton", skeleton]
-    return _tool(*arguments)
+        arguments["skeleton"] = skeleton
+    return _call("describe", **arguments)
 
 
 def measure(
@@ -661,21 +631,20 @@ def measure(
     Each measure is written in the tool's own text form, e.g.
     ``height=["Hips:0"]`` or ``channel=["AK_25_JawOpen"]``.
     """
-    arguments: list[Any] = ["measure", _display(asset), "--json"]
+    arguments: dict[str, Any] = {"asset": _display(asset), **_window(from_time, to_time, step)}
     if skeleton:
-        arguments += ["--skeleton", skeleton]
-    arguments += _window_args(from_time, to_time, step)
-    for value in _list(distance):
-        arguments += ["--distance", str(value)]
-    for value in _list(height):
-        arguments += ["--height", str(value)]
-    for value in _list(between):
-        arguments += ["--between", str(value)]
-    for value in _list(angle):
-        arguments += ["--angle", str(value)]
-    for value in _list(channel):
-        arguments += ["--channel", str(value)]
-    return _tool(*arguments)
+        arguments["skeleton"] = skeleton
+    for name, values in (
+        ("distance", distance),
+        ("height", height),
+        ("between", between),
+        ("angle", angle),
+        ("channel", channel),
+    ):
+        items = [str(value) for value in _list(values)]
+        if items:
+            arguments[name] = items
+    return _call("measure", **arguments)
 
 
 def jumps(
@@ -687,13 +656,12 @@ def jumps(
     threshold: float | None = None,
 ) -> list[dict[str, Any]]:
     """Joints whose speed changes abruptly between two steps."""
-    arguments: list[Any] = ["jumps", _display(asset), "--json"]
+    arguments: dict[str, Any] = {"asset": _display(asset), **_window(from_time, to_time, step)}
     if skeleton:
-        arguments += ["--skeleton", skeleton]
+        arguments["skeleton"] = skeleton
     if threshold is not None:
-        arguments += ["--threshold", str(threshold)]
-    arguments += _window_args(from_time, to_time, step)
-    return _tool(*arguments)
+        arguments["threshold"] = threshold
+    return _call("jumps", **arguments)
 
 
 def layers(
@@ -706,14 +674,15 @@ def layers(
     skeleton: str | None = None,
 ) -> dict[str, Any]:
     """What each layer of a graph wrote, moved, turned and asked for."""
-    graph_arg, stdin = _graph_arg(graph)
-    arguments: list[Any] = ["layers", "--graph", graph_arg, "--json"]
+    arguments: dict[str, Any] = {
+        "graph": _graph_value(graph),
+        **_window(from_time, to_time, step, at_time=at_time),
+    }
     if layer is not None:
-        arguments += ["--layer", str(layer)]
+        arguments["layer"] = layer
     if skeleton:
-        arguments += ["--skeleton", skeleton]
-    arguments += _window_args(from_time, to_time, step, at_time=at_time)
-    return _tool(*arguments, input_text=stdin)
+        arguments["skeleton"] = skeleton
+    return _call("layers", **arguments)
 
 
 def paths(
@@ -729,34 +698,51 @@ def paths(
     skeleton: str | None = None,
 ) -> Any:
     """Where a joint or controller is at every sampled time; optionally a PNG."""
-    graph_arg, stdin = _graph_arg(graph)
     joints = [str(value) for value in _list(joint)]
     controllers = [str(value) for value in _list(controller)]
     if not joints and not controllers:
         raise ValueError("paths wants at least one of joint, controller")
-    arguments: list[Any] = ["paths", "--graph", graph_arg]
+    arguments: dict[str, Any] = {
+        "graph": _graph_value(graph),
+        **_window(from_time, to_time, step),
+    }
     if layer is not None:
-        arguments += ["--layer", str(layer)]
+        arguments["layer"] = layer
     if view:
-        arguments += ["--view", view]
+        arguments["view"] = view
     if skeleton:
-        arguments += ["--skeleton", skeleton]
+        arguments["skeleton"] = skeleton
+    if joints:
+        arguments["joint"] = joints
+    if controllers:
+        arguments["controller"] = controllers
     output_png = _resolve(out_png) if out_png else None
     if output_png:
         output_png.parent.mkdir(parents=True, exist_ok=True)
-        arguments += ["--out", str(output_png)]
-    arguments += _window_args(from_time, to_time, step)
-    for value in joints:
-        arguments += ["--joint", value]
-    for value in controllers:
-        arguments += ["--controller", value]
+        arguments["out"] = str(output_png)
+    result = _call("paths", **arguments)
     if output_png:
-        return {
-            "out": _display(output_png),
-            "output": _tool(*arguments, input_text=stdin, json_output=False),
-        }
-    arguments.append("--json")
-    return _tool(*arguments, input_text=stdin)
+        return {"out": _display(output_png), "output": result}
+    return result
+
+
+def graph(
+    start: float | None = None,
+    end: float | None = None,
+    step: float | None = None,
+) -> Graph:
+    """Start a graph to author in Python: a `Graph`, one method per node kind.
+
+    `g = graph(start=0, end=48, step=1)`, then `char = g.import_asset(...)`,
+    `hold = g.freeze(char, at=0)`, `g.ik_2bone(hold, ...)`: every method returns
+    the node id the next node's `input` names. The graph *is* the dict
+    `run_graph`, `layers` and `paths` read, so they take it as it stands, and
+    `g.save("graph.json")` writes the JSON. The vocabulary a node is written in
+    — `track`, `point`, `joint`, `controller`, `world`, `parameter`,
+    `position_target`, `axes_limit` … — is in `agent_animation_graph`, which
+    this package puts on `sys.path`: `import agent_animation_graph as ag`.
+    """
+    return Graph(start, end, step)
 
 
 def run_graph(
@@ -767,17 +753,74 @@ def run_graph(
     to_time: float | None = None,
     step: float | None = None,
 ) -> dict[str, Any]:
-    """Compose a graph (dict, JSON text, or file path) and optionally bake a copy."""
-    graph_arg, stdin = _graph_arg(graph)
-    arguments: list[Any] = ["run", "--graph", graph_arg, "--json"]
+    """Compose a graph (a `Graph`, dict, JSON text, or file path) and optionally bake a copy."""
+    arguments: dict[str, Any] = {
+        "graph": _graph_value(graph),
+        **_window(from_time, to_time, step),
+    }
     if out is not None:
         output = _resolve(out)
         output.parent.mkdir(parents=True, exist_ok=True)
-        arguments += ["--out", str(output)]
+        arguments["out"] = str(output)
     if skeleton:
-        arguments += ["--skeleton", skeleton]
-    arguments += _window_args(from_time, to_time, step)
-    return _tool(*arguments, input_text=stdin)
+        arguments["skeleton"] = skeleton
+    return _call("run_graph", **arguments)
+
+
+def render_still(
+    asset: str,
+    out: str,
+    time: float | None = None,
+    width: int = 960,
+    height: int = 720,
+    yaw: float | None = None,
+    pitch: float | None = None,
+    no_camera: bool = False,
+    eye: Sequence[float] | str | None = None,
+    target: Sequence[float] | str | None = None,
+    skeleton: bool | dict[str, Any] | None = None,
+    curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Render one frame of `asset` to a PNG at `out`.
+
+    `skeleton` draws the evaluated skeleton's topology (a point at every joint
+    and a line from each parent to its child) over the frame, and `curves`
+    draws joint trajectory curves. Both select joints the same way: `True` for
+    everything, a joint name or list of names for those joints, or a dict with
+    `joints` and `skeleton` / `skeletons`. `skeleton` also takes `lines`,
+    `dots`, `color`, `width`, `radius`, `alpha`; `curves` also takes
+    `translation`, `rotation`, `twist`, `markers`, `nodes` (key-point
+    handles), `time_nodes` (time-curve control-point rings), `width`,
+    `node_radius`, `alpha`.
+    """
+    if (eye is None) != (target is None):
+        raise ValueError("eye and target come together")
+    output = _resolve(out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    arguments: dict[str, Any] = {
+        "asset": _display(asset),
+        "out": str(output),
+        "width": width,
+        "height": height,
+    }
+    if time is not None:
+        arguments["time"] = time
+    if yaw is not None:
+        arguments["yaw"] = yaw
+    if pitch is not None:
+        arguments["pitch"] = pitch
+    if no_camera:
+        arguments["no_camera"] = True
+    if eye is not None and target is not None:
+        arguments["eye"] = eye if isinstance(eye, str) else list(eye)
+        arguments["target"] = target if isinstance(target, str) else list(target)
+    if skeleton is not None and skeleton is not False:
+        arguments["skeleton"] = skeleton
+    if curves is not None and curves is not False:
+        arguments["curves"] = curves if isinstance(curves, (dict, str, bool)) else list(curves)
+    result = _call("render_still", **arguments)
+    result["out"] = _display(output)
+    return result
 
 
 def clip_video(
@@ -794,31 +837,73 @@ def clip_video(
     no_camera: bool = False,
     eye: Sequence[float] | str | None = None,
     target: Sequence[float] | str | None = None,
+    skeleton: bool | dict[str, Any] | None = None,
+    curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Render a clip of `asset` to an H.264 mp4 with `clip_video`."""
+    """Render a clip of `asset` to an H.264 mp4 through the daemon renderer.
+
+    `skeleton=True` (or an options dict) draws the skeleton topology over every
+    frame, and `curves` the joint trajectory curves, the same options
+    `render_still` takes.
+    """
     if (eye is None) != (target is None):
         raise ValueError("eye and target come together")
-    arguments: list[Any] = [_find_binary("clip_video", example=True), _display(asset)]
-    output = _resolve(out)
-    arguments += ["--out", str(output), "--width", str(width), "--height", str(height)]
     if start is not None or end is not None:
         if start is None or end is None:
             raise ValueError("start and end come together")
-        arguments += ["--start", str(start), "--end", str(end)]
+    output = _resolve(out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    arguments: dict[str, Any] = {
+        "asset": _display(asset),
+        "out": str(output),
+        "width": width,
+        "height": height,
+    }
+    if start is not None:
+        arguments["start"] = start
+        arguments["end"] = end
     if fps is not None:
-        arguments += ["--fps", str(fps)]
+        arguments["fps"] = fps
     if step is not None:
-        arguments += ["--step", str(step)]
+        arguments["step"] = step
     if yaw is not None:
-        arguments += ["--yaw", str(yaw)]
+        arguments["yaw"] = yaw
     if pitch is not None:
-        arguments += ["--pitch", str(pitch)]
+        arguments["pitch"] = pitch
     if no_camera:
-        arguments.append("--no-camera")
+        arguments["no_camera"] = True
     if eye is not None and target is not None:
-        arguments += ["--eye", _point(eye), "--target", _point(target)]
-    text = _run(arguments)
-    return {"out": _display(output), "output": text}
+        arguments["eye"] = eye if isinstance(eye, str) else list(eye)
+        arguments["target"] = target if isinstance(target, str) else list(target)
+    if skeleton is not None and skeleton is not False:
+        arguments["skeleton"] = skeleton
+    if curves is not None and curves is not False:
+        arguments["curves"] = curves if isinstance(curves, (dict, str, bool)) else list(curves)
+    result = _call("render_clip", **arguments)
+    result["out"] = _display(output)
+    result["output"] = json.dumps(result, ensure_ascii=False)
+    return result
+
+
+def units(
+    asset: str,
+    out: str | None = None,
+    to: str | None = None,
+    meters_per_unit: float | None = None,
+) -> dict[str, Any]:
+    """Report an asset's units, or convert a copy to another unit (m, cm, ...)."""
+    if to is not None and meters_per_unit is not None:
+        raise ValueError("give to or meters_per_unit, not both")
+    arguments: dict[str, Any] = {"asset": _display(asset)}
+    if out is not None:
+        output = _resolve(out)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        arguments["out"] = str(output)
+    if to is not None:
+        arguments["to"] = str(to)
+    if meters_per_unit is not None:
+        arguments["meters_per_unit"] = meters_per_unit
+    return _call("units", **arguments)
 
 
 def camera_add(
@@ -831,30 +916,32 @@ def camera_add(
     distance: float | None = None,
     start: float | None = None,
     end: float | None = None,
-) -> str:
-    """Seed a camera bone into a copy of `asset`; returns the tool's report."""
+) -> dict[str, Any]:
+    """Seed a camera bone into a copy of `asset`; returns the daemon's report."""
     if (eye is None) != (target is None):
         raise ValueError("eye and target come together")
     output = _resolve(out)
-    arguments: list[Any] = ["camera", "add", _display(asset), "--out", str(output)]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    arguments: dict[str, Any] = {"asset": _display(asset), "out": str(output)}
     if eye is not None and target is not None:
-        arguments += ["--eye", _point(eye), "--target", _point(target)]
+        arguments["eye"] = eye if isinstance(eye, str) else list(eye)
+        arguments["target"] = target if isinstance(target, str) else list(target)
     if yaw is not None:
-        arguments += ["--yaw", str(yaw)]
+        arguments["yaw"] = yaw
     if pitch is not None:
-        arguments += ["--pitch", str(pitch)]
+        arguments["pitch"] = pitch
     if distance is not None:
-        arguments += ["--distance", str(distance)]
+        arguments["distance"] = distance
     if start is not None:
-        arguments += ["--start", str(start)]
+        arguments["start"] = start
     if end is not None:
-        arguments += ["--end", str(end)]
-    return _tool(*arguments, json_output=False)
+        arguments["end"] = end
+    return _call("camera_add", **arguments)
 
 
-def camera_info(asset: str) -> str:
-    """Report the camera bone an asset has, as text."""
-    return _tool("camera", "info", _display(asset), json_output=False)
+def camera_info(asset: str) -> dict[str, Any]:
+    """Report the camera bone an asset has."""
+    return _call("camera_info", asset=_display(asset))
 
 
 def fetch_open_assets(
@@ -873,4 +960,36 @@ def fetch_open_assets(
         arguments += ["--only", str(name)]
     if force:
         arguments.append("--force")
+    return _run(arguments)
+
+
+def strip_animation(
+    paths: Sequence[str] | str,
+    output: str | None = None,
+) -> str:
+    """Strip built-in motion from USD asset(s), leaving a static rest-pose clip."""
+    arguments: list[Any] = [
+        sys.executable,
+        str(_ROOT / "scripts" / "strip_asset_animation.py"),
+    ]
+    for path in _list(paths):
+        arguments.append(_display(path))
+    if output is not None:
+        arguments += ["--output", str(_resolve(output))]
+    return _run(arguments)
+
+
+def set_display_color(
+    paths: Sequence[str] | str | None = None,
+    only: Sequence[str] | str | None = None,
+) -> str:
+    """Apply the configured per-asset displayColor palette to USD stage(s)."""
+    arguments: list[Any] = [
+        sys.executable,
+        str(_ROOT / "scripts" / "set_asset_display_color.py"),
+    ]
+    for path in _list(paths):
+        arguments.append(_display(path))
+    for name in _list(only):
+        arguments += ["--only", str(name)]
     return _run(arguments)

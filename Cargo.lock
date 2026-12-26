@@ -37,6 +37,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-animation-daemon"
+version = "0.1.0"
+dependencies = [
+ "agent-animation",
+ "agent-animation-graph",
+ "agent-animation-render",
+ "agent-renderer",
+ "agent-usd",
+ "glam",
+ "pollster",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-animation-graph"
 version = "0.1.0"
 dependencies = [
@@ -70,23 +84,15 @@ name = "agent-animation-render"
 version = "0.1.0"
 dependencies = [
  "agent-animation",
+ "agent-editor",
  "agent-renderer",
  "agent-renderer-core",
  "agent-usd",
  "glam",
+ "png",
  "pollster",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "agent-animation-tool"
-version = "0.1.0"
-dependencies = [
- "agent-animation",
- "agent-animation-graph",
- "agent-usd",
- "glam",
- "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3103,4 +3109,15 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.5"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.17"
+dependencies = [
+ "zune-core",
 ]

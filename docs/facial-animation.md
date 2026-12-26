@@ -310,7 +310,7 @@ renders, so the codec's rate control is not part of the number.
 
 ### The tool and the host
 
-`agent-animation-tool` needs no new verb: `describe` prints the face and the
+`describe` needs no new verb: it prints the face and the
 alias names, `run` composes a graph that has a `blendshape` node, `measure
 --channel` reads a weight back. What the face does need is a **framing**: the
 benchmark render is a whole-body 960×720 shot at yaw 0.65, and a 536-channel
@@ -368,5 +368,7 @@ adding weight drags to the editor is not part of this.
 - The example character is licence-restricted (`examples/HumanFemale.LICENSE.txt`);
   the channel machinery is the reusable part, the asset is not. An MIT
   Rocketbox avatar with 175 face blend shape channels under the source's own
-  names (no sidecar) is in `assets/rocketbox/Female_Adult_13/`; see
-  `docs/character-assets.md`.
+  names (no sidecar) is in `assets/rocketbox/Female_Adult_13/`; a VRM 1.0
+  sample `Seed-san` with 43 face blend shape channels under its own names is in
+  `assets/vrm/Seed-san/` (VRM Public License 1.0 — attribution to VirtualCast,
+  Inc. required, not CC/MIT); see `docs/character-assets.md`.

@@ -21,7 +21,6 @@ use crate::numeric::{
     dcompose, dmat4, dpose_matrix, dquat, dexponential, drotation_vector, dswing_twist, dusd,
     left_jacobian, left_jacobian_inverse, skew, swing_twist_jacobian,
 };
-use crate::span::Spans;
 use crate::track::Track;
 
 
@@ -88,29 +87,22 @@ pub enum IkTarget {
 }
 
 /// What a joint is constrained to be. A constraint has no weight: the solve
-/// meets it exactly, within `tolerance`, or fails. It is in force only inside
-/// its `active` spans, and outside them it is absent.
+/// meets it exactly, within `tolerance`, or fails. It is in force at every
+/// time the node samples: a constraint that holds only for part of a clip is a
+/// stretch cut out with a `mix`, solved on its own, and cut back in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IkConstraint {
     /// The joint's origin at a place in the world.
-    Position {
-        joint: usize,
-        anchor: Anchor,
-        active: Spans,
-    },
+    Position { joint: usize, anchor: Anchor },
     /// The joint's world linear map.
     Orientation {
         joint: usize,
         orientation: crate::nodes::Orientation,
-        active: Spans,
     },
     /// The joint's own offset from its parent, as the animation gives it: the
     /// bone it sits on. A joint whose offset is anything else is a joint off
     /// its bone, and a limb that is not rigid is not a limb.
-    Bone {
-        joint: usize,
-        active: Spans,
-    },
+    Bone { joint: usize },
 }
 
 /// Inclusive bounds on the three axes of one component of a joint's local
@@ -290,8 +282,8 @@ pub struct IkGeneral {
     pub parameters: Vec<IkParameter>,
     /// What the loss is: weighted targets, each a term of the sum.
     pub targets: Vec<IkTarget>,
-    /// What the solve must meet exactly, at every sampled time inside the
-    /// constraint's own spans.
+    /// What the solve must meet exactly, at every sampled time the node is
+    /// given.
     pub constraints: Vec<IkConstraint>,
     /// What the solve must stay inside, at every sampled time. A limit names
     /// a component of a parameter unit's root.
@@ -731,16 +723,6 @@ impl IkGeneral {
     ) -> Result<Vec<ResolvedConstraint>, GraphError> {
         let mut resolved = Vec::new();
         for constraint in &self.constraints {
-            // A constraint outside its spans is not in this time's program at
-            // all: not a hard row, and not a soft one either.
-            let active = match constraint {
-                IkConstraint::Position { active, .. }
-                | IkConstraint::Orientation { active, .. }
-                | IkConstraint::Bone { active, .. } => active,
-            };
-            if !active.contains(time) {
-                continue;
-            }
             resolved.push(match constraint {
                 IkConstraint::Position { joint, anchor, .. } => {
                     let point = anchor.resolve(input, pose, time)?;
@@ -3900,7 +3882,6 @@ mod tests {
         IkConstraint::Position {
             joint,
             anchor: Anchor::Point(point),
-            active: Spans::always(),
         }
     }
 
@@ -3973,8 +3954,7 @@ mod tests {
             constraints: vec![IkConstraint::Orientation {
                 joint: 0,
                 orientation: Orientation::World(basis),
-                active: Spans::always(),
-            }],
+                }],
             ..IkGeneral::default()
         };
         let output = apply(&rig, &animation, &node, &[0.0]);

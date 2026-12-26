@@ -16,7 +16,7 @@
 //! — a relaxed stand — and everything below is that choreography written as
 //! nodes: where the feet stand and how far they point, how low the hips go, how
 //! far the hand reaches. The solving, the keys and the report are the graph's;
-//! `--json` prints the same graph for `agent-animation-tool run`.
+//! `--json` prints the same graph for `run_graph`.
 //!
 //! How the rig stands is read from the asset: which way the hips face, how high
 //! the ankles are above the lowest skinned point, how long the legs are, and the
@@ -29,10 +29,10 @@
 
 use agent_animation::MainAxes;
 use agent_animation_graph::{
-    AnchorConfig, Animation, AxisConfig, GraphConfig, Measure, NodeConfig, OrientationConfig,
-    PoleConfig, Rig, Times, Track, animated_skeleton, bake, ground, measure,
-};
-use agent_usd::{CharacterScene, SkeletonDef, Stage};
+    AnchorConfig, Animation, AxisConfig, BlendConfig, GraphConfig, Measure, MixClipConfig,
+    NodeConfig, OrientationConfig, PoleConfig, Rig, Times, Track, animated_skeleton, bake,
+    ground, measure,
+};use agent_usd::{CharacterScene, SkeletonDef, Stage};
 use glam::{Mat3, Quat, Vec3};
 
 /// The first and last time code of the authored clip.
@@ -114,6 +114,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stage = Stage::open(&output)?;
     let mut scene = CharacterScene::import(&stage)?;
     let stack = config.build()?.compose()?;
+    let summary = stack.animation().curve_summary();
+    println!(
+        "curves after graph (step 1): {} sampled uniformly on the operation grid, {} still sparse authored",
+        summary.sampled, summary.authored
+    );
     let report = bake(&mut scene, &stage, skeleton, stack.rig(), stack.animation())?;
     stage.set_time_range(FIRST, LAST)?;
     scene.save(&stage)?;
@@ -280,10 +285,7 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
     // How far along each part of the motion a time code is, as tracks: 0
     // standing, 1 at the bottom of the squat; 0 with the arm at the side, 1
     // with the hand on the object; 0 with the fingers open, 1 closed.
-    let squat = scaled(DESCEND, RISE, 1.0);
-    let reach = scaled(REACH, ARM_HOME, 1.0);
-    let mut nodes = vec![NodeConfig::Freeze { id: "freeze".to_owned(), input: "char".to_owned(), at: 0.0 }];
-    // The feet are planted before the body moves. A node turns a joint from
+    let mut nodes = vec![NodeConfig::Freeze { id: "freeze".to_owned(), input: "char".to_owned(), at: 0.0 }];    // The feet are planted before the body moves. A node turns a joint from
     // where it is, so a foot's handle carries the world orientation the foot is
     // to keep only while nothing above it has moved yet; the leg is solved to
     // that handle once the hips have gone down.
@@ -354,10 +356,9 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             end: foot.clone(),
             target: AnchorConfig::Controller(handle.clone()),
             pole: PoleConfig::Direction(stand.heading[side].to_array()),
-            weight: Track::held(1.0),
+            twist: None,
             emit: Some(format!("ankle.{name}")),
-        });
-        push_chain!(nodes, Pin {
+        });        push_chain!(nodes, Pin {
             joint: foot,
             position: Some(AnchorConfig::Controller(handle.clone())),
             orientation: Some(OrientationConfig::Controller(handle)),
@@ -394,18 +395,22 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             (RISE.0, hang.to_array()),
             (RISE.1, (-Vec3::Z).to_array()),
         ]),
-        weight: squat.clone(),
         emit: None,
     });
-    // The reaching arm is solved toward a wrist target, from where the arm
-    // hangs to where the object is.
+    // The reaching arm is solved toward a wrist target. That branch is cut
+    // into the timeline over the reach — the editor's transition is what
+    // fades an arm in and out, not a weight on the solve.
+    let arm_base = nodes
+        .last()
+        .map(|node| node.id().to_owned())
+        .expect("the chain has nodes");
     push_chain!(nodes, Ik2Bone {
         root: "RArm".to_owned(),
         middle: "RElbow".to_owned(),
         end: "RHand".to_owned(),
         target: AnchorConfig::Point(stand.wrist.to_array()),
         pole: PoleConfig::Direction(stand.pole.to_array()),
-        weight: reach,
+        twist: None,
         emit: Some("wrist.R".to_owned()),
     });
     // The fingers curl toward the palm, about the joint's own X.
@@ -423,8 +428,49 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             emit: None,
         });
     }
-    let mut with_import = vec![NodeConfig::Import {
-        id: "char".to_owned(),
+    // The arm that reaches is a branch of its own, cut into the timeline: in
+    // over the reach, out again as the hand comes home to the side. Nothing on
+    // the solve carries a fade — the editor's transition window does.
+    let arm_with = nodes
+        .last()
+        .map(|node| node.id().to_owned())
+        .expect("the chain has nodes");
+    nodes.push(NodeConfig::Mix {
+        id: format!("n{}", nodes.len()),
+        inputs: vec![arm_base.clone(), arm_with.clone()],
+        clips: vec![
+            // The standing clip, from the first time to the reach: the mix's
+            // clip is what its cuts cover, so the base lays the clock down.
+            MixClipConfig {
+                input: arm_base.clone(),
+                from: Some(FIRST),
+                to: Some(REACH.0),
+                at: Some(FIRST),
+                stretch: None,
+                duration: None,
+                blend: None,
+            },
+            MixClipConfig {
+                input: arm_with,
+                from: Some(REACH.0),
+                to: Some(ARM_HOME.1),
+                at: Some(REACH.0),
+                stretch: None,
+                duration: None,
+                blend: Some(BlendConfig::Window([REACH.0, REACH.1])),
+            },
+            MixClipConfig {
+                input: arm_base,
+                from: Some(ARM_HOME.1),
+                to: None,
+                at: Some(ARM_HOME.1),
+                stretch: None,
+                duration: None,
+                blend: Some(BlendConfig::Window([ARM_HOME.0, ARM_HOME.1])),
+            },
+        ],
+    });
+    let mut with_import = vec![NodeConfig::Import { id: "char".to_owned(),
         asset: source.to_owned(),
         skeleton: None,
     }];
@@ -513,6 +559,8 @@ fn report_motion(path: &str, stand: &Stand) -> Result<(), Box<dyn std::error::Er
             to: stand.object.to_array(),
         },
     ];
+    // Uniform 4-code sampling grid of the curves, independent of how densely
+    // the baked file is keyed (every curve is read at these times alone).
     let times = Times {
         start: Some(FIRST),
         end: Some(LAST),

@@ -65,7 +65,7 @@ importer 保留全部影响，硬上限 `MAX_INFLUENCES = 16`。本资产 Body �
 ### 1.3 不在本范围
 
 - blendShape：不实现，只给诊断（见 2.1.5）。
-- 材质/贴图：只留材质槽，默认值沿用现状（见 6.3、11）。
+- 材质/贴图：最初只留材质槽；2026-12-26 的第 2 层已实现 `UsdPreviewSurface` baseColor 贴图（见 6.3、11.5），roughness/metallic/normal/opacity 等其余 PBR 通道仍不在范围。
 - 双四元数蒙皮：仍然显式拒绝。
 - 编辑器（`agent-editor`）内部的实现：只在 host 接线处接触。
 - GPU 侧的 skinning 算法本身：仍然是线性混合蒙皮，只是改为多档影响数与每骨架 uniform。
@@ -239,7 +239,7 @@ render_surface
 
 - 不做渲染规划、不碰 `agent-renderer` 类型。
 - 不做 blendShape 求解（只诊断）。
-- 不做材质/贴图解码（只给 `MaterialHint` 槽）。
+- 不解码贴图像素：只把 `UsdPreviewSurface` 的 baseColor/diffuseColor factor 与 `UsdUVTexture` 引用（file、st primvar、scale/bias、wrap、colorSpace）和 `primvars:st` 写进 `MaterialHint` / `MeshDef.uvs`，图像读取在 renderer 的 `sync`。
 - 不做相机、编辑交互、编辑器 point 映射（那是 `agent-animation` 的活）。
 - 不实现双四元数蒙皮。
 - 不做异步/多线程加载（`Stage` 是 `!Send`）。
@@ -352,7 +352,7 @@ pub enum Diagnostic {
 }
 ```
 
-`MaterialHint` 只有 `display_color: Option<[f32; 3]>`（importer 读 `primvars:displayColor` 的第一个颜色）。
+`MaterialHint` 有 `display_color: Option<[f32; 3]>`（`primvars:displayColor` 的第一个颜色）、`base_color_factor: Option<[f32; 3]>`（`UsdPreviewSurface` 的常量 `diffuseColor`/`baseColor`）和 `base_color_texture: Option<MaterialTexture>`（`UsdUVTexture` 的 file/path、UV primvar、scale/bias、wrapS/T、sRGB）。`MeshDef.uvs` 是逐点的 `primvars:st`（faceVarying 时共享点取第一个角的值）。多材质网格按 `GeomSubset` 的面分组拆成多个渲染子 mesh，各自只带被其使用的点、skin 行和 blend shape offsets。
 
 ### 4.4 关键实现点
 
@@ -430,7 +430,8 @@ pub enum Diagnostic {
 |---|---|---|---|
 | 每网格顶点 buffer（position/normal/joints/weights） | 静态 | `sync` | `insert_buffer` |
 | 每网格索引 buffer | 静态 | `sync` | `insert_buffer` |
-| 每网格材质 uniform（`geom_bind`、`geom_normal`、`base_color`、`morph`，160 字节） | 静态 | `sync` | `insert_buffer` |
+| 每网格材质 uniform（`geom_bind`、`geom_normal`、`base_color`、`morph`、`tex_scale`、`tex_bias`、`tex_wrap`，208 字节） | 静态 | `sync` | `insert_buffer` |
+| 每张唯一 baseColor 贴图（RGBA8，解码后按 u32 打包成 storage buffer；相同路径在 `sync` 内复用） | 静态 | `sync` | `insert_buffer` |
 | 每网格 blend shape storage（entries / per-vertex ranges+positions / incident triangles） | 静态 | `sync` | `insert_buffer`（`BufferUsage::STORAGE`） |
 | 每骨架 uniform（`view_proj`、`key`、`eye`、`skins[256]`，96 + 256 × 128 = 32,864 字节） | 动态 | `sync` 分配一次；`update_pose` 每帧 | 首次 `insert_buffer`，之后 `write_buffer` |
 | 每骨架 blend shape weights storage（clip 的 channels 个 f32） | 动态 | `sync` 分配一次；权重变化时 `update_pose` | 首次 `insert_buffer`，之后 `write_buffer` |
@@ -444,15 +445,15 @@ pub enum Diagnostic {
 
 ### 6.2 顶点格式与 4/8/16 三档管线
 
-每顶点布局：position f32x3、normal f32x3、joints f32x4 × k、weights f32x4 × k（k = 1 / 2 / 4）。
+每顶点布局：position f32x3、normal f32x3、uv f32x2、joints f32x4 × k、weights f32x4 × k（k = 1 / 2 / 4）。
 
 | 影响数 | k | 每顶点字节 |
 |---|---|---|
-| 4 | 1 | 56 |
-| 8 | 2 | 88 |
-| 16 | 4 | 152 |
+| 4 | 1 | 64 |
+| 8 | 2 | 96 |
+| 16 | 4 | 160 |
 
-location 分配：position 0、normal 1、joints 2..2+k、weights 2+k..2+2k；16 档共 10 个 location。wgpu 30 的 `Limits::default()` 是 `max_vertex_attributes = 16`、`max_vertex_buffers = 8`、`max_bind_groups = 4`，都够用。
+location 分配：position 0、normal 1、uv 2、joints 3..3+k、weights 3+k..3+2k；16 档共 11 个 location。wgpu 30 的 `Limits::default()` 是 `max_vertex_attributes = 16`、`max_vertex_buffers = 8`、`max_bind_groups = 4`，都够用。
 
 三档各一个 `PipelineId`，shader 由同一模板替换 `const INFLUENCES` 生成（避免三份手写 WGSL 漂移）。选档规则：按该网格 `SkinDef.influences` 向上取档（≤4 → 4 档，≤8 → 8 档，其余 16 档）。
 
@@ -466,7 +467,7 @@ location 分配：position 0、normal 1、joints 2..2+k、weights 2+k..2+2k；16
 2. 骨架 uniform 每骨架一个（动态）→ 71 个 33,024 字节 uniform 变成"每骨架一个 32,864 字节"，每帧写入次数从 71 降到骨架数。
 3. 不合批 → 89 个 pass 的 draw 调用数不变，但每帧不再重建任何 buffer / bind group / 纹理。
 
-材质：`base_color` 取 `MeshDef.material.display_color`，没有才用常量 `[0.82, 0.68, 0.5, 1.0]`。骨架 uniform 的 `key` / `eye` 两个 `vec4` 是光照里唯一逐帧变化的部分，见 6.6。
+材质：有可读 baseColor 贴图时，片元着色器用 storage buffer 里的 RGBA8 像素（双线性、wrap、sRGB 解码、scale/bias）采样并乘 `baseColorFactor`（无显式 factor 时乘白）；没有贴图（无材质、无 UV、文件缺失/解码失败）时退回 `base_color`：先取 `base_color_factor`，再取 `display_color`，最后是常量 `[0.68, 0.5, 1.0]`。缺失贴图在 `sync` 的诊断里报告。骨架 uniform 的 `key` / `eye` 两个 `vec4` 是光照里唯一逐帧变化的部分，见 6.6。
 
 ### 6.4 API 草案
 
@@ -733,7 +734,7 @@ shader 写的是线性颜色，sRGB 编码交给 target 做（离屏检查用 `R
 
 `agent-animation`：`evaluate()` 不读 stage（计数器）；`refresh_editor` 保持 controller 索引；`commit_editor` 只改被编辑的分量。
 
-`agent-animation-render`：三档顶点格式的 stride（56 / 88 / 152）与 attribute offset；每骨架 uniform 的字节布局（与 WGSL `struct` 对齐一致）；单网格失败隔离。
+`agent-animation-render`：三档顶点格式的 stride（64 / 96 / 160）与 attribute offset；每骨架/材质 uniform 的字节布局（与 WGSL `struct` 对齐一致）；单网格失败隔离；贴图解码与缺失回退。
 
 `agent-renderer`：见 7.3。
 
@@ -755,7 +756,7 @@ shader 写的是线性颜色，sRGB 编码交给 target 做（离屏检查用 `R
 2. **动画采样来源**：建议用 crates.io 的 `openusd-schemas`（`SkelAnimQuery`，只依赖 openusd）读 clip 的 TRS，它处理 `quatf` / `quath`、`half3` 和 slerp；蒙皮绑定直接读原始属性（现有代码注释已指出有些文件的 `BindingAPI` 视图不可用）。`openusd-schemas` 与 patched `openusd` 的兼容性：M1a 已验证可编译并跑通，不需要退回手写属性读取。
 3. **写 key 与 save 的风险最高**：选 layer、设 edit target、写 `timeSamples`、`layer.save()` 全要用 openusd 直接做，任何一处语义偏差都会静默写到错误的 layer。必须在 M1 内完成 round-trip 测试，且测试要覆盖"clip 在子 layer / 引用 layer 里"的情况。
 4. **blendShape 校正不在范围内**：目标位移与法线重算已由 GPU vertex shader 处理（见 `docs/facial-animation.md`），但 `inbetweens:IBT_0`、`normalOffsets` 与 `Auto*` 通道仍未做；不要用"和参考渲染一致"作为验收标准。
-5. **材质只到 displayColor**：资产 89 个网格都写了 `primvars:displayColor`，importer 读第一个颜色，renderer 用它做 `base_color`，没有时回退到常量。`UsdPreviewSurface`、贴图、法线贴图都没有做。
+5. **材质到 baseColor 贴图为止**：importer 读 `UsdPreviewSurface` 的 `diffuseColor`/`baseColor`（常量 factor 或连到 `UsdUVTexture`）以及 `UsdUVTexture` 的 file、`st` reader 的 primvar、scale/bias、wrapS/T、`sourceColorSpace`；`primvars:st`（含 Blender 写的时间采样 `primvars:st:indices`）进入 `MeshDef.uvs`。renderer 用 PNG/JPEG 解码（PNG 用 `png`，JPEG 用 vendored `zune-jpeg`）成 RGBA8 storage buffer，片元 shader 双线性采样、sRGB 解码、scale/bias 后乘 factor；贴图缺失或无 UV 时退回 `base_color_factor`/`display_color` 并在诊断里报告。`primvars:displayColor` 仍是 fallback，`scripts/set_asset_display_color.py` 继续写它。**限制**：只支持 baseColor 贴图；roughness/metallic/normal/opacity 贴图、UV transform（`UsdTransform2d`）、indexed UV 的 faceVarying 每角多值（共享点取第一个角值，不拆分顶点）与 PBR 都未做；`examples/HumanFemale.static.usdc` 引用的 `../textures/*.png` 文件不在仓库里（受许可限制），因此本机渲染该示例仍显示 displayColor fallback，放入对应 textures 目录即会被加载。
 6. **资产单位与朝向**：单位是 cm、Z 轴向上；骨架 world 变换非单位。相机取景（`frame_skeleton`）与 gizmo 尺寸都依赖这些假设，M1 改完求值后要复查一次取景结果。
 7. **`MAX_JOINTS = 256` 与 uniform 上限**：wgpu 30 的 `Limits::default()` 里 `max_uniform_buffer_binding_size = 64 << 10`（65,536 字节），`WgpuRenderer::new` 用的就是这个默认值。骨架 uniform 是 96 + 256 × 128 = 32,864 字节，在限制内，约占一半，没有余量翻倍（65,728 > 65,536）。若引入关节更多的资产，要改 storage buffer 或分块，而不是加大 uniform。
 8. **三档 pipeline 的维护成本**：shader 由模板生成，但三档意味着三条 `PipelineSpec`；`agent-renderer` 的 `graph.validate` 与 backend 的 pipeline cache 都要能容纳。若以后再加一档，要保证不重蹈"手写三份 shader"的覆辙。
@@ -835,7 +836,7 @@ USD 在这里是文件格式，不是求值器：导入时每个分量只在自�
 | `crates/agent-usd/src/import.rs` | 读 stage 自己的 `startTimeCode` / `endTimeCode` |
 | `crates/agent-animation/src/curve.rs` | 两条曲线的采样、节点分组、节点 id 编码、`stick` 的单关节版本 |
 | `crates/agent-animation/src/lib.rs` | `curve_joint` / `set_curve_joint` / `curves` / `curve_revision`；`commit_editor` 认节点；`editor_tree` 把节点分组挂到关节上 |
-| `crates/agent-animation-host/src/curves.rs` | 折线图层（namespace 4，无 id pass，不参与拾取） |
+| `crates/agent-animation-render/src/curves.rs` | 折线图层（namespace 4，无 id pass，不参与拾取） |
 | `crates/agent-animation-host/src/app.rs` | 两个节点 schema、点击选中、`C` 开关、点击半径 |
 | `crates/agent-animation-host/examples/curve_check.rs` | 离屏渲染宿主自己的帧：`.dev/curve_<joint>.png` |
 
@@ -912,7 +913,7 @@ USD 在这里是文件格式，不是求值器：导入时每个分量只在自�
 | `agent-animation/src/axes.rs` | `AxesFile` 读 past `time` 段；`MainAxes::sidecar`（没有 sidecar 时写哪个名字） |
 | `agent-animation/src/lib.rs` | `Character::time_curves`、`commit_time_node`、`evaluate` / `selected` 走 remap、group 的第二组 points、刷新时保留 `Group::current`、`save` 写 sidecar |
 | `agent-animation-host/src/app.rs` | `TIME_SCHEMA` 的两种颜色、`GizmoStyle::clock_radius` 按像素给 |
-| `agent-animation-host/src/curves.rs` | remapped 曲线画在变淡的原曲线上 |
+| `agent-animation-render/src/curves.rs` | remapped 曲线画在变淡的原曲线上 |
 
 ### 14.2 做法
 
@@ -982,3 +983,20 @@ USD 在这里是文件格式，不是求值器：导入时每个分量只在自�
 - `agent-usd`：`pose_at` 每个分量各读各的时刻；`evaluate_with` 的 remap 读出"平移取 t、旋转取 2t"的姿势，下游关节跟着它走；恒等 remap 与 `evaluate` 逐位相等（含 NaN 时刻）。
 - `agent-animation`：`time.rs` 12 个（空 / 播种 / 与 `spline::translation` 一致 / 区间外保持 / 坏控制点读作恒等 / 投影的邻域与边界 / 退化输入 / sidecar 的读、拒、写）；`axes.rs` 带 `time` 段的 sidecar 仍读出 axis 规则；`curve.rs` 的 id（key 与 time 互不误读、两条曲线的控制点不共 id）；lib 12 个（播种与恒等、handle 沿曲线滑且受邻域限制、侧向拖动不改参数、R1 改时间且不越过邻居、未拖不写、姿势按 time 曲线读、旋转走自己的 time 曲线、time 点是开关的第二组且刷新后仍在、失效的 time 点被拒绝、收起曲线不丢 time 曲线、真实 walk clip 的脚是 29+29 个控制点且都在曲线上；保存后重开读回同一组 time 曲线且姿势随之改变、资产自带的 `time` 段在打开时读入、不存在的关节名进 `notes()`、不是函数的控制点与未知版本被拒绝、没上屏时保存不改 sidecar、上屏后保存只改自己的关节、每个 clip 的 time remap 在切换与重开后互相独立）。
 - `agent-animation-host`：remapped 曲线画在变淡的原曲线上，未 remap 的曲线仍是原色；`TIME_SCHEMA` 注册。
+
+## 15. 第 2 层材质：UsdPreviewSurface baseColor 贴图（2026-12-26）
+
+### 15.1 数据流
+
+- `agent-usd`：每个 Mesh（按继承的 `material:binding` / 预览绑定，以及 `GeomSubset` 的子集绑定）解析 `UsdPreviewSurface` 的 `diffuseColor`/`baseColor`：常量写 `MaterialHint.base_color_factor`，连到 `UsdUVTexture` 时读 file、`st` reader 的 primvar 名、`inputs:scale`/`bias`、`wrapS`/`wrapT`、`sourceColorSpace` 写 `MaterialHint.base_color_texture`（`file` 保留 authored 路径，`path` 解析为相对 stage 目录的路径）。贴图的 UV 从对应 `primvars:<name>` 读取（`vertex` / `faceVarying` / constant；含 `primvars:st:indices`，Blender 导出把 indices 写成 time sample，也按首个样本读）。`GeomSubset` 多材质网格按面分组拆成多个 `MeshDef`，各自保留自己的 material、UV、点、skin 行与 blend shape offsets；`skel:blendShapes` 通道列表和 clip 权重不变。
+- `agent-animation-render`：顶点格式加入 location 2 的 `uv: vec2`，三档 stride 变为 64 / 96 / 160；材质 uniform 208 字节（geom_bind/geom_normal/base_color/morph 标志 + tex_scale/tex_bias/tex_wrap）。`sync` 按唯一贴图路径解码 PNG（`png`）或 JPEG（vendored `zune-jpeg`）为 RGBA8，打包成 storage buffer（bind group 1 binding 1），同路径共享；解码失败、缺 UV 或缺文件时退回 `base_color_factor`/`display_color` 并写诊断。片元 shader 在 storage buffer 上做 bilinear 采样（repeat/clamp/mirror）、sRGB→linear（`sourceColorSpace=raw` 时不转）、然后 `sampled * scale + bias`，再乘 factor。
+- 资产管线：`scripts/blender_export_usd.py` 开 `export_materials=True, export_uvmaps=True, export_textures_mode="NEW"`，`export_shapekeys=True` 保持不变；VRM/MToon 的 Emission 材质在导出前规范成 Image Texture → Principled BSDF；FBX 的绝对 TGA 贴图由 `--texture-dir` 重映射并转 PNG。`fetch_open_assets.py` 下载并校验 Rocketbox 的 color TGA 贴图，导出后仍调用 `strip_asset_animation.py` 与 `set_asset_display_color.py`（displayColor 作为 fallback）。
+- 可移植贴图：`agent-usd` 的 `textures` 模块在 `copy_asset`（含跨扩展名 flatten）、`append_asset`（多角色 merge）和 `units::convert`（flatten 与同格式副本）时把被引用的现有 PNG/JPEG 复制到输出目录的 `textures/` 下（合并时按前缀去重），并把 asset path 改写成相对输出目录的路径；这样换工作目录打开输出仍能找到贴图。
+
+### 15.2 支持范围与限制
+
+- 支持：`UsdPreviewSurface` 的 baseColor/diffuseColor 常量 factor，以及其 `UsdUVTexture` 的 PNG/JPEG 贴图（st primvar、scale/bias、repeat/clamp/mirror、sRGB/raw）；`primvars:displayColor` 作为 fallback；无 UV/无贴图/缺文件的资产照常渲染平涂色。
+- 不支持：normal/roughness/metallic/opacity 贴图与 PBR 光照（仍用 6.6 的固定三点光）、`UsdTransform2d` UV 变换、faceVarying UV 多角共享点拆分（共享点取第一个角的值）、TGA/BMP/EXR、mipmap/anisotropic 采样、alpha 混合。
+- 材质 uniform 大小 208 仍在 uniform 限制内；每张贴图的 RGBA8 解码内存按 4 bytes/texel 计，2k² 一张约 16 MB，单模型多张 2k 贴图会明显占内存；同路径已去重。
+- `examples/HumanFemale.static.usdc` 引用的 `../textures/*.png` 不在仓库中（资产许可限制），本环境渲染时全部走 displayColor fallback，并在 renderer 诊断里报告缺失；放入对应 `textures/` 目录即可显示贴图。
+- 验证：`agent-usd` 的 `open_assets` 测试检查 Fox/CesiumMan/Quaternius/KayKit/Seed-san/Rocketbox 的贴图路径存在、UV 长度与材质参数；`units` 测试检查转换/合并后的贴图可达；Rocketbox 175 通道与 Seed-san 43 通道在重新导出后仍可导入与 bake；casting-sheet 与 `clip_video` 目视确认贴图方向与颜色。

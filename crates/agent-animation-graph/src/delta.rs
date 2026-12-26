@@ -1,4 +1,7 @@
-//! What a node changes: the keys it writes, and nothing else.
+//! What a node changes: the keys it writes, and nothing else. The delta is
+//! sparse over joints, components and channels; when a graph stacks it on a
+//! flow, each touched curve is sampled on the operation's time grid as a
+//! dense `Sampled` curve rather than merged key-by-key into sparse keys.
 
 use std::collections::BTreeMap;
 

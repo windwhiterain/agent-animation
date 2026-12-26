@@ -40,7 +40,7 @@
 use agent_animation::MainAxes;
 use agent_animation_graph::{
     AnchorConfig, GraphConfig, IkComponentConfig, IkConstraintConfig, IkLimitConfig,
-    IkParameterConfig, IkTargetConfig, NodeConfig, ResidualKind, Rig, Spans, Times, Track,
+    IkParameterConfig, IkTargetConfig, NodeConfig, ResidualKind, Rig, Times, Track,
     animated_skeleton, bake,
 };
 use agent_usd::{CharacterScene, Stage};
@@ -152,6 +152,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stage = Stage::open(&output)?;
     let mut scene = CharacterScene::import(&stage)?;
     let stack = config.build()?.compose()?;
+    let summary = stack.animation().curve_summary();
+    println!(
+        "curves after graph (step 1): {} sampled uniformly on the operation grid, {} still sparse authored",
+        summary.sampled, summary.authored
+    );
     let report = bake(&mut scene, &stage, skeleton, stack.rig(), stack.animation())?;
     stage.set_time_range(FIRST, LAST)?;
     scene.save(&stage)?;
@@ -262,7 +267,6 @@ fn graph(body: &Body, source: &str) -> GraphConfig {
         .iter()
         .map(|name| IkConstraintConfig::Bone {
             joint: name.clone(),
-            active: Spans::always(),
         })
         .collect();
 

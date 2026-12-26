@@ -121,6 +121,15 @@
       "required": ["graph"],
       "harness_control": false
     },
+    "graph": {
+      "type": "object",
+      "properties": {
+        "start": { "type": "number" },
+        "end": { "type": "number" },
+        "step": { "type": "number" }
+      },
+      "harness_control": false
+    },
     "run_graph": {
       "type": "object",
       "properties": {
@@ -158,6 +167,83 @@
           "oneOf": [
             { "type": "string" },
             { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "skeleton": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } },
+            {
+              "type": "object",
+              "properties": {
+                "lines": { "type": "boolean" },
+                "dots": { "type": "boolean" },
+                "color": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "number" } }
+                  ]
+                },
+                "width": { "type": "number" },
+                "radius": { "type": "number" },
+                "alpha": { "type": "number" },
+                "joints": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeletons": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeleton": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "curves": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } },
+            {
+              "type": "object",
+              "properties": {
+                "joints": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeleton": { "type": "string" },
+                "translation": { "type": "boolean" },
+                "rotation": { "type": "boolean" },
+                "twist": { "type": "boolean" },
+                "markers": { "type": "boolean" },
+                "width": { "type": "number" },
+                "alpha": { "type": "number" },
+                "skeletons": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "nodes": { "type": "boolean" },
+                "time_nodes": { "type": "boolean" },
+                "node_radius": { "type": "number" }
+              },
+              "additionalProperties": false
+            }
           ]
         }
       },
@@ -209,6 +295,153 @@
         },
         "force": { "type": "boolean" }
       },
+      "harness_control": false
+    },
+    "units": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "out": { "type": "string" },
+        "to": { "type": "string" },
+        "meters_per_unit": { "type": "number" }
+      },
+      "required": ["asset"],
+      "harness_control": false
+    },
+    "strip_animation": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "output": { "type": "string" }
+      },
+      "required": ["paths"],
+      "harness_control": false
+    },
+    "set_display_color": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "only": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        }
+      },
+      "harness_control": false
+    },
+    "render_still": {
+      "type": "object",
+      "properties": {
+        "asset": { "type": "string" },
+        "out": { "type": "string" },
+        "time": { "type": "number" },
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "yaw": { "type": "number" },
+        "pitch": { "type": "number" },
+        "no_camera": { "type": "boolean" },
+        "eye": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
+        },
+        "skeleton": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } },
+            {
+              "type": "object",
+              "properties": {
+                "lines": { "type": "boolean" },
+                "dots": { "type": "boolean" },
+                "color": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "number" } }
+                  ]
+                },
+                "width": { "type": "number" },
+                "radius": { "type": "number" },
+                "alpha": { "type": "number" },
+                "joints": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeletons": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeleton": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "curves": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } },
+            {
+              "type": "object",
+              "properties": {
+                "joints": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "skeleton": { "type": "string" },
+                "translation": { "type": "boolean" },
+                "rotation": { "type": "boolean" },
+                "twist": { "type": "boolean" },
+                "markers": { "type": "boolean" },
+                "width": { "type": "number" },
+                "alpha": { "type": "number" },
+                "skeletons": {
+                  "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" } }
+                  ]
+                },
+                "nodes": { "type": "boolean" },
+                "time_nodes": { "type": "boolean" },
+                "node_radius": { "type": "number" }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": ["asset", "out"],
       "harness_control": false
     }
   }

@@ -8,8 +8,7 @@
 //!     { "id": "hold", "type": "freeze", "input": "char", "at": 0 },
 //!     { "type": "ik_2bone", "id": "leg", "input": "hold", "root": "LLeg",
 //!       "middle": "LKnee", "end": "LFoot",
-//!       "target": { "controller": "foot.L" }, "pole": { "direction": [0, -1, 0] },
-//!       "weight": [[105, 0], [131, 1]] }
+//!       "target": { "controller": "foot.L" }, "pole": { "direction": [0, -1, 0] } }
 //!   ]
 //! }
 //! ```
@@ -33,7 +32,6 @@ use crate::nodes::{
     IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
 };
 use crate::rig::Rig;
-use crate::span::Spans;
 use crate::track::Track;
 
 /// A graph an agent can write.
@@ -59,9 +57,10 @@ pub struct Times {
 }
 
 impl Times {
-    /// The times to sample: the animation's own key times inside the span,
-    /// and the uniform grid where one is asked for. Without a span every key
-    /// time of the animation is sampled, and without a step that is all.
+    /// The times an operation samples: with `step`, strictly the uniform
+    /// grid `start + k * step` inside `start..end`, independent of how sparse
+    /// or non-uniform the input curves' own keys are. Without `step`, the
+    /// animation's key times inside the span (or all of them).
     pub fn resolve(&self, animation: &Animation) -> Result<Vec<f64>, GraphError> {
         let span = match (self.start, self.end) {
             (Some(start), Some(end)) => {
@@ -79,7 +78,6 @@ impl Times {
                 ));
             }
         };
-        let mut times = animation.key_times_in(span);
         if let Some(step) = self.step {
             if !(step.is_finite() && step > 0.0) {
                 return Err(GraphError::Config(
@@ -90,15 +88,12 @@ impl Times {
                 GraphError::Config("a step needs a span to step across".to_owned())
             })?;
             let count = ((end - start) / step).floor() as usize;
-            times.extend(
-                (0..=count)
-                    .map(|index| start + index as f64 * step)
-                    .filter(|time| *time <= end + TIME_EPSILON),
-            );
-            times.sort_by(f64::total_cmp);
-            times.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
+            return Ok((0..=count)
+                .map(|index| start + index as f64 * step)
+                .filter(|time| *time <= end + TIME_EPSILON)
+                .collect());
         }
-        Ok(times)
+        Ok(animation.key_times_in(span))
     }
 }
 
@@ -178,8 +173,6 @@ pub enum NodeConfig {
         input: String,
         joint: String,
         direction: Track<[f32; 3]>,
-        #[serde(default = "full")]
-        weight: Track<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<String>,
     },
@@ -193,10 +186,21 @@ pub enum NodeConfig {
         end: String,
         target: AnchorConfig,
         pole: PoleConfig,
-        #[serde(default = "full")]
-        weight: Track<f32>,
+        /// How far the middle joint is rolled about the bone leading to the
+        /// end, in radians. The end's own orientation is not the solve's: a
+        /// `pin` after this node authors it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        twist: Option<Track<f32>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<String>,
+    },
+    /// The editor: cut a stretch of each input clip, place the cuts on one
+    /// output clock and blend them, in the order written, into one clip. The
+    /// first input is what plays wherever no cut covers the time.
+    Mix {
+        id: String,
+        inputs: Vec<String>,
+        clips: Vec<MixClipConfig>,
     },
     /// Optimize configured animation parameters against weighted world targets,
     /// subject to constraints and limits.
@@ -320,31 +324,24 @@ pub enum IkComponentConfig {
 }
 
 /// A world position or orientation a joint is constrained to have. A
-/// constraint has no weight: the solve meets it or fails. `active` is the
-/// stretches of time it is in force in; without it, the whole clip.
+/// constraint has no weight: the solve meets it or fails, at every sampled
+/// time the node is given. A contact that holds only for part of a clip is a
+/// stretch cut out with a `mix`, solved on its own, and cut back in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum IkConstraintConfig {
     Position {
         joint: String,
         position: AnchorConfig,
-        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
-        active: Spans,
     },
     Orientation {
         joint: String,
         orientation: OrientationConfig,
-        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
-        active: Spans,
     },
     /// The joint's own offset from its parent, as the animation gives it: the
     /// bone it sits on. Declared last, so a constraint that names a position
     /// or an orientation is read as one.
-    Bone {
-        joint: String,
-        #[serde(default = "Spans::always", skip_serializing_if = "Spans::is_always")]
-        active: Spans,
-    },
+    Bone { joint: String },
 }
 
 /// A bound the solve keeps on a configured joint.
@@ -439,6 +436,72 @@ pub enum PoleConfig {
     Direction([f32; 3]),
     /// Toward a place in the world, from the limb's root.
     Toward(AnchorConfig),
+}
+
+/// One cut of one input clip, placed on a mix's clock.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MixClipConfig {
+    /// The input this cut takes from, one of the mix's `inputs`.
+    pub input: String,
+    /// The stretch of the clip cut out: its own time. The whole clip when left
+    /// out.
+    #[serde(rename = "from", default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    #[serde(rename = "to", default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
+    /// Where the cut sits on the output clock. The previous cut's end, and the
+    /// first sampled time for the first cut, when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
+    /// Output time per input time: 2 plays the cut at half speed, 0.5 at
+    /// double. One when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<f64>,
+    /// How long the cut takes on the output clock: an alternative to
+    /// `stretch`, which it sets to `duration / (to - from)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    /// The output-time window the cut eases in across, over what is under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<BlendConfig>,
+}
+
+/// A transition window, in output time: the stretch a cut's weight rises from
+/// 0 to 1 across.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BlendConfig {
+    /// `[start, end]` in output time, eased smooth.
+    Window([f64; 2]),
+    /// The same with the easing named.
+    Shape {
+        from: f64,
+        to: f64,
+        #[serde(default)]
+        ease: Ease,
+    },
+}
+
+/// How a blend window carries a cut from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ease {
+    /// Smoothstep: starts and ends at rest.
+    #[default]
+    Smooth,
+    /// A straight ramp.
+    Linear,
+}
+
+impl Ease {
+    /// The weight `u` of the way across the window, `u` in 0..1.
+    pub fn ease(self, u: f64) -> f64 {
+        let u = u.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => u,
+            Self::Smooth => u * u * (3.0 - 2.0 * u),
+        }
+    }
 }
 
 /// Which way a pinned joint faces.
@@ -593,6 +656,7 @@ impl NodeConfig {
         match self {
             Self::Import { id, .. }
             | Self::Merge { id, .. }
+            | Self::Mix { id, .. }
             | Self::Freeze { id, .. }
             | Self::Move { id, .. }
             | Self::Turn { id, .. }
@@ -605,11 +669,11 @@ impl NodeConfig {
         }
     }
 
-    /// The id of the node this step reads, or `None` for an `import` or
-    /// `merge` node (a merge's inputs are its `inputs` list).
+    /// The id of the node this step reads, or `None` for an `import`, `merge`
+    /// or `mix` node (whose inputs are its `inputs` list).
     pub fn input(&self) -> Option<&str> {
         match self {
-            Self::Import { .. } | Self::Merge { .. } => None,
+            Self::Import { .. } | Self::Merge { .. } | Self::Mix { .. } => None,
             Self::Freeze { input, .. }
             | Self::Move { input, .. }
             | Self::Turn { input, .. }
@@ -627,6 +691,7 @@ impl NodeConfig {
         match self {
             Self::Import { .. } => "import",
             Self::Merge { .. } => "merge",
+            Self::Mix { .. } => "mix",
             Self::Freeze { .. } => "freeze",
             Self::Move { .. } => "move",
             Self::Turn { .. } => "turn",
@@ -639,11 +704,12 @@ impl NodeConfig {
         }
     }
 
-    /// Build a step node for `rig`. `import` and `merge` change which flow a
-    /// step reads rather than writing a delta, so the graph runs them itself.
+    /// Build a step node for `rig`. `import`, `merge` and `mix` change which
+    /// flow a step reads rather than writing a delta, so the graph runs them
+    /// itself.
     pub fn build(&self, rig: &Rig) -> Result<Box<dyn Node>, GraphError> {
         Ok(match self {
-            Self::Import { .. } | Self::Merge { .. } => {
+            Self::Import { .. } | Self::Merge { .. } | Self::Mix { .. } => {
                 return Err(GraphError::Config(format!(
                     "{} node {} does not build against one rig",
                     self.kind(),
@@ -709,12 +775,10 @@ impl NodeConfig {
             Self::Aim {
                 joint: name,
                 direction: aim,
-                weight,
                 emit,
                 .. } => Box::new(Aim {
                 joint: joint(rig, name)?,
                 direction: aim.clone(),
-                weight: weight.clone(),
                 emit: emit.clone(),
             }),
             Self::Ik2Bone {
@@ -723,7 +787,7 @@ impl NodeConfig {
                 end,
                 target,
                 pole,
-                weight,
+                twist,
                 emit,
                 .. } => Box::new(Ik2Bone {
                 root: joint(rig, root)?,
@@ -731,7 +795,7 @@ impl NodeConfig {
                 end: joint(rig, end)?,
                 target: target.resolve(rig)?,
                 pole: pole.resolve(rig)?,
-                weight: weight.clone(),
+                twist: twist.clone(),
                 emit: emit.clone(),
             }),
             Self::IkGeneral {
@@ -826,27 +890,19 @@ impl IkConstraintConfig {
             Self::Position {
                 joint: name,
                 position,
-                active,
             } => IkConstraint::Position {
                 joint: joint(rig, name)?,
                 anchor: position.resolve(rig)?,
-                active: active.clone(),
             },
             Self::Orientation {
                 joint: name,
                 orientation,
-                active,
             } => IkConstraint::Orientation {
                 joint: joint(rig, name)?,
                 orientation: orientation.resolve(rig)?,
-                active: active.clone(),
             },
-            Self::Bone {
-                joint: name,
-                active,
-            } => IkConstraint::Bone {
+            Self::Bone { joint: name } => IkConstraint::Bone {
                 joint: joint(rig, name)?,
-                active: active.clone(),
             },
         })
     }

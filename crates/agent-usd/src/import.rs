@@ -12,10 +12,11 @@ use crate::math;
 use crate::weights::reduce_influences;
 use crate::{
     BlendShapeDef, CharacterScene, ClipDef, ClipJointMap, Interpolation, JointTrack, Keys,
-    MAX_INFLUENCES, MAX_JOINTS, MaterialHint, MeshDef, SkeletonDef, SkinDef, SkinningMethod,
+    MAX_INFLUENCES, MAX_JOINTS, MaterialHint, MaterialTexture, MeshDef, SkeletonDef, SkinDef,
+    SkinningMethod, TextureWrap,
 };
 
-pub(crate) fn import(stage: &Stage) -> Result<CharacterScene, ImportError> {
+pub(crate) fn import(stage: &Stage, source: &str) -> Result<CharacterScene, ImportError> {
     let paths = collect_paths(stage)?;
     let mut diagnostics = Vec::new();
     let skeletons = import_skeletons(stage, &paths, &mut diagnostics)?;
@@ -23,6 +24,7 @@ pub(crate) fn import(stage: &Stage) -> Result<CharacterScene, ImportError> {
     let clip_maps = bind_clips(&skeletons, &clips, &mut diagnostics);
     let meshes = import_meshes(
         stage,
+        source,
         &paths,
         &skeletons,
         &clips,
@@ -433,6 +435,7 @@ fn bind_clips(
 
 fn import_meshes(
     stage: &Stage,
+    source: &str,
     paths: &[sdf::Path],
     skeletons: &[SkeletonDef],
     clips: &[ClipDef],
@@ -459,8 +462,9 @@ fn import_meshes(
             diagnostics.push(Diagnostic::MeshNotSkinned { path: path_text });
             continue;
         }
-        let Some(mesh) = import_mesh(
+        meshes.extend(import_mesh(
             stage,
+            source,
             path,
             path_text,
             prim,
@@ -469,16 +473,25 @@ fn import_meshes(
             clips,
             clip_maps,
             diagnostics,
-        ) else {
-            continue;
-        };
-        meshes.push(mesh);
+        ));
     }
     Ok(meshes)
 }
 
+/// One material group of a mesh: the faces that share a `material:binding`.
+struct FaceGroup {
+    /// The `GeomSubset` name this group came from, if any (used to name a
+    /// split mesh).
+    name: Option<String>,
+    /// The material prim path, `None` when no material is bound.
+    material: Option<String>,
+    /// Indices into the mesh's `faceVertexCounts` array.
+    faces: Vec<usize>,
+}
+
 fn import_mesh(
     stage: &Stage,
+    source: &str,
     path: &sdf::Path,
     path_text: String,
     prim: Prim,
@@ -487,13 +500,13 @@ fn import_mesh(
     clips: &[ClipDef],
     clip_maps: &[Option<ClipJointMap>],
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<MeshDef> {
+) -> Vec<MeshDef> {
     let skip = |diagnostics: &mut Vec<Diagnostic>, reason: String| {
         diagnostics.push(Diagnostic::MeshSkipped {
             path: path_text.clone(),
             reason,
         });
-        None
+        Vec::new()
     };
 
     let counts = value(&prim, "faceVertexCounts")
@@ -506,16 +519,7 @@ fn import_mesh(
     if indices.is_empty() {
         return skip(diagnostics, "it has no triangles".into());
     }
-
-    let normals = match value(&prim, "normals").and_then(|value| points_of(&value)) {
-        Some(normals) if normals.len() == positions.len() => normals,
-        _ => {
-            diagnostics.push(Diagnostic::NormalsComputed {
-                path: path_text.clone(),
-            });
-            compute_normals(&positions, &indices)
-        }
-    };
+    let raw_normals = value(&prim, "normals").and_then(|value| points_of(&value));
 
     // Joint influences.
     let raw_indices = value(&prim, "primvars:skel:jointIndices")
@@ -617,7 +621,7 @@ fn import_mesh(
                     mesh: path_text.clone(),
                     joint,
                 });
-                return None;
+                return Vec::new();
             }
         }
     };
@@ -652,7 +656,7 @@ fn import_mesh(
             path: path_text.clone(),
             method: "dualQuaternion".into(),
         });
-        return None;
+        return Vec::new();
     }
 
     // Keep every influence the vertex format allows; drop only beyond that.
@@ -692,7 +696,7 @@ fn import_mesh(
                     mesh: path_text.clone(),
                     joint: format!("#{local} of {}", map.len()),
                 });
-                return None;
+                return Vec::new();
             };
             *index = *global;
         }
@@ -747,26 +751,637 @@ fn import_mesh(
             _ => None,
         });
 
-    Some(MeshDef {
-        path: path_text,
-        positions,
-        normals: Some(normals),
-        indices,
-        skin: SkinDef {
-            skeleton: skeleton_index,
-            geom_bind,
-            interpolation,
-            influences: limit,
-            joint_indices,
-            joint_weights,
-            method,
-            truncated,
-        },
-        material: display_color.map(|display_color| MaterialHint {
-            display_color: Some(display_color),
-        }),
-        blend_shapes,
+    // A mesh with `GeomSubset` children bound to more than one material becomes
+    // one render mesh per material group: each keeps only its own faces and
+    // points, and its own material and UV set.
+    let groups = mesh_face_groups(stage, path, &prim, counts.len());
+    let split = groups.len() > 1;
+    let mut face_offsets = Vec::with_capacity(counts.len());
+    let mut offset = 0usize;
+    for count in &counts {
+        let count = (*count).max(0) as usize;
+        let end = offset.saturating_add(count).min(face_indices.len());
+        face_offsets.push((offset.min(face_indices.len()), end));
+        offset = offset.saturating_add(count);
+    }
+    let stage_dir = std::path::Path::new(source)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let mut uv_cache: std::collections::BTreeMap<String, Option<Vec<[f32; 2]>>> =
+        std::collections::BTreeMap::new();
+    let mut meshes = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mesh_path = if split {
+            let name = group.name.as_deref().unwrap_or("default");
+            format!("{path_text}[{name}]")
+        } else {
+            path_text.clone()
+        };
+
+        // The old point indices this group uses, in ascending order, and the
+        // map from an old index to its new one.
+        let (new_points, point_map): (Vec<usize>, Option<Vec<i32>>) = if split {
+            let mut used = vec![false; positions.len()];
+            for &face in &group.faces {
+                let Some(&(start, end)) = face_offsets.get(face) else {
+                    continue;
+                };
+                for corner in &face_indices[start..end] {
+                    if let Ok(point) = usize::try_from(*corner)
+                        && point < positions.len()
+                    {
+                        used[point] = true;
+                    }
+                }
+            }
+            let mut points = Vec::new();
+            let mut map = vec![-1i32; positions.len()];
+            for (old, is_used) in used.into_iter().enumerate() {
+                if is_used {
+                    map[old] = points.len() as i32;
+                    points.push(old);
+                }
+            }
+            (points, Some(map))
+        } else {
+            ((0..positions.len()).collect(), None)
+        };
+        let new_positions: Vec<[f32; 3]> = new_points
+            .iter()
+            .map(|point| positions[*point])
+            .collect();
+        let new_indices = triangulate_group(&counts, &face_indices, &face_offsets, &group.faces, point_map.as_deref());
+        if new_indices.is_empty() {
+            continue;
+        }
+
+        let normals = match &raw_normals {
+            Some(normals) if normals.len() == positions.len() => new_points
+                .iter()
+                .map(|point| normals[*point])
+                .collect(),
+            _ => {
+                diagnostics.push(Diagnostic::NormalsComputed {
+                    path: mesh_path.clone(),
+                });
+                compute_normals(&new_positions, &new_indices)
+            }
+        };
+
+        let material =
+            material_hint_for(stage, &stage_dir, group.material.as_deref(), display_color);
+        let uv_primvar = material
+            .as_ref()
+            .and_then(|hint| hint.base_color_texture.as_ref())
+            .map(|texture| texture.uv_primvar.clone())
+            .unwrap_or_else(|| "st".to_owned());
+        let uvs = uv_cache
+            .entry(uv_primvar.clone())
+            .or_insert_with(|| {
+                read_uv_primvar(
+                    &prim,
+                    &uv_primvar,
+                    positions.len(),
+                    &counts,
+                    &face_offsets,
+                    &face_indices,
+                )
+            })
+            .as_ref()
+            .map(|all| {
+                new_points
+                    .iter()
+                    .map(|point| all.get(*point).copied().unwrap_or([0.0, 0.0]))
+                    .collect::<Vec<_>>()
+            });
+
+        let (new_joint_indices, new_joint_weights) = if interpolation == Interpolation::Constant {
+            let count = limit as usize;
+            (
+                joint_indices[..count.min(joint_indices.len())].to_vec(),
+                joint_weights[..count.min(joint_weights.len())].to_vec(),
+            )
+        } else {
+            let mut indices = Vec::with_capacity(new_points.len() * limit as usize);
+            let mut weights = Vec::with_capacity(new_points.len() * limit as usize);
+            for point in &new_points {
+                let start = *point * limit as usize;
+                let end = start + limit as usize;
+                indices.extend_from_slice(&joint_indices[start..end]);
+                weights.extend_from_slice(&joint_weights[start..end]);
+            }
+            (indices, weights)
+        };
+
+        let new_shapes = if let Some(map) = &point_map {
+            blend_shapes
+                .iter()
+                .filter_map(|shape| {
+                    let mut point_indices = Vec::new();
+                    let mut offsets = Vec::new();
+                    for (index, offset) in shape
+                        .point_indices
+                        .iter()
+                        .zip(shape.offsets.iter())
+                    {
+                        let old = *index as usize;
+                        if let Some(&new) = map.get(old)
+                            && new >= 0
+                        {
+                            point_indices.push(new as u32);
+                            offsets.push(*offset);
+                        }
+                    }
+                    if point_indices.is_empty() {
+                        None
+                    } else {
+                        Some(BlendShapeDef {
+                            channel: shape.channel.clone(),
+                            point_indices,
+                            offsets,
+                        })
+                    }
+                })
+                .collect()
+        } else {
+            blend_shapes.clone()
+        };
+
+        meshes.push(MeshDef {
+            path: mesh_path,
+            positions: new_positions,
+            normals: Some(normals),
+            uvs,
+            indices: new_indices,
+            skin: SkinDef {
+                skeleton: skeleton_index,
+                geom_bind,
+                interpolation,
+                influences: limit,
+                joint_indices: new_joint_indices,
+                joint_weights: new_joint_weights,
+                method,
+                truncated,
+            },
+            material,
+            blend_shapes: new_shapes,
+        });
+    }
+    meshes
+}
+
+// --- materials and materials' UVs -----------------------------------------
+
+/// Group a mesh's faces by the material bound to the `GeomSubset` covering
+/// them. Without subsets (or with every face under one material) this is one
+/// group holding every face and the mesh's inherited material binding.
+fn mesh_face_groups(
+    stage: &Stage,
+    path: &sdf::Path,
+    prim: &Prim,
+    face_count: usize,
+) -> Vec<FaceGroup> {
+    let mesh_material = inherited_material(stage, path);
+    let all_faces = || (0..face_count).collect::<Vec<usize>>();
+    let children = prim.children().unwrap_or_default();
+    let mut assignments: Vec<(Option<String>, Option<String>, Vec<usize>)> = Vec::new();
+    for child in &children {
+        let Ok(Some(kind)) = child.type_name() else {
+            continue;
+        };
+        if kind.as_str() != "GeomSubset" {
+            continue;
+        }
+        let element_type = value(child, "elementType")
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "face".to_owned());
+        if element_type != "face" {
+            continue;
+        }
+        let Some(indices) = value(child, "indices").and_then(|value| ints(&value)) else {
+            continue;
+        };
+        let material = inherited_material(stage, child.path()).or_else(|| mesh_material.clone());
+        let name = child
+            .path()
+            .name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "subset".to_owned());
+        let faces = indices
+            .into_iter()
+            .filter_map(|index| usize::try_from(index).ok())
+            .filter(|index| *index < face_count)
+            .collect::<Vec<_>>();
+        if !faces.is_empty() {
+            assignments.push((Some(name), material, faces));
+        }
+    }
+    if assignments.is_empty() {
+        return vec![FaceGroup {
+            name: None,
+            material: mesh_material,
+            faces: all_faces(),
+        }];
+    }
+
+    // First subset covering a face owns it; uncovered faces take the mesh's own
+    // inherited binding. One group per distinct material.
+    let mut owner: Vec<Option<Option<String>>> = vec![None; face_count];
+    let mut order: Vec<Option<String>> = Vec::new();
+    let mut names: Vec<Option<String>> = Vec::new();
+    for (name, material, faces) in &assignments {
+        if !order.iter().any(|seen| seen == material) {
+            order.push(material.clone());
+            names.push(name.clone());
+        }
+        for face in faces {
+            if owner[*face].is_none() {
+                owner[*face] = Some(material.clone());
+            }
+        }
+    }
+    if !order.iter().any(|seen| seen == &mesh_material) {
+        order.push(mesh_material.clone());
+        names.push(None);
+    }
+    let mut groups: Vec<FaceGroup> = order
+        .into_iter()
+        .zip(names)
+        .map(|(material, name)| FaceGroup {
+            name,
+            material,
+            faces: Vec::new(),
+        })
+        .collect();
+    for (face, slot) in owner.into_iter().enumerate() {
+        let material = slot.unwrap_or_else(|| mesh_material.clone());
+        if let Some(group) = groups.iter_mut().find(|group| group.material == material) {
+            group.faces.push(face);
+        }
+    }
+    groups.retain(|group| !group.faces.is_empty());
+    if groups.len() == 1 {
+        groups[0].name = None;
+    }
+    if groups.is_empty() {
+        vec![FaceGroup {
+            name: None,
+            material: mesh_material,
+            faces: all_faces(),
+        }]
+    } else {
+        groups
+    }
+}
+
+fn triangulate_group(
+    counts: &[i32],
+    face_indices: &[i32],
+    face_offsets: &[(usize, usize)],
+    faces: &[usize],
+    map: Option<&[i32]>,
+) -> Vec<u32> {
+    let remap = |index: i32| -> u32 {
+        match map {
+            Some(map) => map
+                .get(index.max(0) as usize)
+                .copied()
+                .filter(|mapped| *mapped >= 0)
+                .unwrap_or(0) as u32,
+            None => index as u32,
+        }
+    };
+    let mut triangles = Vec::new();
+    for &face in faces {
+        let Some(&(start, end)) = face_offsets.get(face) else {
+            continue;
+        };
+        let count = (*counts.get(face).unwrap_or(&0)).max(0) as usize;
+        let end = end.min(start.saturating_add(count)).min(face_indices.len());
+        if end.saturating_sub(start) < 3 {
+            continue;
+        }
+        let corners = &face_indices[start..end];
+        for corner in 1..corners.len() - 1 {
+            triangles.push(remap(corners[0]));
+            triangles.push(remap(corners[corner]));
+            triangles.push(remap(corners[corner + 1]));
+        }
+    }
+    triangles
+}
+
+/// The nearest `material:binding` (or preview binding) on `path` or an
+/// ancestor, as the material prim path string.
+fn inherited_material(stage: &Stage, path: &sdf::Path) -> Option<String> {
+    inherited_target(stage, path, "material:binding")
+        .or_else(|| inherited_target(stage, path, "material:binding:preview"))
+}
+
+fn material_hint_for(
+    stage: &Stage,
+    stage_dir: &std::path::Path,
+    material_path: Option<&str>,
+    display_color: Option<[f32; 3]>,
+) -> Option<MaterialHint> {
+    let mut hint = MaterialHint {
+        display_color,
+        ..MaterialHint::default()
+    };
+    if let Some(material_path) = material_path
+        && let Ok(path) = sdf::path(material_path)
+        && let Ok(material) = stage.prim(path)
+    {
+        if let Some(surface) = material
+            .children()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|child| shader_id(child).as_deref() == Some("UsdPreviewSurface"))
+        {
+            let mut color = surface.attribute("inputs:diffuseColor");
+            if color.get::<SdfValue>().ok().flatten().is_none()
+                && color.connections().map(|c| c.is_empty()).unwrap_or(true)
+            {
+                color = surface.attribute("inputs:baseColor");
+            }
+            let connection = color
+                .connections()
+                .ok()
+                .and_then(|connections| connections.into_iter().next());
+            if let Some(connection) = connection {
+                let target_path = connection
+                    .split_property()
+                    .map(|(prim, _)| prim)
+                    .unwrap_or_else(|| connection.clone());
+                if let Ok(target) = stage.prim(target_path) {
+                    if shader_id(&target).as_deref() == Some("UsdUVTexture") {
+                        hint.base_color_texture = read_texture(stage, stage_dir, &target);
+                    }
+                    // A UsdPrimvarReader_float3 reading `displayColor` is a
+                    // flat colour expressed as a material input: the mesh's
+                    // displayColor already carries it.
+                }
+            } else if let Some(value) = color.get::<SdfValue>().ok().flatten() {
+                hint.base_color_factor = color3(&value);
+            }
+        }
+    }
+    if hint.display_color.is_some()
+        || hint.base_color_factor.is_some()
+        || hint.base_color_texture.is_some()
+    {
+        Some(hint)
+    } else {
+        None
+    }
+}
+
+fn shader_id(prim: &Prim) -> Option<String> {
+    value(prim, "info:id").and_then(|value| match value {
+        SdfValue::Token(token) => Some(token.as_str().to_owned()),
+        SdfValue::String(text) => Some(text),
+        _ => None,
     })
+}
+
+fn read_texture(
+    stage: &Stage,
+    stage_dir: &std::path::Path,
+    prim: &Prim,
+) -> Option<MaterialTexture> {
+    let file = value(prim, "inputs:file").and_then(|value| match value {
+        SdfValue::AssetPath(asset) => Some(
+            asset
+                .resolved_path()
+                .unwrap_or_else(|| asset.asset_path())
+                .to_owned(),
+        ),
+        SdfValue::String(text) => Some(text),
+        SdfValue::Token(token) => Some(token.as_str().to_owned()),
+        _ => None,
+    })?;
+    if file.is_empty() {
+        return None;
+    }
+    let resolved = if std::path::Path::new(&file).is_absolute() {
+        std::path::PathBuf::from(&file)
+    } else {
+        stage_dir.join(&file)
+    };
+    let mut texture = MaterialTexture {
+        file,
+        path: resolved.to_string_lossy().into_owned(),
+        ..MaterialTexture::default()
+    };
+
+    if let Some(connection) = prim
+        .attribute("inputs:st")
+        .connections()
+        .ok()
+        .and_then(|connections| connections.into_iter().next())
+    {
+        let reader_path = connection
+            .split_property()
+            .map(|(prim, _)| prim)
+            .unwrap_or_else(|| connection.clone());
+        if let Ok(reader) = stage.prim(reader_path) {
+            if let Some(name) = value(&reader, "inputs:varname").and_then(|value| match value {
+                SdfValue::Token(token) => Some(token.as_str().to_owned()),
+                SdfValue::String(text) => Some(text),
+                _ => None,
+            }) {
+                if !name.is_empty() {
+                    texture.uv_primvar = name;
+                }
+            }
+        }
+    }
+    if let Some(scale) = value(prim, "inputs:scale").as_ref().and_then(color4) {
+        texture.scale = scale;
+    }
+    if let Some(bias) = value(prim, "inputs:bias").as_ref().and_then(color4) {
+        texture.bias = bias;
+    }
+    texture.wrap_s = value(prim, "inputs:wrapS")
+        .and_then(|value| wrap_mode(&value))
+        .unwrap_or(TextureWrap::Repeat);
+    texture.wrap_t = value(prim, "inputs:wrapT")
+        .and_then(|value| wrap_mode(&value))
+        .unwrap_or(TextureWrap::Repeat);
+    let color_space = value(prim, "inputs:sourceColorSpace")
+        .or_else(|| value(prim, "inputs:colorSpace"))
+        .and_then(|value| match value {
+            SdfValue::Token(token) => Some(token.as_str().to_ascii_lowercase()),
+            SdfValue::String(text) => Some(text.to_ascii_lowercase()),
+            _ => None,
+        });
+    texture.srgb = !matches!(
+        color_space.as_deref(),
+        Some("raw") | Some("linear") | Some("lin") | Some("data")
+    );
+    Some(texture)
+}
+
+fn wrap_mode(value: &SdfValue) -> Option<TextureWrap> {
+    let text = match value {
+        SdfValue::Token(token) => token.as_str().to_ascii_lowercase(),
+        SdfValue::String(text) => text.to_ascii_lowercase(),
+        _ => return None,
+    };
+    Some(match text.as_str() {
+        "clamp" | "black" | "border" => TextureWrap::Clamp,
+        "mirror" => TextureWrap::Mirror,
+        _ => TextureWrap::Repeat,
+    })
+}
+
+fn color3(value: &SdfValue) -> Option<[f32; 3]> {
+    match value {
+        SdfValue::Vec3f(color) => Some([color.x, color.y, color.z]),
+        SdfValue::Vec3d(color) => Some([color.x as f32, color.y as f32, color.z as f32]),
+        SdfValue::Vec4f(color) => Some([color.x, color.y, color.z]),
+        SdfValue::Vec4d(color) => Some([color.x as f32, color.y as f32, color.z as f32]),
+        SdfValue::Float(value) => Some([*value; 3]),
+        SdfValue::Double(value) => Some([*value as f32; 3]),
+        _ => None,
+    }
+}
+
+fn color4(value: &SdfValue) -> Option<[f32; 4]> {
+    match value {
+        SdfValue::Vec4f(color) => Some([color.x, color.y, color.z, color.w]),
+        SdfValue::Vec4d(color) => Some([
+            color.x as f32,
+            color.y as f32,
+            color.z as f32,
+            color.w as f32,
+        ]),
+        SdfValue::Vec3f(color) => Some([color.x, color.y, color.z, 1.0]),
+        SdfValue::Vec3d(color) => Some([color.x as f32, color.y as f32, color.z as f32, 1.0]),
+        SdfValue::Float(value) => Some([*value; 4]),
+        SdfValue::Double(value) => Some([*value as f32; 4]),
+        _ => None,
+    }
+}
+
+/// Read one UV primvar as per-point texture coordinates.
+///
+/// `faceVarying` coordinates are authored per face corner: a point shared by
+/// corners with different coordinates keeps the first corner's, since the
+/// renderer's vertex has one UV.
+fn read_uv_primvar(
+    prim: &Prim,
+    name: &str,
+    points: usize,
+    counts: &[i32],
+    face_offsets: &[(usize, usize)],
+    face_indices: &[i32],
+) -> Option<Vec<[f32; 2]>> {
+    let attribute_name = format!("primvars:{name}");
+    let attribute = prim.attribute(&attribute_name);
+    let values = value_default_or_first_sample(prim, &attribute_name).and_then(|value| match value {
+        SdfValue::Vec2fVec(values) => Some(
+            values
+                .into_iter()
+                .map(|value| [value.x, value.y])
+                .collect::<Vec<_>>(),
+        ),
+        SdfValue::Vec2dVec(values) => Some(
+            values
+                .into_iter()
+                .map(|value| [value.x as f32, value.y as f32])
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    })?;
+    if values.is_empty() || points == 0 {
+        return None;
+    }
+    let indices =
+        value_default_or_first_sample(prim, &format!("primvars:{name}:indices"))
+            .and_then(|value| ints(&value));
+    let interpolation = attribute
+        .get_metadata::<openusd::tf::Token>("interpolation")
+        .ok()
+        .flatten()
+        .map(|token| token.as_str().to_ascii_lowercase());
+    let lookup = |index: usize| -> Option<[f32; 2]> {
+        let value_index = match &indices {
+            Some(indices) => *indices.get(index)? as usize,
+            None => index,
+        };
+        values.get(value_index).copied()
+    };
+    let mut per_point = vec![None::<[f32; 2]>; points];
+    match interpolation.as_deref() {
+        Some("constant") => {
+            let value = lookup(0)?;
+            return Some(vec![value; points]);
+        }
+        Some("uniform") => {
+            for (face, &(start, end)) in face_offsets.iter().enumerate().take(counts.len()) {
+                let value = lookup(face);
+                for corner in &face_indices[start.min(end)..end] {
+                    if let Ok(point) = usize::try_from(*corner)
+                        && point < points
+                        && per_point[point].is_none()
+                    {
+                        per_point[point] = value;
+                    }
+                }
+            }
+        }
+        Some("faceVarying") => {
+            let corner_sized = indices
+                .as_ref()
+                .map(|indices| indices.len() == face_indices.len())
+                .unwrap_or(values.len() == face_indices.len());
+            if corner_sized {
+                for (corner, corner_index) in face_indices.iter().enumerate() {
+                    if let Ok(point) = usize::try_from(*corner_index)
+                        && point < points
+                        && per_point[point].is_none()
+                    {
+                        per_point[point] = lookup(corner);
+                    }
+                }
+            } else {
+                for (point, slot) in per_point.iter_mut().enumerate() {
+                    *slot = lookup(point);
+                }
+            }
+        }
+        _ => {
+            let vertex_sized = indices
+                .as_ref()
+                .map(|indices| indices.len() == points)
+                .unwrap_or(values.len() >= points);
+            if vertex_sized {
+                for (point, slot) in per_point.iter_mut().enumerate() {
+                    *slot = lookup(point);
+                }
+            } else {
+                for (corner, corner_index) in face_indices.iter().enumerate() {
+                    if let Ok(point) = usize::try_from(*corner_index)
+                        && point < points
+                        && per_point[point].is_none()
+                    {
+                        per_point[point] = lookup(corner);
+                    }
+                }
+            }
+        }
+    }
+    if per_point.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(
+        per_point
+            .into_iter()
+            .map(|value| value.unwrap_or([0.0, 0.0]))
+            .collect(),
+    )
 }
 
 /// Read a mesh's blend shape targets: one [`BlendShapeDef`] per entry of
@@ -991,6 +1606,22 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
 
 fn value(prim: &Prim, name: &str) -> Option<SdfValue> {
     prim.attribute(name).get::<SdfValue>().ok().flatten()
+}
+
+/// A value authored either as a default or only at time samples: Blender's
+/// USD exporter writes a mesh's indexed-UV array as a time sample even when
+/// the geometry is static.
+fn value_default_or_first_sample(prim: &Prim, name: &str) -> Option<SdfValue> {
+    let attribute = prim.attribute(name);
+    if let Ok(Some(value)) = attribute.get::<SdfValue>() {
+        return Some(value);
+    }
+    let times = attribute.time_sample_times().ok()?;
+    let first = *times.first()?;
+    attribute
+        .get_at::<SdfValue>(Some(TimeCode::new(first)))
+        .ok()
+        .flatten()
 }
 
 fn points_of(value: &SdfValue) -> Option<Vec<[f32; 3]>> {

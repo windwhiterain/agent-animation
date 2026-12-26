@@ -2,42 +2,43 @@
   "schema": 1,
   "workspace": ".",
   "models": [
-    { "id": "current-system", "display_name": "Current system" },
-    { "id": "step-5", "display_name": "StepFun Step 5", "model": "stepfun-plan/step-5", "thinking": "high" },
-    { "id": "MiniMax-M4", "display_name": "MiniMax M4 (minimax-cn-plan/MiniMax-M4, session: corruption)", "model": "minimax-cn-plan/MiniMax-M4", "thinking": "high" },
-    { "id": "deepseek-v4.1-flash", "display_name": "DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash)", "model": "opencode-go/deepseek-v4.1-flash", "thinking": "high" },
-    { "id": "legacy-import", "display_name": "Legacy .dev imports (archival, not a benchmark score)" }
+    {
+      "id": "current-system",
+      "display_name": "Current system"
+    },
+    {
+      "id": "step-5",
+      "display_name": "StepFun Step 5",
+      "model": "stepfun-plan/step-5",
+      "thinking": "high"
+    },
+    {
+      "id": "MiniMax-M4",
+      "display_name": "MiniMax M4 (minimax-cn-plan/MiniMax-M4, session: corruption)",
+      "model": "minimax-cn-plan/MiniMax-M4",
+      "thinking": "high"
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "display_name": "DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash)",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "thinking": "high"
+    },
+    {
+      "id": "deepseek-flash",
+      "display_name": "DeepSeek Flash (deepseek-official/deepseek-flash)",
+      "model": "deepseek-official/deepseek-flash",
+      "thinking": "high"
+    },    {
+      "id": "legacy-import",
+      "display_name": "Legacy .dev imports (archival, not a benchmark score)"
+    }
   ],
   "topics": [
     {
-      "id": "squat-pick",
-      "title": "Squat and pick",
-      "prompt": "Squat down, reach to the ground, close the hand as if picking something up, then stand back up while keeping both feet planted.",
-      "asset": "examples/HumanFemale.walk.usdc"
-    },
-    {
-      "id": "backflip",
-      "title": "Backflip landing",
-      "prompt": "Perform a backflip and land in a controlled three-point squat, then stand back up.",
-      "asset": "examples/HumanFemale.walk.usdc"
-    },
-    {
-      "id": "face-hello",
-      "title": "Face: blink, smile, speak",
-      "prompt": "Shot close on the face: look at the camera, blink, smile, and mouth a short phrase. Key the face's channels (the sidecar's ARKit aliases or the asset's blend shape channels); the body stays still.",
-      "asset": "examples/HumanFemale.walk.usdc",
-      "render": {
-        "command": [
-          "{clip_video}", "{asset}", "--out", "{video}",
-          "--width", "720", "--height", "720",
-          "--eye", "0.6,-50,117", "--target", "0.6,0,115.5"
-        ]
-      }
-    },
-    {
       "id": "bro-storyboard",
-      "title": "Bro storyboard: meet, high-five, pull, shoulder",
-      "prompt": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+      "title": "Bro storyboard",
+      "prompt": "Recreate the attached storyboard image as one continuous character animation clip, following the image. The storyboard shows two characters, 甲 (A) and 乙 (B); use a different character asset for each. Shoot it through an animated camera bone — the camera moves with the action, not a fixed frame — and solve the contact poses (the grabbed wrist, the hand on the shoulder, feet planted) with ik_general nodes.",
       "storyboard": "storyboards/bro.png"
     }
   ],
@@ -51,23 +52,19 @@
     "workspace": "remote://whiting_main//home/whting/animation-benchmark-src/agent-animation",
     "session_prefix": "agent-animation/benchmark/matrix",
     "executor": "docker",
-    "timeout_seconds": 3600,
+    "timeout_seconds": 7200,
     "authoring_isolation": {
       "enabled": true,
       "root": "/home/whting/animation-benchmark-isolated",
       "wrapper_root": "/home/whting/bench-runners",
-      "runner_payload": "/home/whting/.gongga/payload/55fd5abc83e5a289",
+      "runner_payload": "/home/whting/.gongga/payload/7",
+      "original_runner": "/home/whting/.gongga/payload/7/gongga-runner runner",
+      "uv_root": "/home/whting/animation-benchmark-uv",
+      "network": "bridge",
       "image": "animation-benchmark:2026-12-22",
       "identity": "C:/Users/17124/.ssh/id_ed25519",
       "host": "whting@192.168.1.3",
-      "remove": [
-        "crates/agent-animation-graph/examples",
-        "DESIGN.md",
-        "README.md",
-        "docs/animation-graph.md",
-        "docs/agent-editing.md",
-        "docs/facial-animation.md"
-      ]
+      "remove": []
     }
   }
 }

@@ -160,6 +160,36 @@ class Benchmark:
             raise BenchmarkError(f"input asset does not exist: {asset}")
         return asset
 
+    def default_source(self, model: str, topic: str) -> tuple[dict, str]:
+        """The recipe and README a fresh source slot starts from."""
+        model, topic = self.pair(model, topic)
+        recipe = {
+            "schema": SCHEMA,
+            "description": f"Build {model}'s answer to {topic} from graph.json.",
+            "command": [
+                "{python}",
+                "{animation_cli}",
+                json.dumps(
+                    {
+                        "name": "run_graph",
+                        "args": {
+                            "graph": "{source}/graph.json",
+                            "out": "{work}/animation.usdc",
+                        },
+                    }
+                ),
+            ],
+        }
+        readme = (
+            f"# {model} / {topic}\n\n"
+            f"Task: {self.topics[topic]['prompt']}\n\n"
+            "Put the model-authored source here, including `graph.json` for the default recipe.\n"
+            "The library's Python client is under `python/` (`import agent_animation`).\n"
+            "Edit `build.json` when the answer uses another program. The output must be\n"
+            "`{work}/animation.usdc`. Do not hand-edit generated videos or result manifests.\n"
+        )
+        return recipe, readme
+
     def create(self, model: str, topic: str, force: bool = False) -> Path:
         model, topic = self.pair(model, topic)
         slot = self.slot(model, topic)
@@ -167,26 +197,12 @@ class Benchmark:
         if source.exists() and not force:
             raise BenchmarkError(f"source already exists: {source}; use --force to replace it")
         self.asset(topic)
-        recipe = {
-            "schema": SCHEMA,
-            "description": f"Build {model}'s answer to {topic} from graph.json.",
-            "command": [
-                "{tool}", "run",
-                "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc",
-            ],
-        }
+        recipe, readme = self.default_source(model, topic)
         if source.exists():
             shutil.rmtree(source)
         source.mkdir(parents=True)
         write_json(source / "build.json", recipe)
-        (source / "README.md").write_text(
-            f"# {model} / {topic}\n\n"
-            f"Task: {self.topics[topic]['prompt']}\n\n"
-            "Put the model-authored source here, including `graph.json` for the default recipe.\n"
-            "Edit `build.json` when the answer uses another program. The output must be\n"
-            "`{work}/animation.usdc`. Do not hand-edit generated videos or result manifests.\n",
-            encoding="utf-8",
-        )
+        (source / "README.md").write_text(readme, encoding="utf-8")
         return source
 
     def adopt(self, model: str, topic: str, source: Path, video: Path) -> Path:
@@ -221,16 +237,22 @@ class Benchmark:
         render.update(self.models[model].get("render", {}))
         command = render.get("command")
         if command is None:
-            command = [
-                "{clip_video}", "{asset}", "--out", "{video}",
-                "--width", str(render.get("width", 960)),
-                "--height", str(render.get("height", 720)),
-                "--yaw", str(render.get("yaw", 0.65)),
-                "--pitch", str(render.get("pitch", 0.25)),
-            ]
+            arguments = {
+                "asset": "{asset}",
+                "out": "{video}",
+                "width": render.get("width", 960),
+                "height": render.get("height", 720),
+                "yaw": render.get("yaw", 0.65),
+                "pitch": render.get("pitch", 0.25),
+            }
             for option in ("fps", "step", "start", "end"):
                 if option in render:
-                    command.extend([f"--{option}", str(render[option])])
+                    arguments[option] = render[option]
+            command = [
+                "{python}",
+                "{animation_cli}",
+                json.dumps({"name": "render_clip", "args": arguments}),
+            ]
         if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
             raise BenchmarkError("render command must be a non-empty list of strings")
         return command
@@ -238,13 +260,49 @@ class Benchmark:
     def expand(self, command: list[str], values: dict[str, Path | str]) -> list[str]:
         if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
             raise BenchmarkError("build command must be a non-empty list of strings")
+
+        def substitute(text: str) -> str:
+            for key, value in values.items():
+                text = text.replace("{" + key + "}", str(value))
+            unknown = re.search(r"\{[A-Za-z_][A-Za-z0-9_]*\}", text)
+            if unknown:
+                raise BenchmarkError(
+                    f"unknown placeholder {unknown.group(0)} in command argument: {text}"
+                )
+            return text
+
+        def substitute_value(value):
+            if isinstance(value, str):
+                return substitute(value)
+            if isinstance(value, dict):
+                return {key: substitute_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [substitute_value(item) for item in value]
+            return value
+
         expanded = []
         for argument in command:
-            for key, value in values.items():
-                argument = argument.replace("{" + key + "}", str(value))
-            if "{" in argument or "}" in argument:
-                raise BenchmarkError(f"unknown placeholder in command argument: {argument}")
-            expanded.append(argument)
+            # A command payload for the Python IPC shim is JSON; expand
+            # placeholders inside it structurally and re-encode, so paths with
+            # backslashes or quotes stay valid JSON.
+            payload = None
+            if argument.lstrip().startswith("{"):
+                try:
+                    candidate = json.loads(argument)
+                except ValueError:
+                    candidate = None
+                if isinstance(candidate, dict) and isinstance(candidate.get("name"), str):
+                    payload = candidate
+            if payload is not None:
+                expanded.append(
+                    json.dumps(
+                        substitute_value(payload),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                )
+            else:
+                expanded.append(substitute(argument))
         return expanded
 
     def run(self, model: str, topic: str, use_submitted_video: bool = False) -> Path:
@@ -278,9 +336,8 @@ class Benchmark:
             "work": work, "video": staged_video,
             "model": model, "topic": topic, "run": run_id,
         }
-        suffix = ".exe" if os.name == "nt" else ""
-        values["tool"] = self.workspace / "target" / "release" / f"agent-animation-tool{suffix}"
-        values["clip_video"] = self.workspace / "target" / "release" / "examples" / f"clip_video{suffix}"
+        values["python"] = sys.executable
+        values["animation_cli"] = self.workspace / "python" / "agent_animation_cli.py"
         if asset is not None:
             values["asset"] = asset
         image_id = None
@@ -295,8 +352,8 @@ class Benchmark:
                 "root": Path("/workspace/agent-animation"),
                 "source": Path("/run/source"), "work": Path("/run/work"),
                 "video": Path(f"/run/video/{LATEST_VIDEO}"),
-                "tool": Path("/opt/target/release/agent-animation-tool"),
-                "clip_video": Path("/opt/target/release/examples/clip_video"),
+                "python": Path("/usr/bin/python3"),
+                "animation_cli": Path("/workspace/agent-animation/python/agent_animation_cli.py"),
             })
             if asset is not None:
                 values["asset"] = Path("/input/asset.usdc")
@@ -394,9 +451,15 @@ class Benchmark:
             path = workspace.parent / sibling
             if path.is_dir():
                 result.extend(["--mount", f"type=bind,source={path},target=/workspace/{sibling},readonly"])
+        # The daemon binary is a shared host artifact, mounted read-only, not
+        # baked into the runtime image; rebuilding it does not rebuild the image.
+        tools = Path(executor.get("tools_dir") or (workspace / "target" / "release"))
         result.extend([
-            "--env", "CARGO_NET_OFFLINE=true", "--env", "CARGO_HOME=/run/cargo",
-            "--env", f"CARGO_TARGET_DIR={executor.get('target_dir', '/run/target')}",
+            "--mount",
+            f"type=bind,source={tools / 'agent-animation-daemon'},"
+            "target=/opt/animation-tools/agent-animation-daemon,readonly",
+            "--env", "AGENT_ANIMATION_DAEMON=/opt/animation-tools/agent-animation-daemon",
+            "--env", "PYTHONPATH=/workspace/agent-animation/python",
             executor["image"], "/usr/local/bin/benchmark-run", *command,
         ])
         return result
@@ -712,7 +775,41 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(command[command.index("--workdir") + 1], "/workspace/agent-animation")
         self.assertTrue(any("target=/run/source,readonly" in arg for arg in command))
         self.assertTrue(any("target=/input/asset.usdc,readonly" in arg for arg in command))
+        # Only the daemon binary is shared with the container, not the whole
+        # build directory it sits in.
+        self.assertTrue(
+            any("target=/opt/animation-tools/agent-animation-daemon,readonly" in arg for arg in command)
+        )
+        self.assertFalse(any("target=/opt/animation-tools,readonly" in arg for arg in command))
         self.assertEqual(command[-3:], ["/usr/local/bin/benchmark-run", "cargo", "build"])
+
+    def test_authoring_prepare_seeds_a_source_slot(self):
+        import isolated_authoring
+
+        config_file = self.benchmark.directory / "config.json"
+        config = load_json(config_file)
+        config["harness"] = {
+            "workspace": "remote://peer//tmp/base",
+            "authoring_isolation": {"enabled": True, "runner_payload": "/tmp/payload"},
+        }
+        write_json(config_file, config)
+        benchmark = Benchmark(self.root)
+        captured = {}
+        original = isolated_authoring._ssh
+        isolated_authoring._ssh = (
+            lambda machine, script, timeout=180: captured.setdefault("script", script)
+        )
+        self.addCleanup(setattr, isolated_authoring, "_ssh", original)
+        state = isolated_authoring.prepare(benchmark, "model-a", "walk", "run-1")
+        script = captured["script"]
+        # A slot with no source of its own, or only a recipe from the removed
+        # command-line tool, starts from the default recipe instead of failing.
+        self.assertIn('base64 -d > "$source/build.json"', script)
+        self.assertIn('base64 -d > "$source/README.md"', script)
+        self.assertIn("agent-animation-tool", script)
+        # The runner is copied into its own directory, not into a glued path.
+        self.assertIn("\nmkdir -p " + state["runner_bin"] + "\ncp ", script)
+        self.assertEqual(state["source"], state["root"] + "/source")
 
     def test_names_and_placeholders_are_validated(self):
         with self.assertRaises(BenchmarkError):

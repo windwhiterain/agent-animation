@@ -56,8 +56,8 @@ A source bundle contains a `build.json`:
   "schema": 1,
   "description": "What this answer builds.",
   "command": [
-    "{tool}", "run",
-    "--graph", "{source}/graph.json", "--out", "{work}/animation.usdc"
+    "{python}", "{animation_cli}",
+    "{\"name\":\"run_graph\",\"args\":{\"graph\":\"{source}/graph.json\",\"out\":\"{work}/animation.usdc\"}}"
   ],
   "env": {}
 }
@@ -67,7 +67,8 @@ The command runs with the repository root as its working directory and must
 write a non-empty USD file to `{work}/animation.usdc`. Asset paths inside a
 graph's `import` node are therefore repository-relative (for example
 `assets/khronos/CesiumMan/CesiumMan.usdc` or `examples/HumanFemale.walk.usdc`).
-The framework then renders that file with `clip_video` into `{video}`. Commands
+The framework then renders that file through the animation daemon's
+`render_clip` command into `{video}`. Commands
 are argument lists, not shell strings. With `run --use-submitted-video`, the
 video delivered by the authoring session at the topic's `video/animation.mp4` is
 published as `{video}` while the harness render is kept as
@@ -84,8 +85,8 @@ Available placeholders are:
 | `{work}` | private build directory for this run |
 | `{video}` | staged `video/animation.mp4` |
 | `{asset}` | the topic's configured input asset, if any |
-| `{tool}` | prebuilt `agent-animation-tool` (`/opt/target/release/agent-animation-tool` in Docker) |
-| `{clip_video}` | prebuilt `clip_video` (`/opt/target/release/examples/clip_video` in Docker) |
+| `{python}` | Python interpreter (`sys.executable` on host, `/usr/bin/python3` in Docker) |
+| `{animation_cli}` | thin JSON command shim (`python/agent_animation_cli.py`) that talks to the animation daemon |
 | `{model}`, `{topic}`, `{run}` | registry ids and UTC run id |
 
 A topic may omit `asset` (then `{asset}` is absent from build commands and no
@@ -94,18 +95,20 @@ choose its cast from `assets/`. A topic with `storyboard` (a path under
 `benchmark/storyboards/`) gets the image attached to the model prompt with
 `@multimodal(...)`.
 
-The default render command is the prebuilt `clip_video` example (`{clip_video}`).
-Override `render` in `config.json`, a topic, or a model with a `command` argument
-list using the same placeholders. More specific settings override less specific
-ones. A custom render command must write a non-empty file to `{video}`.
+The default render command invokes the same Python IPC shim with a
+`render_clip` command. Override `render` in `config.json`, a topic, or a model
+with a `command` argument list using the same placeholders. More specific
+settings override less specific ones. A custom render command must write a
+non-empty file to `{video}`.
 
-The authoring container exposes the prebuilt binaries at
-`/opt/target/release/agent-animation-tool` and
-`/opt/target/release/examples/clip_video`; candidates invoke them directly and
-do not compile Rust. The Rust sources are fixed and not part of an answer; a
-source bundle contains graph data (`graph.json`) or another self-contained
-recipe that drives those binaries. The framework does not copy arbitrary files
-from outside the bundle at run time.
+The authoring container mounts the host-built daemon binary read-only at
+`/opt/animation-tools/agent-animation-daemon` (found through
+`AGENT_ANIMATION_DAEMON`) and the repository at `/workspace`, so the Python
+client at `python/agent_animation.py` (on `PYTHONPATH` as `agent_animation`)
+starts the daemon on demand. Candidates do not compile Rust. The Rust sources
+are fixed and not part of an answer; a source bundle contains graph data
+(`graph.json`) or another self-contained Python/graph recipe. The framework does
+not copy arbitrary files from outside the bundle at run time.
 
 ## Importing existing work
 
@@ -135,14 +138,23 @@ satisfy the source contract.
 
 ## Docker isolation on Linux
 
-The fixed image is `benchmark/images/Dockerfile`. Build it from the directory
-that contains all four source checkouts (`agent-animation`, `agent-editor`,
-`agent-renderer`, and `Rusd`):
+The runtime image is `benchmark/images/Dockerfile`. Its build context is the
+`benchmark/images` directory and it carries only the immutable OS/runtime
+(Python, ffmpeg, Vulkan/Mesa libraries) — no repository, assets, Rust toolchain
+or daemon binary. Build it in seconds:
 
 ```bash
-docker build -f agent-animation/benchmark/images/Dockerfile \
-  -t animation-benchmark:2026-12-22 .
+docker build -f benchmark/images/Dockerfile \
+  -t animation-benchmark:2026-12-22 benchmark/images
 ```
+
+The daemon binary is built separately on the host by
+`python3 scripts/build_daemon.py`, which uses the cached builder image
+`benchmark/images/Dockerfile.builder` and writes
+`target/release/agent-animation-daemon`; runtime containers mount that directory
+read-only at `/opt/animation-tools`. The repository, assets and sibling crates
+are likewise read-only bind mounts, so there is one copy on the host and source
+changes never rebuild the runtime image.
 
 The image uses Ubuntu and Vulkan, not CUDA: `agent-animation` renders through
 `wgpu`, while the NVIDIA Container Toolkit only exposes the host driver and GPU.
@@ -245,14 +257,35 @@ fresh authoring container for each model/topic pair. A host-side wrapper makes
 the container's `gongga-runner` the session's remote runner, so `exec`, `read`,
 `write`, and `edit` all execute inside that container. The container receives a
 sanitized read-only checkout, its sibling crates (`agent-editor`,
-`agent-renderer`, `Rusd`) read-only, a per-container writable copy of the image's
-prewarmed Cargo cache, and only its own `source/` and `video/` directories
-writable, so `cargo run --release` and `clip_video` work offline in the authoring
-session. Reference
+`agent-renderer`, `Rusd`) read-only, the host daemon binary mounted read-only at
+`/opt/animation-tools`, and only its own `source/` and `video/` directories
+writable, so the prebuilt `agent-animation-daemon` and the Python client work
+in the authoring session without any outside download. Reference
 examples, benchmark history, `.dev`, git history, and the benchmark control
 scripts are removed. After authoring, the runner extracts only that source
 directory, rejects exact reference-code copies, and builds it in a separate
 offline container.
+
+`harness.authoring_isolation.network` is the authoring box's network — `none` when
+omitted, `bridge` in this repo's config so a candidate may look things up while it
+authors; the harness's own build and render container stays `--network none`.
+
+The session's own gongga state is writable at `/home/ubuntu/.gongga`, so the harness's skill
+tooling works in the authoring session too: a skill call syncs the skill packages into
+`~/.gongga/skill-set/<session key>` and installs their Python projects with `uv`, and the
+`ptc` skill starts its kernel from that environment (the session keeps `harness_control` for
+it — `ptc.run_code` refuses without it). The build is kept offline whatever the box's network
+is, so `uv` and its package cache come from the host: `harness.authoring_isolation.uv_root`
+(`/home/whting/animation-benchmark-uv`) holds `bin/uv`, copied into the session's `.gongga`,
+and `cache/`, mounted at `/home/ubuntu/uv-cache` under `UV_OFFLINE=1`. Re-warm `cache/`
+(same `UV_CACHE_DIR`) whenever a skill's `pyproject.toml` or `uv.lock` changes: stage the
+skill set — the runtime's `gongga` and `ptc`, `file`, and the checkout's `.agents/skills` —
+and build one environment on the host with network:
+
+```text
+uv run --no-project python <ship>/skills/ptc/gongga_ptc_env.py \
+  --project <ship>/skills/ptc --skills <staged skill set>
+```
 
 ## Tests
 

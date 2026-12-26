@@ -8,8 +8,9 @@ the editor would have to offer for an agent to do it by asking instead of solvin
 
 Since then (2026-12-10) the ad-hoc path has been replaced: the clip is written by
 `crates/agent-animation-graph/examples/squat_pick.rs` as a graph, and
-`crates/agent-animation-tool` is the entry point an agent uses to read a rig, measure a clip and run
-a graph. `docs/animation-graph.md` records that shape; the proposals below are marked with what
+`crates/agent-animation-daemon` with the Python client `python/agent_animation.py` is the entry
+point an agent uses to read a rig, measure a clip and run a graph (the old `clip_video` example was
+replaced by the daemon's `render_clip` / `render_still` commands). `docs/animation-graph.md` records that shape; the proposals below are marked with what
 became of them.
 
 ## What worked
@@ -64,11 +65,11 @@ became of them.
 1. **Describe.** A command that prints the rig as text or JSON: joints and parents, rest and
    current world positions, bone lengths, stick axes, the clip's key times and playback range,
    the stage's rate. Small, and it removes the scratch dump every agent starts with.
-   *Done: `agent-animation-tool describe`; the scratch dump it replaced has been removed.*
+   *Done: `describe`; the scratch dump it replaced has been removed.*
 2. **Measure.** A handful of numbers over a time range: foot slip against a planted position,
    reach shortfall against a target, joint height above the ground, the distance between two
    joints. The example's report is a first draft.
-   *Done: `agent-animation-tool measure`.*
+   *Done: `measure`.*
 3. **Video.** Done at the tool layer: `VideoWriter` plus `clip_video`, nothing linked into the
    renderer. A contact sheet is one `ffmpeg` call away from it.
 4. **Constraints in `agent-animation`.** Two-bone IK with a pole, a planted foot or hand, a

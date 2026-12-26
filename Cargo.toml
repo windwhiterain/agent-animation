@@ -1,11 +1,12 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/zune-core", "vendor/zune-jpeg"]
 members = [
     "crates/agent-animation",
+    "crates/agent-animation-daemon",
     "crates/agent-animation-graph",
     "crates/agent-animation-host",
     "crates/agent-animation-render",
-    "crates/agent-animation-tool",
     "crates/agent-usd",
 ]
 

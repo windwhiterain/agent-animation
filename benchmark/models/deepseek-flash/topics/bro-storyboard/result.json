@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "run_id": "20261226T100300.252207Z",
+  "model": "deepseek-flash",
+  "topic": "bro-storyboard",
+  "status": "complete",
+  "created_at": "2026-12-26T10:03:16.020598+00:00",
+  "task": "Recreate the attached storyboard image as one continuous character animation clip, following the image. The storyboard shows two characters, 甲 (A) and 乙 (B); use a different character asset for each. Shoot it through an animated camera bone — the camera moves with the action, not a fixed frame — and solve the contact poses (the grabbed wrist, the hand on the shoulder, feet planted) with ik_general nodes.",
+  "source": {
+    "path": "source",
+    "sha256": {
+      "README.md": "697b4a354bed8433aef1754aa18ad61333dbf48174994b3d9bfe445462e83edd",
+      "authoring.py": "02ae254fd37cd8717f66de047177880897c0c1267ea10c1ec40dc802feb755b6",
+      "build.json": "1de2f2274b0bbdcfe7165da481f0d1af1b4d545cf3a61316c2c54c6b885cb13c",
+      "build.py": "c0656256c6771566377dd907c23a91286cf8cb6933c40f135a66c88f8ca5ccd3",
+      "graph.json": "76d1e668cb6fd77750add38b0215e009a50b8566515e1ff6406c17b9ba269a06"
+    }
+  },
+  "video": {
+    "path": "video/animation.mp4",
+    "bytes": 812441,
+    "sha256": "6b161971de70f6eb9f0fc2868b86a94d7e81a50756d85ae0cd4c678274b7b51b"
+  },
+  "started_at": "2026-12-26T10:03:00.272849+00:00",
+  "finished_at": "2026-12-26T10:03:16.022478+00:00",
+  "build_command": [
+    "/usr/bin/python3",
+    "/run/source/build.py",
+    "--source",
+    "/run/source",
+    "--work",
+    "/run/work",
+    "--video",
+    "/run/video/animation.mp4",
+    "--root",
+    "/workspace/agent-animation"
+  ],
+  "render_command": [
+    "/usr/bin/python3",
+    "/workspace/agent-animation/python/agent_animation_cli.py",
+    "{\"name\":\"render_clip\",\"args\":{\"asset\":\"/run/work/animation.usdc\",\"out\":\"/run/video/rendered.mp4\",\"width\":960,\"height\":720,\"yaw\":0.65,\"pitch\":0.25}}"
+  ],
+  "submitted_video": true,
+  "rendered_video": {
+    "path": "video/rendered.mp4",
+    "bytes": 812441,
+    "sha256": "6b161971de70f6eb9f0fc2868b86a94d7e81a50756d85ae0cd4c678274b7b51b"
+  },
+  "executor": {
+    "type": "docker",
+    "image": "animation-benchmark:2026-12-22",
+    "gpus": "all",
+    "network": "none",
+    "memory": "16g",
+    "cpus": 8
+  },
+  "image_id": "sha256:33434942a94ea6709c29a088ddb25a809ee23abab93fcb68dc1b0526e7626383"
+}

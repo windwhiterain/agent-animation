@@ -3,18 +3,23 @@
 //! An `import` node brings a scene in from an asset (or an in-memory override
 //! passed to [`Graph::compose_with`]) and a `merge` node joins two flows into
 //! one skeleton and animation. Every other node names its `input` flow, reads
-//! that flow's rig, animation and controllers, and answers a sparse delta —
-//! the keys it changes, and nothing else — together with the controllers it
-//! hands on. The graph runs in topological order, applying each layer's delta
-//! to its flow. The [`Stack`] a graph composes holds the layers and the final
+//! that flow's rig, animation and controllers, and answers a delta that is
+//! sparse over joints and components — together with the controllers it hands
+//! on. The graph runs in topological order, stacking each layer's delta onto
+//! its flow. The [`Stack`] a graph composes holds the layers and the final
 //! flow.
 //!
-//! The animation at a node's boundary is a whole clip: every joint's three
-//! components keyed on their own times and joined by `agent_usd::spline`. A
-//! node that needs a pose evaluates one; a node that writes keys writes them at
-//! the times the graph samples. A node reads the clip as the layers before it
-//! left it, and again with every placement they made left out, so a joint a
-//! node asked to be somewhere is not read as a longer bone.
+//! Each animation curve (a joint's translation, rotation or scale, or a blend
+//! shape channel's weight) maps `time -> parameter -> value`: its own
+//! [`TimeCurve`] into its own value keys joined by `agent_usd::spline`. An
+//! authored curve is sparse, non-uniform and editable; a component a step node
+//! writes is instead materialised as a dense uniform [`CurveOrigin::Sampled`]
+//! curve on the operation's sample grid, while untouched curves keep their
+//! authored keys and time curves. Sampling times come from the graph's `Times`
+//! configuration — strictly uniform when `step` is set, never the union of
+//! input key times. A node reads the clip as the layers before it left it, and
+//! again with every placement they made left out, so a joint a node asked to be
+//! somewhere is not read as a longer bone.
 //!
 //! Controllers are `agent-editor`'s. A named handle is one joint's controllers
 //! after a node's edit — R3 for where it is, SO3 for which way it faces — keyed
@@ -34,24 +39,24 @@ mod describe;
 mod graph;
 mod merge;
 mod measure;
-mod node;
+mod mix;mod node;
 mod nodes;
 mod numeric;
 mod part;
 mod residual;
 mod rig;
 mod solve;
-mod span;
 mod track;
 
+pub use agent_animation::{TimeCurve, TimeKey};
 pub use anchor::{Anchor, Axis, Pole};
-pub use animation::{Animation, Pose};
+pub use animation::{Animation, CurveComponent, CurveOrigin, CurveSummary, Pose};
 pub use bake::{BakeReport, bake};
 pub use config::{
-    AnchorConfig, AxisConfig, GraphConfig, IkComponentConfig, IkConstraintConfig, IkLimitConfig,
-    IkParameterConfig, IkTargetConfig, NodeConfig, OrientationConfig, PoleConfig, Times,
-};
-pub use controllers::{Controllers, world_basis, world_position};
+    AnchorConfig, AxisConfig, BlendConfig, Ease, GraphConfig, IkComponentConfig,
+    IkConstraintConfig, IkLimitConfig, IkParameterConfig, IkTargetConfig, MixClipConfig,
+    NodeConfig, OrientationConfig, PoleConfig, Times,
+};pub use controllers::{Controllers, world_basis, world_position};
 pub use delta::{Delta, JointDelta};
 pub use describe::{
     BlendShapeDescription, ChannelDescription, ClipDescription, Description, JointDescription,
@@ -68,5 +73,4 @@ pub use nodes::{
 pub use residual::{Residual, ResidualKind};
 pub use rig::{Rig, animated_skeleton};
 pub use solve::{SwingTwist, quat, swing_twist};
-pub use span::Spans;
 pub use track::{Curve, Track};

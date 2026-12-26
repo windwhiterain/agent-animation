@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "description": "Build deepseek-flash's answer to bro-storyboard: seed the camera bone, bake graph.json to {work}/animation.usdc, render it to the video.",
+  "command": [
+    "{python}",
+    "{source}/build.py",
+    "--source",
+    "{source}",
+    "--work",
+    "{work}",
+    "--video",
+    "{video}",
+    "--root",
+    "{root}"
+  ]
+}

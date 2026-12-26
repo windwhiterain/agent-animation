@@ -56,6 +56,19 @@ def connect_gongga(gongga):
     return gongga.connect()
 
 
+def notify_session(session: str | None, text: str) -> None:
+    """Send a completion/failure message to the calling gongga session."""
+    if not session:
+        return
+    try:
+        gongga = gongga_client()
+        server = connect_gongga(gongga)
+        server.send_message(session=session, message=text).raise_for_status()
+        server.close()
+    except Exception as error:
+        print(f"notification failed: {error}", file=sys.stderr, flush=True)
+
+
 def sync_slot(benchmark: Benchmark, model: str, topic: str, workspace: str) -> None:
     machine, path = remote_parts(workspace)
     if not machine:
@@ -123,8 +136,8 @@ def render_hint(benchmark: Benchmark, model: str, topic: str, video_path: str) -
     for key, value in {
         "{workspace}": "/workspace",
         "{root}": "/workspace",
-        "{tool}": "/opt/target/release/agent-animation-tool",
-        "{clip_video}": "/opt/target/release/examples/clip_video",
+        "{python}": "python3",
+        "{animation_cli}": "python/agent_animation_cli.py",
         "{asset}": "<baked.usdc>",
         "{video}": video_path,
         "{model}": model,
@@ -139,7 +152,7 @@ def render_prompt(template: str, benchmark: Benchmark, model: str, topic: str,
                   session_cwd: str | None = None) -> str:
     source = Path("benchmark") / "models" / model / "topics" / topic / "source"
     video_path = f"benchmark/models/{model}/topics/{topic}/video/animation.mp4"
-    asset = benchmark.topics[topic].get("asset") or "none — choose freely from assets/"
+    asset = benchmark.topics[topic].get("asset") or "choose from the library's character assets"
     values = {
         "model": model,
         "topic": topic,
@@ -209,7 +222,8 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
                 server.update_remotes().raise_for_status()
             workspace = isolation["session_cwd"]
             config["workspace"]["cwd"] = workspace
-            config["harness_control"] = False
+            # harness_control stays on: the PTC skill refuses run_code without
+            # it, and the candidate authoring a graph in Python is the point.
             result["authoring_container"] = isolation
         prompt = render_prompt(template, benchmark, model, topic, workspace)
         server.new_session(id=session, config=config).raise_for_status()
@@ -271,22 +285,21 @@ def run_pair(gongga, benchmark: Benchmark, template: str, model: str, topic: str
         result["error"] = str(error)
     finally:
         result["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
-        if not keep_session:
+        # Candidate sessions are never deleted here: a timeout interrupts the
+        # turn but keeps the session and its trajectory for inspection.
+        if remote_added:
             try:
-                server.del_session(path=session)
+                isolated_authoring.remove_remote(isolation, server)
+                server.update_remotes().raise_for_status()
             except Exception:
-                try:
-                    server.close()
-                    server = connect_gongga(gongga)
-                    server.del_session(path=session)
-                except Exception:
-                    result["session_cleanup_error"] = True
-            if remote_added:
-                try:
-                    isolated_authoring.remove_remote(isolation, server)
-                    server.update_remotes().raise_for_status()
-                except Exception:
-                    pass
+                pass
+        if isolation and result.get("status") != "complete":
+            try:
+                result["partial_source"] = isolated_authoring.preserve_source(
+                    isolation, f"{run_id}-{model}-{topic}-partial"
+                )
+            except Exception as error:
+                result["preserve_error"] = str(error)
         try:
             isolated_authoring.cleanup(isolation)
         except Exception as error:
@@ -307,7 +320,12 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=int, help="seconds allowed for each model authoring session")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--keep-sessions", action="store_true")
+    parser.add_argument("--notify-session", default=os.environ.get("GONGGA_SESSION"),
+                        help="gongga session to notify when the matrix finishes")
     args = parser.parse_args(argv)
+    if not args.dry_run and not args.notify_session:
+        parser.error("--notify-session is required (GONGGA_SESSION is not set)")
+    run_id: str | None = None
     try:
         benchmark = Benchmark(args.root, args.config)
         pairs = plan(benchmark, args.model, args.topic)
@@ -337,11 +355,19 @@ def main(argv=None) -> int:
         report = benchmark.directory / "runs" / f"matrix-{run_id}.json"
         write_json(report, {"run_id": run_id, "results": results})
         print(f"Matrix report: {report}")
+        summary = ", ".join(
+            f"{item['model']}/{item['topic']}: {item['status']}"
+            + (f" ({item['error']})" if item.get("error") else "")
+            for item in results
+        )
+        notify_session(args.notify_session,
+                       f"Animation benchmark matrix {run_id} finished: {summary}\nReport: {report}")
         return 0 if all(result["status"] == "complete" for result in results) else 1
     except (BenchmarkError, OSError, KeyError, ImportError) as error:
         print(f"error: {error}", file=sys.stderr)
+        notify_session(args.notify_session,
+                       f"Animation benchmark matrix {run_id or 'unknown'} failed: {error}")
         return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

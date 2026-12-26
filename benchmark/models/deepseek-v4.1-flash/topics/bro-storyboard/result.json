@@ -1,71 +1,43 @@
 {
   "schema": 1,
-  "run_id": "20261225T140730.541987Z",
+  "run_id": "20261226T084357.802341Z",
   "model": "deepseek-v4.1-flash",
   "topic": "bro-storyboard",
   "status": "complete",
-  "created_at": "2026-12-25T14:09:06.806200+00:00",
-  "task": "Recreate the four-panel storyboard (the attached image) as one continuous character animation clip. Two distinct characters, 甲 (A) and 乙 (B), play these beats in order: (1) 甲乙相见，互相招手 — A and B meet and wave to each other; (2) 甲乙击掌，擦肩而过 — they high-five and brush past each other shoulder to shoulder; (3) 乙趁势把甲拽住 — B takes the chance and grabs/pulls A back by the arm; (4) 乙将手搭在甲的肩上 — B puts a hand on A's shoulder. No default character is configured: choose two distinct character assets yourself from the character assets under assets/ (see assets/CASTING.md and assets/casting-sheet.png; examples/HumanFemale.walk.usdc is also available), import and merge both in one graph, and reference whichever assets you use. Both characters must be visible in the rendered clip. Keep the four beats clearly readable in the default fixed camera.",
+  "created_at": "2026-12-26T08:44:05.729723+00:00",
+  "task": "Recreate the attached storyboard image as one continuous character animation clip, following the image. The storyboard shows two characters, 甲 (A) and 乙 (B); use a different character asset for each.",
   "source": {
     "path": "source",
     "sha256": {
-      "README.md": "b8bdf07c0a6076d20688262e4d1525c65639a436ada004b1d2b588fb93dec622",
-      "build.json": "0ccb0d8309a0faa129c7325826fea5ca66eb10f4e7988205a1b032688a13de1d",
-      "graph.json": "0cbcf7f7bd5b99b2fee798870d700308d8eb315ca5776df57d3e7e8578fe3818"
+      "README.md": "aa92357f937451828546b663269ba0d4b83bc73f7915b75176c5cde5fc8fba76",
+      "build.json": "e6d54c009609efc0cebbcd342bcb1b774a7f38b3b60f21849288431f06116f6e",
+      "foot_fix.json": "1594e2138f7c4dac5141300264ca298239d363451d5071d9fa078c3a16716741",
+      "graph.json": "5e4c623c849726466febc20b1834c0221d46588a23bc4b505c6d601958d50fc8",
+      "make_graph.py": "09ba961838677a54d069e9bf7a17e097dacbd62105968639f28980111989c0fb"
     }
   },
   "video": {
     "path": "video/animation.mp4",
-    "bytes": 395962,
-    "sha256": "09cd0d49d6ad86619b0dec9017cc4f929cb1c6631523b03c68a686e08f65e87b"
+    "bytes": 366548,
+    "sha256": "14130909e0c5c3f6798b69ad88e04c9c3c0e41d64fd363031f11c0f2ca67194d"
   },
-  "started_at": "2026-12-25T14:07:30.567782+00:00",
-  "finished_at": "2026-12-25T14:09:06.807126+00:00",
+  "started_at": "2026-12-26T08:43:57.817359+00:00",
+  "finished_at": "2026-12-26T08:44:05.735108+00:00",
   "build_command": [
-    "cargo",
-    "run",
-    "--release",
-    "--quiet",
-    "--manifest-path",
-    "/workspace/agent-animation/Cargo.toml",
-    "-p",
-    "agent-animation-tool",
-    "--",
-    "run",
-    "--graph",
-    "/run/source/graph.json",
-    "--out",
-    "/run/work/animation.usdc"
+    "/usr/bin/python3",
+    "/workspace/agent-animation/python/agent_animation_cli.py",
+    "{\"name\":\"run_graph\",\"args\":{\"graph\":\"/run/source/graph.json\",\"out\":\"/run/work/animation.usdc\"}}"
   ],
   "render_command": [
-    "cargo",
-    "run",
-    "--release",
-    "--quiet",
-    "--manifest-path",
-    "/workspace/agent-animation/Cargo.toml",
-    "-p",
-    "agent-animation-host",
-    "--example",
-    "clip_video",
-    "--",
-    "/run/work/animation.usdc",
-    "--out",
-    "/run/video/rendered.mp4",
-    "--width",
-    "960",
-    "--height",
-    "720",
-    "--yaw",
-    "0.65",
-    "--pitch",
-    "0.25"
+    "/usr/bin/python3",
+    "/workspace/agent-animation/python/agent_animation_cli.py",
+    "{\"name\":\"render_clip\",\"args\":{\"asset\":\"/run/work/animation.usdc\",\"out\":\"/run/video/rendered.mp4\",\"width\":960,\"height\":720,\"yaw\":0.65,\"pitch\":0.25}}"
   ],
   "submitted_video": true,
   "rendered_video": {
     "path": "video/rendered.mp4",
-    "bytes": 395962,
-    "sha256": "09cd0d49d6ad86619b0dec9017cc4f929cb1c6631523b03c68a686e08f65e87b"
+    "bytes": 366548,
+    "sha256": "14130909e0c5c3f6798b69ad88e04c9c3c0e41d64fd363031f11c0f2ca67194d"
   },
   "executor": {
     "type": "docker",
@@ -75,5 +47,5 @@
     "memory": "16g",
     "cpus": 8
   },
-  "image_id": "sha256:a0c363b81dd79c1e11f9db48033dfc05ec17338f059802c6eb3a5823dc88d25a"
+  "image_id": "sha256:33434942a94ea6709c29a088ddb25a809ee23abab93fcb68dc1b0526e7626383"
 }

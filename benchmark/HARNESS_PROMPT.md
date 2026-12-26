@@ -1,13 +1,14 @@
-# Benchmark model prompt
+# Animation request
 
-You are one candidate in an animation benchmark. Produce source code for the
-assigned topic; the harness, not you, will build and render the video.
+You are working in an animation library repository: its source, docs, character
+assets, Python client and daemon are in this workspace. A user has asked for an
+animation.
 
-## Assignment
+## Request
 
-- Model: `{model}`
-- Topic: `{topic}`
-- Task: {task}
+{task}
+
+- Character asset: {asset}
 
 ## Where to write
 
@@ -30,9 +31,14 @@ directory, so asset paths in the graph are repository-relative, for example:
 { "id": "char", "type": "import", "asset": "assets/<your-chosen-character>.usdc" }
 ```
 
+An `import` asset path is also resolved relative to the directory holding
+`graph.json` when the path as written does not exist, so a copy you write beside
+`graph.json` (in `{source}`) can be imported by its bare file name:
+`{ "id": "b", "type": "import", "asset": "rocketbox_m.usdc" }`.
+
 ## Deliverable
 
-Deliver both the source files in:
+Deliver the source files in:
 
 ```text
 {source}
@@ -44,65 +50,76 @@ and the final rendered video at:
 {video_path}
 ```
 
-Build the baked USD with `agent-animation-tool run --graph ... --out <baked.usdc>`
-and render the delivered video with `clip_video` using the topic's render
-command:
+The library's Python client lives in `python/agent_animation.py` (add `python/`
+to `PYTHONPATH`). It talks to the `agent-animation-daemon` over local IPC and
+starts the daemon automatically when needed:
+
+```python
+import agent_animation
+
+client = agent_animation.connect()
+client.run_graph(graph="benchmark/.../graph.json", out=".../animation.usdc")
+client.render_clip(asset=".../animation.usdc", out=".../animation.mp4")
+```
+
+A graph is JSON, and `python/agent_animation_graph.py` builds that same document in Python if you
+would rather not write it by hand: `Graph` has one method per node kind and returns each node's id,
+and it goes straight into `run_graph` (`client.run_graph(graph=graph, out=...)`, or
+`graph.run(out=...)`).
+
+From a shell, `python3 python/agent_animation_cli.py '{"name":"describe","args":{"asset":"..."}}'`
+sends one JSON command to the same daemon. The topic's render command is:
 
 ```text
 {render}
 ```
 
+Both `run_graph` and `render_still` / `render_clip` run through the daemon, which
+keeps the last opened asset and GPU state warm between calls. The animation
+skill (`.agents/skills/animation/SKILL.md`) is a thin wrapper around the same
+Python client if you prefer its named helpers — its functions can be called as a
+skill, and in a `ptc` cell `import animation` works (as does `animation.graph(...)`,
+which returns the graph builder above).
+
 You may render preview frames or contact sheets to `/tmp` and inspect them with
-the multimodal skill (below). Keep the final video at `{video_path}`; do not put
-the video inside `{source}`.
+the multimodal skill (below). `render_still` and `render_clip` take two overlay
+arguments, both selecting joints the same way (`True`, a joint name or list of
+names, or a dict with `joints` and `skeleton` / `skeletons`): `skeleton` draws
+those bones' topology over the frame (plus `lines`, `dots`, `color`, `width`,
+`radius`, `alpha`), and `curves` draws their trajectory curves with their key
+and time nodes (plus `translation`, `rotation`, `twist`, `markers`, `nodes`,
+`time_nodes`, `width`, `node_radius`, `alpha`).
+`skeleton=["LFoot", "RFoot"]` is the quickest way to see where a joint actually
+is. Keep the final video at `{video_path}`; do not put the video inside
+`{source}`.
 
-## Rules
+## Notes
 
-1. Do not modify anything outside `{source}`. In particular, do not edit the
-   animation crates, docs, assets, other models, other topics, Cargo.lock, or
-   generated videos.
-2. Read `SPEC.md`, the crate APIs and use `agent-animation-tool describe` and
-   `measure` to understand the rig. Reference answer programs and benchmark
-   history are not present in the authoring container.
-3. The build command must write a non-empty USD to `{work}/animation.usdc`.
-   Available placeholders are `{workspace}`, `{root}`, `{source}`, `{work}`,
-   `{video}`, `{asset}`, `{model}`, `{topic}`, and `{run}`.
-4. Use the asset(s) the task asks for. The topic's configured input asset is:
-   `{asset}`. When it says none (or the task asks for a cast), choose from the
-   assets under `assets/` (see `assets/CASTING.md` and `assets/casting-sheet.png`);
-   any existing asset under `assets/` may be imported by its repository-relative
-   path.
-5. Do not run Docker or the benchmark runner. You may and should run the build
-   tool and `clip_video` yourself to produce the delivered video at
-   `{video_path}`; temporary previews can be written to `/tmp`.
-6. The harness rebuilds `{source}` in an isolated container and renders a
-   canonical comparison video; the motion must therefore come from the source
-   you deliver, not from a copied video.
-7. Keep the answer self-contained in `{source}`. The harness snapshots that
-   directory before building. Write a working answer into `{source}` as soon as
-   you have one and refine it there; aim to finish within roughly half the
-   session budget rather than spending it all on verification.
-8. Finish with a short summary of the files you wrote and any known limitations.
+- Write answer files only under `{source}`; the rest of the repository is read-only.
+- Read `SPEC.md`, the docs and the crate APIs; the Python client's commands
+  (`describe`, `measure`, `jumps`, `layers`, `paths`, `run_graph`, `units`,
+  `camera_add`, `camera_info`, `render_still`, `render_clip`) are the library's
+  authoring surface.
+- The build command must write a non-empty USD to `{work}/animation.usdc`.
+  Available placeholders are `{workspace}`, `{root}`, `{source}`, `{work}`,
+  `{video}`, `{asset}`, `{model}`, `{topic}`, `{python}`, `{animation_cli}`,
+  and `{run}`.
+- The daemon binary is prebuilt and mounted read-only; do not rebuild the
+  library with cargo (the Rust source is not part of your answer).
+- Do not run Docker. You may and should run the Python client and renderer
+  yourself to produce the delivered video at `{video_path}`; temporary previews
+  can be written to `/tmp`.
+- Keep the answer self-contained in `{source}`. Finish with a short summary of
+  the files you wrote and any known limitations.
 
-## Validation available to you
+## Tools available to you
 
-The authoring container has prebuilt binaries built from the fixed repository
-source:
-
-```text
-/opt/target/release/agent-animation-tool
-/opt/target/release/examples/clip_video
-```
-
-Run them directly; do not run `cargo` (the Rust source is fixed and is not part
-of your answer):
-
-```text
-/opt/target/release/agent-animation-tool describe <asset>
-/opt/target/release/agent-animation-tool measure <asset> ...
-/opt/target/release/agent-animation-tool run --graph <graph.json> --out <copy.usdc>
-/opt/target/release/examples/clip_video <baked.usdc> --out /tmp/preview.mp4 --width 480 --height 360
-```
+The authoring container has Python 3 and a read-only mount of the prebuilt
+daemon binary at `/opt/animation-tools/agent-animation-daemon` (the client finds
+it through `AGENT_ANIMATION_DAEMON`; outside the container it also looks in
+`CARGO_TARGET_DIR` and `<repo>/target/release`). The daemon's rendezvous file
+defaults to `<tempdir>/agent-animation-daemon.json` (override with
+`AGENT_ANIMATION_RENDEZVOUS`).
 
 You may build a temporary USD inside your source directory for inspection, but
 remove temporary outputs before finishing. The final source must contain only
@@ -116,3 +133,11 @@ directly. To attach or inspect another image, video or audio file, use the
 multimodal skill:
 
 @skill(multimodal)
+
+## Online resources
+
+The authoring container has network access. When an answer depends on something
+you cannot check inside the checkout — a character asset, a library release, a
+reference — look it up with the web-search skill:
+
+@skill(web-search) (remote://local/C:\Users\17124\.agents\skills/web-search/SKILL.md)

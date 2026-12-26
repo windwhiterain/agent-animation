@@ -1057,3 +1057,46 @@ def SkelRoot "Character" (
     }
 }
 "#;
+
+#[test]
+fn human_female_static_reads_its_preview_surface_materials() {
+    let path = example("HumanFemale.static.usdc");
+    if !path.is_file() {
+        return;
+    }
+    let stage = Stage::open(&path).expect("open static");
+    let scene = CharacterScene::import(&stage).expect("import static");
+    let textured = scene
+        .meshes
+        .iter()
+        .filter(|mesh| {
+            mesh.material
+                .as_ref()
+                .and_then(|hint| hint.base_color_texture.as_ref())
+                .is_some()
+        })
+        .count();
+    let factors = scene
+        .meshes
+        .iter()
+        .filter(|mesh| {
+            mesh.material
+                .as_ref()
+                .and_then(|hint| hint.base_color_factor)
+                .is_some()
+        })
+        .count();
+    assert!(textured > 10, "expected textured meshes, got {textured}");
+    assert!(factors > 0, "flat UsdPreviewSurface colours carry factors");
+    for mesh in &scene.meshes {
+        if let Some(texture) = mesh
+            .material
+            .as_ref()
+            .and_then(|hint| hint.base_color_texture.as_ref())
+        {
+            assert!(texture.file.ends_with(".png"), "{}", texture.file);
+            assert!(texture.path.ends_with(".png"), "{}", texture.path);
+            assert!(mesh.uvs.is_some(), "{} has UVs", mesh.path);
+        }
+    }
+}

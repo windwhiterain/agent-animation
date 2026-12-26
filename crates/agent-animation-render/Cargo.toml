@@ -8,10 +8,13 @@ description = "Agent-renderer GPU linear-blend skinning pipeline"
 
 [dependencies]
 agent-animation.workspace = true
+agent-editor.workspace = true
 agent-renderer-core.workspace = true
 agent-usd.workspace = true
 glam.workspace = true
+png = "0.17"
 thiserror.workspace = true
+zune-jpeg = { path = "../../vendor/zune-jpeg" }
 
 [dev-dependencies]
 agent-renderer.workspace = true

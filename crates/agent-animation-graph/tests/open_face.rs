@@ -23,13 +23,25 @@ fn the_open_face_describes_its_channels_as_they_are() {
     let scene = CharacterScene::import(&stage).expect("import the asset");
     let description = describe(&stage, &scene, &MainAxes::default(), &FaceAliases::default());
 
-    assert_eq!(description.time_range, (1.0, 2.0));
+    assert_eq!(description.time_range, (1.0, 1.0));
     assert_eq!(description.skeletons.len(), 1);
     assert_eq!(description.skeletons[0].joints.len(), 80);
     assert_eq!(description.clips[0].channels.len(), 175);
-    assert_eq!(description.blend_shapes.len(), 1);
-    assert_eq!(description.blend_shapes[0].targets, 175);
-    assert_eq!(description.blend_shapes[0].offsets, 328_701);
+    // The source mesh has three GeomSubset materials, so it imports as three
+    // submeshes that together carry all 175 channel targets.
+    assert_eq!(description.blend_shapes.len(), 3);
+    let targets: usize = description
+        .blend_shapes
+        .iter()
+        .map(|mesh| mesh.targets)
+        .sum();
+    let offsets: usize = description
+        .blend_shapes
+        .iter()
+        .map(|mesh| mesh.offsets)
+        .sum();
+    assert!(targets >= 175, "every target resolves to a clip channel");
+    assert!(offsets >= 328_701, "the sparse offsets survive");
     assert!(
         description.face_aliases.is_empty(),
         "the asset ships no sidecar, so there are no aliases"

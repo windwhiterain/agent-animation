@@ -66,19 +66,27 @@ it the way it binds any rig.
 - `Ctrl+S` — save. The camera bone's keys go to the USD clip like any other
   bone's; its time curves go to the sidecar.
 
-### As an agent (`agent-animation-tool`)
+### As an agent (Python IPC client)
 
-```powershell
-# Seed a still shot, framed on the motion (or placed with --eye/--target).
-cargo run -p agent-animation-tool -- camera add asset.usdc --out shot.usdc
-#   ... --eye 3,4,5 --target 0,0,1   |   --yaw 0.65 --pitch 0.25 --distance 8
-cargo run -p agent-animation-tool -- camera info shot.usdc
+```python
+import agent_animation  # python/agent_animation.py
+
+client = agent_animation.connect()   # starts agent-animation-daemon on demand
+
+# Seed a still shot, framed on the motion (or placed with eye/target).
+client.camera_add(asset="asset.usdc", out="shot.usdc")
+#   eye=..., target=... | yaw=0.65, pitch=0.25, distance=8
+client.camera_info(asset="shot.usdc")
 
 # Animate the bone with a graph: it is a skeleton, so move/turn/pivot drive it.
-cargo run -p agent-animation-tool -- run --graph camera.json --skeleton /CameraRig/Camera --out shot.usdc
+client.run_graph(graph="camera.json", skeleton="/CameraRig/Camera", out="shot.usdc")
+# Or import the character and the camera bone from the same copy in one graph
+# (two `import` nodes naming the same asset, one per skeleton, then `merge`):
+# both are keyed into one baked copy, at their own skeleton paths, and
+# `render_clip` / `render_still` shoot the result through the animated camera bone.
 
 # Read it like any rig.
-cargo run -p agent-animation-tool -- describe shot.usdc --skeleton /CameraRig/Camera
+client.describe(asset="shot.usdc", skeleton="/CameraRig/Camera")
 ```
 
 A graph that orbits the camera about the character (a classic 运镜):
@@ -102,15 +110,16 @@ is undefined — `aim` needs an explicit axis rule for `Camera` (e.g. a fixed
 
 ## Rendering it
 
-`clip_video` shoots through the camera bone when the asset has one: each frame's
-view is the bone's transform at that clip time, so the camerawork plays. Without
-a camera bone — or with `--no-camera` — the camera is fixed on the whole motion
-as before. The far plane is sized from the motion's bounds (the camera bone's own
-joints excluded), so a shot framed on the motion is not clipped.
+The daemon's `render_clip` / `render_still` shoot through the camera bone when
+the asset has one: each frame's view is the bone's transform at that clip time,
+so the camerawork plays. Without a camera bone — or with `no_camera=True` — the
+camera is fixed on the whole motion as before. The far plane is sized from the
+motion's bounds (the camera bone's own joints excluded), so a shot framed on
+the motion is not clipped.
 
-```powershell
-cargo run -p agent-animation-host --example clip_video -- shot.usdc --out shot.mp4
-cargo run -p agent-animation-host --example clip_video -- shot.usdc --out fixed.mp4 --no-camera
+```python
+client.render_clip(asset="shot.usdc", out="shot.mp4")
+client.render_clip(asset="shot.usdc", out="fixed.mp4", no_camera=True)
 ```
 
 ## What is where
@@ -123,7 +132,7 @@ cargo run -p agent-animation-host --example clip_video -- shot.usdc --out fixed.
   `add_camera_bone`, `editing_camera`). `camera_world` reads the bone through its
   own time curves whether or not it is the skeleton being edited, so a shot plays
   back while the character's bones are on screen.
-- `agent-animation-host` — `K`/`B`/`V` and the look-through preview;
-  `clip_video` shoots through the bone.
-- `agent-animation-tool` — `camera add` / `camera info`; the graph drives the
-  bone via `run --skeleton`.
+- `agent-animation-host` — `K`/`B`/`V` and the look-through preview.
+- `agent-animation-daemon` — `camera_add` / `camera_info` commands, and
+  `render_clip` / `render_still` shoot through the bone; a graph drives it via
+  the `skeleton` argument of `run_graph`.

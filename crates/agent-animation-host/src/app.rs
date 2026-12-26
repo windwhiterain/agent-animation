@@ -3,7 +3,10 @@ use std::error::Error;
 use std::time::Instant;
 
 use agent_animation::{AxisRule, Character, KEY_SCHEMA, MainAxes, SCHEMA_ID, TIME_SCHEMA};
-use agent_animation_render::{SkinRenderer, SyncReport};
+use agent_animation_render::{
+    BoneLines, BoneStyle, CurveLines, CurveStyle, ROTATION_COLOR, SkinRenderer, SyncReport,
+    TRANSLATION_COLOR,
+};
 use agent_editor::{Color, Editor, GizmoStyle, InputEvent, PointerButton, Schema, View};
 use agent_editor_host::LayerMount;
 use agent_renderer::{Graph, RenderError, Resources, WgpuRenderer};
@@ -11,9 +14,12 @@ use agent_usd::Diagnostic;
 use glam::{Mat4, Vec3};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 
-use crate::bones::BoneLines;
-use crate::curves::{CurveLines, ROTATION_COLOR, TRANSLATION_COLOR};
 use crate::input::input_from_window_event;
+
+/// Bone lines read as scene, not as a handle: dim, thin, and behind the gizmos.
+/// The viewport draws the hierarchy without joint markers.
+const BONE_COLOR: [f32; 4] = [0.48, 0.54, 0.62, 1.0];
+const BONE_WIDTH: f32 = 1.4;
 
 /// Vertical field of view of [`Camera::view_projection`], in radians.
 const FOV_Y: f32 = std::f32::consts::FRAC_PI_4;
@@ -603,11 +609,22 @@ impl AnimationApp {
                 self.report("skin pose", error);
             }
             self.drain_skin_diagnostics();
-            if let (Some(definition), Some(pose)) = (
-                self.character.skeletons().first(),
-                evaluation.skeletons.first(),
-            ) {
-                self.bones.update(definition, pose);
+            let definitions = self.character.skeletons();
+            let poses = &evaluation.skeletons;
+            if !definitions.is_empty() && !poses.is_empty() {
+                let style = BoneStyle {
+                    lines: true,
+                    dots: false,
+                    color: BONE_COLOR,
+                    width: BONE_WIDTH,
+                    ..BoneStyle::default()
+                };
+                let updated = self
+                    .bones
+                    .update(&definitions[..1], &poses[..1], &style);
+                if let Err(error) = updated {
+                    self.report("bones", error);
+                }
             }
         }
         if self.dirty.editor {
@@ -615,8 +632,17 @@ impl AnimationApp {
                 self.report("animation evaluation", error);
             }
             // The curves are sampled from the keys, not from the pose: they
-            // move when a key does, or when another joint comes on screen.
-            self.curves.update(self.character.curves());
+            // move when a key does, or when another joint comes on screen. The
+            // editor's own layer draws and picks the key and time handles, so
+            // the curve layer draws only the lines here.
+            self.curves.update(
+                self.character.curves(),
+                &CurveStyle {
+                    nodes: false,
+                    time_nodes: false,
+                    ..CurveStyle::default()
+                },
+            );
         }
         if self.smoke && !self.smoke_checked && self.current_pick.is_none() {
             self.request_smoke_pick();
