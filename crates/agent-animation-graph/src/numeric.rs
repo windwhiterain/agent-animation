@@ -114,11 +114,7 @@ pub fn dmat4(matrix: Mat4) -> DMat4 {
 /// Compose joint-local poses into world transforms in `f64`: the `f64` image
 /// of [`crate::solve`]'s composition, parents before children, with the
 /// skeleton's own world transform applied once. Fails on a non-finite one.
-pub fn dcompose(
-    parents: &[i32],
-    to_world: DMat4,
-    local: &[JointPose],
-) -> Result<Vec<DMat4>, ()> {
+pub fn dcompose(parents: &[i32], to_world: DMat4, local: &[JointPose]) -> Result<Vec<DMat4>, ()> {
     let mut chain = vec![DMat4::IDENTITY; local.len()];
     for joint in 0..local.len() {
         let matrix = dpose_matrix(&local[joint]);
@@ -159,11 +155,7 @@ pub fn dcompose(
 /// `parent_linear` is the parent's world linear map and `local_lever` the
 /// vector `R(θ)·S·offset_below`, in the joint's own frame.
 #[allow(dead_code)] // also used by numeric unit tests
-pub fn position_rotation_jacobian(
-    parent_linear: DMat3,
-    local_lever: DVec3,
-    theta: DVec3,
-) -> DMat3 {
+pub fn position_rotation_jacobian(parent_linear: DMat3, local_lever: DVec3, theta: DVec3) -> DMat3 {
     -parent_linear * skew(local_lever) * left_jacobian(theta)
 }
 
@@ -184,11 +176,7 @@ pub fn position_rotation_jacobian(
 /// is `L_parent⁻¹·L`, so a caller holding the world transforms has it without
 /// walking the chain again.
 #[allow(dead_code)] // also used by numeric unit tests
-pub fn linear_rotation_jacobian(
-    parent_linear: DMat3,
-    m: DMat3,
-    theta: DVec3,
-) -> [DMat3; 3] {
+pub fn linear_rotation_jacobian(parent_linear: DMat3, m: DMat3, theta: DVec3) -> [DMat3; 3] {
     let jacobian = left_jacobian(theta);
     [
         parent_linear * skew(jacobian.x_axis) * m,
@@ -361,8 +349,7 @@ mod tests {
         let rotation = dquat([0.6, 0.4, -0.3, 0.5]);
         let narrow = quat([0.6, 0.4, -0.3, 0.5]);
         assert!(
-            (drotation_vector(rotation) - rotation_vector(narrow).as_dvec3()).length()
-                < 1.0e-5
+            (drotation_vector(rotation) - rotation_vector(narrow).as_dvec3()).length() < 1.0e-5
         );
         for axis in [DVec3::X, DVec3::Y, DVec3::Z, DVec3::new(1.0, 2.0, 3.0)] {
             let (swing, twist) = dswing_twist(rotation, axis);
@@ -420,8 +407,7 @@ mod tests {
         ] {
             let delta = DVec3::new(1.0e-7, -2.0e-7, 1.5e-7);
             let stepped = dexponential(theta + delta);
-            let predicted =
-                dexponential(left_jacobian(theta) * delta) * dexponential(theta);
+            let predicted = dexponential(left_jacobian(theta) * delta) * dexponential(theta);
             // The two agree to `O(δ²)`: the difference is the term the
             // linearization leaves out.
             let difference = (stepped.xyz() - predicted.xyz()).length();
@@ -441,7 +427,9 @@ mod tests {
         ] {
             let product = left_jacobian_inverse(theta) * left_jacobian(theta);
             let error = (product - DMat3::IDENTITY).to_cols_array();
-            let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+            let worst = error
+                .iter()
+                .fold(0.0_f64, |worst, value| worst.max(value.abs()));
             assert!(worst < 1.0e-12, "{worst} at {theta:?}");
         }
     }
@@ -450,10 +438,7 @@ mod tests {
     /// residuals need: `log(exp(δ)·exp(θ)) ≈ θ + J_l⁻¹(θ)·δ`.
     #[test]
     fn the_inverse_left_jacobian_moves_the_rotation_vector() {
-        for theta in [
-            DVec3::new(0.1, 0.2, -0.3),
-            DVec3::new(1.2, -0.4, 0.8),
-        ] {
+        for theta in [DVec3::new(0.1, 0.2, -0.3), DVec3::new(1.2, -0.4, 0.8)] {
             let delta = DVec3::new(1.0e-7, -2.0e-7, 1.5e-7);
             let stepped = drotation_vector(dexponential(delta) * dexponential(theta));
             let predicted = theta + left_jacobian_inverse(theta) * delta;
@@ -500,7 +485,6 @@ mod tests {
                     * DMat4::from_translation(self.child_offset),
             )
         }
-
     }
 
     fn chain() -> Chain {
@@ -553,7 +537,9 @@ mod tests {
                     / (2.0 * step),
             );
             let error = (analytic - numeric).to_cols_array();
-            let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+            let worst = error
+                .iter()
+                .fold(0.0_f64, |worst, value| worst.max(value.abs()));
             assert!(worst < 1.0e-7, "{worst} at {theta:?}");
         }
     }
@@ -581,7 +567,9 @@ mod tests {
                     - chain.child_linear(theta - axes[axis] * step))
                     / (2.0 * step);
                 let error = (analytic[axis] - numeric).to_cols_array();
-                let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+                let worst = error
+                    .iter()
+                    .fold(0.0_f64, |worst, value| worst.max(value.abs()));
                 assert!(worst < 1.0e-7, "axis {axis}: {worst} at {theta:?}");
             }
         }
@@ -612,7 +600,9 @@ mod tests {
                     / (2.0 * step),
             );
             let error = (analytic - numeric).to_cols_array();
-            let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+            let worst = error
+                .iter()
+                .fold(0.0_f64, |worst, value| worst.max(value.abs()));
             assert!(worst < 1.0e-7, "{worst} at {theta:?}");
         }
     }
@@ -623,13 +613,9 @@ mod tests {
     #[test]
     fn the_regularization_derivative_is_the_identity() {
         let base = DQuat::from_axis_angle(DVec3::new(0.3, -0.5, 0.8).normalize(), 0.7);
-        for theta in [
-            DVec3::new(0.1, 0.2, -0.3),
-            DVec3::new(1.1, -0.4, 0.7),
-        ] {
-            let residual = |theta: DVec3| {
-                drotation_vector(dexponential(theta) * base * base.conjugate())
-            };
+        for theta in [DVec3::new(0.1, 0.2, -0.3), DVec3::new(1.1, -0.4, 0.7)] {
+            let residual =
+                |theta: DVec3| drotation_vector(dexponential(theta) * base * base.conjugate());
             assert!((residual(theta) - theta).length() < 1.0e-12);
             let analytic = regularization_rotation_jacobian();
             let step = 1.0e-6;
@@ -643,7 +629,9 @@ mod tests {
                     / (2.0 * step),
             );
             let error = (analytic - numeric).to_cols_array();
-            let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+            let worst = error
+                .iter()
+                .fold(0.0_f64, |worst, value| worst.max(value.abs()));
             assert!(worst < 1.0e-7, "{worst} at {theta:?}");
         }
     }
@@ -670,7 +658,9 @@ mod tests {
                 (measure(theta + axes[2] * step) - measure(theta - axes[2] * step)) / (2.0 * step),
             );
             let error = (analytic - numeric).to_cols_array();
-            let worst = error.iter().fold(0.0_f64, |worst, value| worst.max(value.abs()));
+            let worst = error
+                .iter()
+                .fold(0.0_f64, |worst, value| worst.max(value.abs()));
             assert!(worst < 1.0e-7, "{worst} at {theta:?}");
         }
     }
@@ -679,11 +669,7 @@ mod tests {
     /// itself, away from the points where it is not differentiable.
     #[test]
     fn the_swing_twist_derivative_agrees_with_a_difference() {
-        for axis in [
-            DVec3::X,
-            DVec3::Y,
-            DVec3::new(1.0, 2.0, -0.5).normalize(),
-        ] {
+        for axis in [DVec3::X, DVec3::Y, DVec3::new(1.0, 2.0, -0.5).normalize()] {
             for phi in [
                 DVec3::new(0.3, -0.4, 0.5),
                 DVec3::new(1.0, 0.8, -0.6),
@@ -730,5 +716,4 @@ mod tests {
             }
         }
     }
-
 }

@@ -7,26 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_usd::JointPose;
-use glam::{DMat3, DMat4, DQuat, DVec3, Mat3, Mat4, Vec3};
 #[cfg(test)]
 use glam::Quat;
+use glam::{DMat3, DMat4, DQuat, DVec3, Mat3, Mat4, Vec3};
 
-use crate::anchor::{Anchor, controller_basis};
+use crate::anchor::{Anchor, Pole, controller_basis};
 use crate::animation::Pose;
 use crate::node::{GraphError, Input, Node, Output};
 use crate::nodes::emit;
-use crate::residual::{Residual, ResidualKind};
-use crate::rig::Rig;
 use crate::numeric::{
-    dcompose, dmat4, dpose_matrix, dquat, dexponential, drotation_vector, dswing_twist, dusd,
+    dcompose, dexponential, dmat4, dpose_matrix, dquat, drotation_vector, dswing_twist, dusd,
     left_jacobian, left_jacobian_inverse, skew, swing_twist_jacobian,
 };
+use crate::residual::{Residual, ResidualKind};
+use crate::rig::Rig;
 use crate::track::Track;
-
-
-
-
-
 
 /// One joint-local component an [`IkGeneral`] node may change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -153,6 +148,39 @@ pub enum IkLimit {
         /// to.
         priority: u32,
     },
+}
+
+/// How far past straight a bend guide's auxiliary barrier boundary sits by default.
+pub const DEFAULT_BEND_GUIDE_MARGIN: f64 = 0.05;
+
+/// A temporary barrier guide that steers a three-joint limb off collinearity
+/// while its guide barrier is active, without holding the answer at a minimum
+/// bend once the guide is released.
+///
+/// While its own barrier parameter `guide_mu` is positive, the guide adds one
+/// logarithmic-barrier row of its own (separate from strict limit rows and
+/// their `μ`): the signed bend sine `axis · (u × v)` of the upper and lower
+/// bone directions, positive with the middle joint on the pole side, pulled
+/// above `-sin(margin)`. Because that boundary sits `margin`
+/// radians past straight on the opposite side, a straight limb has positive
+/// slack and a non-zero pull toward the pole.
+///
+/// `guide_mu` anneals to exact zero within the first third of `iterations`
+/// (at most eight sweeps). At zero the guide has no gradient, Hessian, merit
+/// term or boundary step cap, and convergence stopping is only checked after
+/// release — so the guide shapes the approach and cannot move the converged
+/// point of the original loss and constraints.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IkBendGuide {
+    /// Adjacent joints `[root, middle, end]` of one limb. `middle`'s rotation
+    /// must be a configured parameter, since bending there is what the guide
+    /// moves.
+    pub chain: [usize; 3],
+    /// Which side of the limb the guide bends toward.
+    pub pole: Pole,
+    /// Radians past straight at which the auxiliary boundary sits; positive
+    /// and below π/2. Not a lower bound on the solved bend angle.
+    pub margin: f64,
 }
 
 /// How hard a soft limit is held when the configuration does not say.
@@ -288,6 +316,9 @@ pub struct IkGeneral {
     /// What the solve must stay inside, at every sampled time. A limit names
     /// a component of a parameter unit's root.
     pub limits: Vec<IkLimit>,
+    /// Temporary barrier guides that steer limbs off collinearity while the
+    /// barrier is active and let go as `μ` approaches its floor.
+    pub bend_guides: Vec<IkBendGuide>,
     /// Maximum number of barrier iterations, each one Newton step.
     pub iterations: usize,
     /// The tolerance the solve stops at: the constraint rows and the limit
@@ -333,6 +364,7 @@ impl Default for IkGeneral {
             targets: Vec::new(),
             constraints: Vec::new(),
             limits: Vec::new(),
+            bend_guides: Vec::new(),
             iterations: 24,
             tolerance: 1.0e-4,
             damping: 1.0e-3,
@@ -530,6 +562,33 @@ impl IkGeneral {
                 }
             }
         }
+        for guide in &self.bend_guides {
+            for index in 1..guide.chain.len() {
+                let parent = usize::try_from(rig.skeleton().parents[guide.chain[index]]).ok();
+                if parent != Some(guide.chain[index - 1]) {
+                    return Err(GraphError::Config(format!(
+                        "ik_general bend guide is not a chain: joint {} is not a child of joint {}",
+                        guide.chain[index],
+                        guide.chain[index - 1]
+                    )));
+                }
+            }
+            if !guide.margin.is_finite()
+                || guide.margin <= 0.0
+                || guide.margin >= std::f64::consts::FRAC_PI_2
+            {
+                return Err(GraphError::Config(
+                    "ik_general bend guide margin must be positive and below pi/2 radians"
+                        .to_owned(),
+                ));
+            }
+            if !variables.contains(&(guide.chain[1], IkComponent::Rotation)) {
+                return Err(GraphError::Config(format!(
+                    "ik_general bend guides must configure the middle joint's rotation: joint {}",
+                    guide.chain[1]
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -545,11 +604,7 @@ impl IkGeneral {
     /// not how long its bones are. A joint no configured joint can move
     /// unplaces nothing.
     fn bones(&self, rig: &Rig) -> Vec<usize> {
-        let configured: BTreeSet<usize> = self
-            .parameters
-            .iter()
-            .map(IkParameter::root)
-            .collect();
+        let configured: BTreeSet<usize> = self.parameters.iter().map(IkParameter::root).collect();
         let parent_of = |joint: usize| {
             usize::try_from(rig.skeleton().parents[joint])
                 .ok()
@@ -571,10 +626,14 @@ impl IkGeneral {
                 IkTarget::Position { joint, .. } => Some(*joint),
                 IkTarget::Orientation { .. } => None,
             })
-            .chain(self.constraints.iter().filter_map(|constraint| match constraint {
-                IkConstraint::Position { joint, .. } => Some(*joint),
-                IkConstraint::Orientation { .. } | IkConstraint::Bone { .. } => None,
-            }));
+            .chain(
+                self.constraints
+                    .iter()
+                    .filter_map(|constraint| match constraint {
+                        IkConstraint::Position { joint, .. } => Some(*joint),
+                        IkConstraint::Orientation { .. } | IkConstraint::Bone { .. } => None,
+                    }),
+            );
         let mut bones = BTreeSet::new();
         for joint in ends {
             if !configured.iter().any(|&root| affects(rig, root, joint)) {
@@ -583,8 +642,7 @@ impl IkGeneral {
             let mut current = Some(joint);
             while let Some(index) = current {
                 let above = parent_of(index);
-                let topmost =
-                    configured.contains(&index) && !above.is_some_and(configured_above);
+                let topmost = configured.contains(&index) && !above.is_some_and(configured_above);
                 if topmost {
                     break;
                 }
@@ -612,14 +670,18 @@ impl IkGeneral {
                 } => Some((*joint, Mat3::from_mat4(pose.world[*joint]))),
                 _ => None,
             })
-            .chain(self.constraints.iter().filter_map(|constraint| match constraint {
-                IkConstraint::Orientation {
-                    joint,
-                    orientation: crate::nodes::Orientation::Reference,
-                    ..
-                } => Some((*joint, Mat3::from_mat4(pose.world[*joint]))),
-                _ => None,
-            }))
+            .chain(
+                self.constraints
+                    .iter()
+                    .filter_map(|constraint| match constraint {
+                        IkConstraint::Orientation {
+                            joint,
+                            orientation: crate::nodes::Orientation::Reference,
+                            ..
+                        } => Some((*joint, Mat3::from_mat4(pose.world[*joint]))),
+                        _ => None,
+                    }),
+            )
             .collect()
     }
 
@@ -648,8 +710,7 @@ impl IkGeneral {
             crate::nodes::Orientation::World(basis) => *basis,
         };
         let columns = basis.to_cols_array();
-        if !columns.iter().all(|value| value.is_finite()) || basis.determinant().abs() <= 1.0e-12
-        {
+        if !columns.iter().all(|value| value.is_finite()) || basis.determinant().abs() <= 1.0e-12 {
             return Err(GraphError::Config(
                 "ik_general orientation target must be a finite, non-singular linear map"
                     .to_owned(),
@@ -733,16 +794,20 @@ impl IkGeneral {
                             "ik_general resolved a non-finite position constraint".to_owned(),
                         ));
                     }
-                    ResolvedConstraint::Position { joint: *joint, point }
+                    ResolvedConstraint::Position {
+                        joint: *joint,
+                        point,
+                    }
                 }
                 IkConstraint::Orientation {
-                    joint,
-                    orientation,
-                    ..
+                    joint, orientation, ..
                 } => {
                     let basis =
                         self.resolve_basis(input, pose, time, references, *joint, orientation)?;
-                    ResolvedConstraint::Orientation { joint: *joint, basis }
+                    ResolvedConstraint::Orientation {
+                        joint: *joint,
+                        basis,
+                    }
                 }
                 IkConstraint::Bone { joint, .. } => ResolvedConstraint::Bone {
                     joint: *joint,
@@ -836,7 +901,8 @@ impl IkGeneral {
         initial: Option<Vec<f64>>,
         penalty: f64,
         projected: bool,
-    ) -> Problem<'a> {
+        bend_poles: &[DVec3],
+    ) -> Result<Problem<'a>, GraphError> {
         let mut problem = Problem {
             rig,
             base,
@@ -854,6 +920,8 @@ impl IkGeneral {
             targets,
             equalities,
             limits: Vec::new(),
+            bends: Vec::new(),
+            bend_groups: Vec::new(),
             soft,
             regularization,
             warm_weight,
@@ -866,9 +934,11 @@ impl IkGeneral {
         for parameter in &self.parameters {
             let joint = parameter.root();
             for component in &parameter.components {
-                if problem.variables.iter().any(|variable| {
-                    variable.joint == joint && variable.component == *component
-                }) {
+                if problem
+                    .variables
+                    .iter()
+                    .any(|variable| variable.joint == joint && variable.component == *component)
+                {
                     problem.starts.insert((joint, *component), start);
                     start += 3;
                 }
@@ -926,9 +996,15 @@ impl IkGeneral {
             .iter()
             .map(|target| {
                 let k = match *target {
-                    ResolvedTarget::Position { joint, .. } | ResolvedTarget::Orientation { joint, .. } => joint,
+                    ResolvedTarget::Position { joint, .. }
+                    | ResolvedTarget::Orientation { joint, .. } => joint,
                 };
-                problem.groups.iter().copied().filter(|&(joint, _, _)| affects(rig, joint, k)).collect()
+                problem
+                    .groups
+                    .iter()
+                    .copied()
+                    .filter(|&(joint, _, _)| affects(rig, joint, k))
+                    .collect()
             })
             .collect();
         problem.eq_groups = problem
@@ -940,7 +1016,12 @@ impl IkGeneral {
                     | ResolvedConstraint::Orientation { joint, .. }
                     | ResolvedConstraint::Bone { joint, .. } => joint,
                 };
-                problem.groups.iter().copied().filter(|&(joint, _, _)| affects(rig, joint, k)).collect()
+                problem
+                    .groups
+                    .iter()
+                    .copied()
+                    .filter(|&(joint, _, _)| affects(rig, joint, k))
+                    .collect()
             })
             .collect();
         problem.eq_basis_inv = problem
@@ -951,7 +1032,11 @@ impl IkGeneral {
                 _ => None,
             })
             .collect();
-        problem.base_rot_conj = base.local.iter().map(|pose| dquat(pose.rotation).conjugate()).collect();
+        problem.base_rot_conj = base
+            .local
+            .iter()
+            .map(|pose| dquat(pose.rotation).conjugate())
+            .collect();
         let n_vars = problem.variables.len();
         problem.warm_exp = problem
             .starts_flat
@@ -960,13 +1045,59 @@ impl IkGeneral {
                 if component == IkComponent::Rotation && warm_weight > 0.0 {
                     if let Some(warm) = warm.filter(|w| w.len() == n_vars) {
                         let _ = joint;
-                        return dexponential(DVec3::new(warm[start], warm[start + 1], warm[start + 2]));
+                        return dexponential(DVec3::new(
+                            warm[start],
+                            warm[start + 1],
+                            warm[start + 2],
+                        ));
                     }
                 }
                 DQuat::IDENTITY
             })
             .collect();
-        problem
+        if !self.bend_guides.is_empty() {
+            let start = problem.start();
+            let local0 = problem.poses(&start);
+            let world0 = compose_f64(rig, &local0)?;
+            for (index, guide) in self.bend_guides.iter().enumerate() {
+                let [root, middle, end] = guide.chain;
+                let root_position = world0[root].w_axis.truncate();
+                let middle_position = world0[middle].w_axis.truncate();
+                let end_position = world0[end].w_axis.truncate();
+                let upper = unit_or(middle_position - root_position, DVec3::Z);
+                let lower = unit_or(end_position - middle_position, DVec3::Z);
+                let pole = bend_poles.get(index).copied().unwrap_or(DVec3::ZERO);
+                let lateral = pole - upper * pole.dot(upper);
+                let hanging = lower - upper * lower.dot(upper);
+                let side = unit_or(lateral, unit_or(hanging, upper.any_orthonormal_vector()));
+                let side = unit_or(
+                    side - upper * side.dot(upper),
+                    upper.any_orthonormal_vector(),
+                );
+                // With `side` the pole direction across the upper bone, the
+                // middle joint lies on the pole side of the chord iff
+                // `(side x upper) · (u x v)` is positive.
+                let axis = unit_or(side.cross(upper), DVec3::X);
+                problem.bends.push(ResolvedBend {
+                    chain: guide.chain,
+                    axis,
+                    bound: -guide.margin.sin(),
+                });
+                problem.bend_groups.push(
+                    problem
+                        .groups
+                        .iter()
+                        .copied()
+                        .filter(|&(joint, _, _)| {
+                            affects(rig, joint, root)
+                                || affects(rig, joint, middle)
+                                || affects(rig, joint, end)
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(problem)
     }
 
     /// The program at one time, built and solved.
@@ -993,6 +1124,7 @@ impl IkGeneral {
         equalities: Vec<ResolvedConstraint>,
         time: f64,
         warm: Option<&[f64]>,
+        bend_poles: &[DVec3],
     ) -> Result<SolveAnswer, GraphError> {
         let soft = self.soft_bounds(rig, base);
         if self.variables().is_empty() {
@@ -1008,7 +1140,8 @@ impl IkGeneral {
                 None,
                 CONSTRAINT_PENALTY,
                 false,
-            );
+                bend_poles,
+            )?;
             let residuals = problem.residuals(&base.local, time)?;
             return Ok(SolveAnswer {
                 local: base.local.clone(),
@@ -1031,7 +1164,8 @@ impl IkGeneral {
                 None,
                 CONSTRAINT_PENALTY,
                 false,
-            );
+                bend_poles,
+            )?;
             return self.solve(&mut problem, time);
         }
         let mut levels: Vec<u32> = priorities.into_iter().collect();
@@ -1067,7 +1201,8 @@ impl IkGeneral {
                 initial.clone(),
                 HELD_PENALTY,
                 true,
-            );
+                bend_poles,
+            )?;
             let solved = self.solve(&mut program, time)?;
             let world = compose_f64(rig, &solved.local)?;
             for target in &rows {
@@ -1076,12 +1211,10 @@ impl IkGeneral {
                         joint,
                         point: world[joint].w_axis.truncate().as_vec3(),
                     },
-                    ResolvedTarget::Orientation { joint, .. } => {
-                        ResolvedConstraint::Orientation {
-                            joint,
-                            basis: DMat3::from_mat4(world[joint]).as_mat3(),
-                        }
-                    }
+                    ResolvedTarget::Orientation { joint, .. } => ResolvedConstraint::Orientation {
+                        joint,
+                        basis: DMat3::from_mat4(world[joint]).as_mat3(),
+                    },
                 });
             }
             for limit in &bounds {
@@ -1110,7 +1243,8 @@ impl IkGeneral {
             None,
             CONSTRAINT_PENALTY,
             false,
-        );
+            bend_poles,
+        )?;
         let residuals = report.residuals(&answer.local, time)?;
         Ok(SolveAnswer {
             local: answer.local,
@@ -1206,8 +1340,54 @@ impl IkGeneral {
         let mut previous = f64::INFINITY;
         let mut stalled = 0;
         let mut inside = 0;
+        // Bend guides are a trajectory prior, not part of the program: their
+        // own barrier parameter anneals quadratically to exact zero within
+        // the first third of the sweep budget (at most eight sweeps), and the
+        // remaining sweeps optimize the unguided merit only. For fewer than
+        // three sweeps there is no budget to guide without biasing the answer.
+        let guide_count = problem.bends.len();
+        let guide_sweeps = if guide_count > 0 {
+            (self.iterations / 3).min(8)
+        } else {
+            0
+        };
+        let guide_start = self.barrier as f64;
+        let mut guide_mu = guide_start;
+        let mut guide_released = guide_sweeps == 0;
+        if guide_released {
+            guide_mu = 0.0;
+        }
+        let mut guide_slack = vec![0.0_f64; guide_count];
+        let mut guide_z = vec![0.0_f64; guide_count];
+        let mut guide_h = vec![0.0_f64; guide_count];
+        let mut guide_gradient = vec![0.0_f64; n];
+        let mut step_gradient = vec![0.0_f64; n];
 
         for sweep in 0..self.iterations {
+            if !guide_released {
+                if sweep >= guide_sweeps {
+                    guide_mu = 0.0;
+                    guide_released = true;
+                    // The pose carries over continuously; the numerical state
+                    // of the guided merit does not. Start the original
+                    // program fresh from where the guide left the limb.
+                    damping = self.damping as f64;
+                    rho = problem.penalty;
+                    lambda.fill(0.0);
+                    eq_at_rho = constraint_error(&evaluation.equality);
+                    mu = if m == 0 {
+                        0.0
+                    } else {
+                        (self.barrier as f64).max(floor)
+                    };
+                    previous = f64::INFINITY;
+                    stalled = 0;
+                    inside = 0;
+                } else {
+                    let t = sweep as f64 / guide_sweeps as f64;
+                    guide_mu = guide_start * (1.0 - t) * (1.0 - t);
+                }
+            }
             // A decade less of barrier every third sweep: the weights of the
             // limits follow it down as the bones settle.
             if m > 0 && sweep > 0 && sweep % 3 == 0 && mu > floor {
@@ -1240,7 +1420,23 @@ impl IkGeneral {
             }
             add_sparse_gradient(&col_ws.inequality, &z, &mut gradient);
             add_sparse_hessian(&col_ws.inequality, n, Some(&h_barrier), &mut normal);
-            for (sc, (&weight, &row)) in soft_coeffs.iter_mut().zip(soft_weight.iter().zip(&evaluation.soft)) {
+            guide_gradient.fill(0.0);
+            if guide_mu > 0.0 {
+                for k in 0..guide_count {
+                    guide_slack[k] = -evaluation.bend[k];
+                    guide_z[k] = guide_mu / guide_slack[k].max(SLACK);
+                    guide_h[k] = guide_z[k] / guide_slack[k].max(SLACK);
+                }
+                add_sparse_gradient(&col_ws.bend, &guide_z, &mut guide_gradient);
+                add_sparse_hessian(&col_ws.bend, n, Some(&guide_h), &mut normal);
+            }
+            for i in 0..n {
+                step_gradient[i] = gradient[i] + guide_gradient[i];
+            }
+            for (sc, (&weight, &row)) in soft_coeffs
+                .iter_mut()
+                .zip(soft_weight.iter().zip(&evaluation.soft))
+            {
                 *sc = weight * row;
             }
             add_sparse_gradient(&col_ws.soft, &soft_coeffs, &mut gradient);
@@ -1277,7 +1473,7 @@ impl IkGeneral {
                 let Some((step, projected_lambda)) = projected_step(
                     &h_factor,
                     n,
-                    &gradient,
+                    &step_gradient,
                     &col_ws.equality,
                     &evaluation.equality,
                     p,
@@ -1289,7 +1485,7 @@ impl IkGeneral {
                 lambda.copy_from_slice(projected_lambda);
                 step
             } else {
-                g_total.copy_from_slice(&gradient);
+                g_total.copy_from_slice(&step_gradient);
                 if !projected {
                     for k in 0..p {
                         eq_coeffs[k] = lambda[k] + rho * evaluation.equality[k];
@@ -1318,18 +1514,29 @@ impl IkGeneral {
                     alpha = alpha.min(TO_BOUNDARY * slack[k].max(0.0) / change);
                 }
             }
-            let before = merit(&evaluation, mu, &soft_weight, &lambda, rho);
+            if guide_mu > 0.0 {
+                for k in 0..guide_count {
+                    let change = col_ws.bend.dot(k, &step);
+                    if change > 0.0 {
+                        alpha = alpha.min(TO_BOUNDARY * guide_slack[k].max(0.0) / change);
+                    }
+                }
+            }
+            let before = merit(&evaluation, mu, guide_mu, &soft_weight, &lambda, rho);
             let mut accepted: Option<f64> = None;
             if alpha > 0.0 {
                 for _ in 0..24 {
                     for i in 0..n {
                         trial[i] = x[i] + alpha * step[i];
                     }
-                    if problem.evaluate_into(&trial, &mut trial_eval, &mut chain).is_err() {
+                    if problem
+                        .evaluate_into(&trial, &mut trial_eval, &mut chain)
+                        .is_err()
+                    {
                         alpha *= 0.5;
                         continue;
                     }
-                    let after = merit(&trial_eval, mu, &soft_weight, &lambda, rho);
+                    let after = merit(&trial_eval, mu, guide_mu, &soft_weight, &lambda, rho);
                     if after.is_finite() && after < before {
                         std::mem::swap(&mut evaluation, &mut trial_eval);
                         accepted = Some(alpha);
@@ -1379,10 +1586,7 @@ impl IkGeneral {
                 stat.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
             };
             let error = if constrained {
-                stationarity
-                    .max(eq_now)
-                    .max(inequality)
-                    .max(m as f64 * mu)
+                stationarity.max(eq_now).max(inequality).max(m as f64 * mu)
             } else {
                 squared_norm(&evaluation.loss).sqrt()
             };
@@ -1395,11 +1599,16 @@ impl IkGeneral {
             // while a constraint is still off and its violation has not fallen
             // to a quarter of what it was, raise the penalty a decade. The
             // multipliers do the pressing; this keeps them from crawling.
-            if !projected && p > 0 && eq_now > tolerance && eq_now > 0.25 * eq_at_rho {
+            if guide_mu == 0.0
+                && !projected
+                && p > 0
+                && eq_now > tolerance
+                && eq_now > 0.25 * eq_at_rho
+            {
                 rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
             }
             eq_at_rho = eq_now;
-            if error <= tolerance {
+            if error <= tolerance && guide_mu == 0.0 {
                 inside += 1;
                 if inside >= 2 {
                     let residuals = problem.residuals(&evaluation.local, time)?;
@@ -1414,27 +1623,29 @@ impl IkGeneral {
             }
             // Three sweeps that barely lower the error end this centering: ask
             // for less barrier, then for a heavier penalty, and go on.
-            stalled = if previous - error > 1.0e-10 * previous.max(1.0) {
-                0
-            } else {
-                stalled + 1
-            };
-            previous = error;
-            if stalled >= 3 {
-                if !constrained {
-                    break;
-                }
-                if m > 0 && mu > floor {
-                    mu = (mu / 10.0).max(floor);
-                    stalled = 0;
-                } else if !projected && rho < CONTACT_WEIGHT_CEILING {
-                    rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
-                    stalled = 0;
-                } else if projected && damping < 1.0e6 {
-                    damping = (damping * 10.0).min(1.0e6);
-                    stalled = 0;
+            if guide_mu == 0.0 {
+                stalled = if previous - error > 1.0e-10 * previous.max(1.0) {
+                    0
                 } else {
-                    break;
+                    stalled + 1
+                };
+                previous = error;
+                if stalled >= 3 {
+                    if !constrained {
+                        break;
+                    }
+                    if m > 0 && mu > floor {
+                        mu = (mu / 10.0).max(floor);
+                        stalled = 0;
+                    } else if !projected && rho < CONTACT_WEIGHT_CEILING {
+                        rho = (rho * 10.0).min(CONTACT_WEIGHT_CEILING);
+                        stalled = 0;
+                    } else if projected && damping < 1.0e6 {
+                        damping = (damping * 10.0).min(1.0e6);
+                        stalled = 0;
+                    } else {
+                        break;
+                    }
                 }
             }
             // Re-center the rotation chart away from the cut locus, but only at
@@ -1484,7 +1695,13 @@ impl IkGeneral {
     }
 
     /// Why the last iterate does not satisfy the program.
-    fn unmet(&self, problem: &Problem<'_>, solved: &Solved, tolerance: f64, time: f64) -> GraphError {
+    fn unmet(
+        &self,
+        problem: &Problem<'_>,
+        solved: &Solved,
+        tolerance: f64,
+        time: f64,
+    ) -> GraphError {
         let mut why = Vec::new();
         for (constraint, rows) in problem
             .equalities
@@ -1530,7 +1747,11 @@ impl IkGeneral {
                 let (joint, what, unit) = match *limit {
                     ResolvedLimit::Axis { index, .. } => {
                         let variable = problem.variables[index];
-                        (variable.joint, component_name(variable.component), "scene units")
+                        (
+                            variable.joint,
+                            component_name(variable.component),
+                            "scene units",
+                        )
                     }
                     ResolvedLimit::Rotation { joint, axis, .. } => (
                         joint,
@@ -1662,6 +1883,40 @@ enum ResolvedLimit {
     },
 }
 
+/// One bend guide's auxiliary inequality at one program's start pose: its row
+/// is `bound - bend_value`, kept at or below zero so `θ = 0` has slack `-bound`.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedBend {
+    chain: [usize; 3],
+    /// Unit rotation axis of the positive bend direction, fixed per program so
+    /// its row's analytic Jacobian differentiates `bend_value` exactly.
+    axis: DVec3,
+    /// Lower bound on the signed bend sine: `-sin(margin)`.
+    bound: f64,
+}
+
+fn unit_or(value: DVec3, fallback: DVec3) -> DVec3 {
+    let length_squared = value.length_squared();
+    if length_squared > 1.0e-24 {
+        value / length_squared.sqrt()
+    } else {
+        fallback
+    }
+}
+
+fn bend_value(bend: &ResolvedBend, world: &[DMat4]) -> f64 {
+    let [root, middle, end] = bend.chain;
+    let upper = unit_or(
+        world[middle].w_axis.truncate() - world[root].w_axis.truncate(),
+        DVec3::Z,
+    );
+    let lower = unit_or(
+        world[end].w_axis.truncate() - world[middle].w_axis.truncate(),
+        DVec3::Z,
+    );
+    bend.axis.dot(upper.cross(lower))
+}
+
 /// A soft bound on a joint's rotation at one time, measured on its
 /// swing-twist split.
 #[derive(Clone, Copy, Debug)]
@@ -1689,7 +1944,10 @@ fn soft_rows_of(limit: &ResolvedSoftLimit, local: &[JointPose]) -> [f64; ROWS_PE
     let change = limit.rest.conjugate() * dquat(local[limit.joint].rotation);
     let (swing, twist) = dswing_twist(change, limit.axis);
     [
-        limit.swing.map(|bound| (swing - bound).max(0.0)).unwrap_or(0.0),
+        limit
+            .swing
+            .map(|bound| (swing - bound).max(0.0))
+            .unwrap_or(0.0),
         limit
             .twist
             .map(|(min, _)| (min - twist).max(0.0))
@@ -1739,6 +1997,9 @@ struct Problem<'a> {
     targets: Vec<ResolvedTarget>,
     equalities: Vec<ResolvedConstraint>,
     limits: Vec<ResolvedLimit>,
+    /// Auxiliary bend-guide rows, appended after `limits` in inequality rows.
+    bends: Vec<ResolvedBend>,
+    bend_groups: Vec<Vec<(usize, IkComponent, usize)>>,
     /// The soft bounds: what the solve prefers to keep and may break when a
     /// contact needs it to.
     soft: Vec<ResolvedSoftLimit>,
@@ -1772,6 +2033,9 @@ struct Evaluation {
     loss: Vec<f64>,
     equality: Vec<f64>,
     inequality: Vec<f64>,
+    /// Auxiliary bend-guide rows: `-bend.bound - bend sine`, kept below zero
+    /// only while the guide's own barrier parameter is non-zero.
+    bend: Vec<f64>,
     /// How far each soft limit is from being inside its bound.
     soft: Vec<f64>,
 }
@@ -1810,10 +2074,7 @@ impl SparseRows {
 
 #[inline]
 fn dot_sparse(cols: &[usize], values: &[f64], dense: &[f64]) -> f64 {
-    cols.iter()
-        .zip(values)
-        .map(|(&c, &v)| v * dense[c])
-        .sum()
+    cols.iter().zip(values).map(|(&c, &v)| v * dense[c]).sum()
 }
 
 /// Accumulate `Jᵀ·diag(scales)·J`'s upper triangle into `normal` (`n×n`
@@ -1902,6 +2163,7 @@ struct ColumnWorkspace {
     loss: SparseRows,
     equality: SparseRows,
     inequality: SparseRows,
+    bend: SparseRows,
     soft: SparseRows,
     parent_linear: Vec<DMat3>,
     local_quat: Vec<DQuat>,
@@ -1996,8 +2258,8 @@ impl Problem<'_> {
             match component {
                 IkComponent::Translation => {
                     for axis in 0..3 {
-                        delta[start + axis] =
-                            local[joint].translation[axis] - self.base.local[joint].translation[axis];
+                        delta[start + axis] = local[joint].translation[axis]
+                            - self.base.local[joint].translation[axis];
                     }
                 }
                 IkComponent::Scale => {
@@ -2080,11 +2342,7 @@ impl Problem<'_> {
                     ..
                 } => {
                     let delta = DMat3::from_mat4(world[joint]) - basis.as_dmat3();
-                    rows.extend(
-                        delta
-                            .to_cols_array()
-                            .map(|value| value * weight as f64),
-                    );
+                    rows.extend(delta.to_cols_array().map(|value| value * weight as f64));
                 }
             }
         }
@@ -2117,7 +2375,9 @@ impl Problem<'_> {
         if self.warm_weight > 0.0 {
             if let Some(warm) = self.warm.filter(|warm| warm.len() == x.len()) {
                 let weight = (self.warm_weight as f64).sqrt();
-                for (&(joint, component, start), &before) in self.starts_flat.iter().zip(&self.warm_exp) {
+                for (&(joint, component, start), &before) in
+                    self.starts_flat.iter().zip(&self.warm_exp)
+                {
                     match component {
                         IkComponent::Translation | IkComponent::Scale => {
                             for axis in 0..3 {
@@ -2128,14 +2388,9 @@ impl Problem<'_> {
                             // The current delta in canonical form (the absolute
                             // change from the animation), so re-centering the chart
                             // does not move what the prior measures.
-                            let now = dquat(local[joint].rotation)
-                                * self.base_rot_conj[joint];
+                            let now = dquat(local[joint].rotation) * self.base_rot_conj[joint];
                             let delta = drotation_vector(now * before.conjugate());
-                            rows.extend(
-                                delta
-                                    .to_array()
-                                    .map(|value| value * weight),
-                            );
+                            rows.extend(delta.to_array().map(|value| value * weight));
                         }
                     }
                 }
@@ -2150,7 +2405,12 @@ impl Problem<'_> {
         Ok(rows)
     }
 
-    fn equality_rows_into(&self, local: &[JointPose], world: &[DMat4], rows: &mut Vec<f64>) -> Result<(), GraphError> {
+    fn equality_rows_into(
+        &self,
+        local: &[JointPose],
+        world: &[DMat4],
+        rows: &mut Vec<f64>,
+    ) -> Result<(), GraphError> {
         rows.clear();
         for (ci, constraint) in self.equalities.iter().enumerate() {
             match *constraint {
@@ -2211,6 +2471,16 @@ impl Problem<'_> {
         }
     }
 
+    /// One row per bend guide to be kept at zero or below while the guide is
+    /// active: `bound - bend sine`, so a straight limb (`bend sine = 0`) has
+    /// positive slack `-bound`.
+    fn bend_rows_into(&self, world: &[DMat4], rows: &mut Vec<f64>) {
+        rows.clear();
+        for bend in &self.bends {
+            rows.push(bend.bound - bend_value(bend, world));
+        }
+    }
+
     /// The soft limit rows: how far each is from being inside its bound. A
     /// limit that is inside is at zero, and a bound that is not given leaves
     /// its row at zero too.
@@ -2235,6 +2505,8 @@ impl Problem<'_> {
         let world = compose_f64(self.rig, &local)?;
         let equality = self.equality_rows(&local, &world)?;
         let inequality = self.inequality_rows(x, &local);
+        let mut bend = Vec::new();
+        self.bend_rows_into(&world, &mut bend);
         let soft = self.soft_rows(&local);
         let loss = self.loss(x, &local, &world);
         Ok(Evaluation {
@@ -2243,16 +2515,23 @@ impl Problem<'_> {
             loss,
             equality,
             inequality,
+            bend,
             soft,
         })
     }
 
     /// Same evaluation as `evaluate`, writing into `out`'s existing buffers.
-    fn evaluate_into(&self, x: &[f64], out: &mut Evaluation, chain: &mut Vec<DMat4>) -> Result<(), GraphError> {
+    fn evaluate_into(
+        &self,
+        x: &[f64],
+        out: &mut Evaluation,
+        chain: &mut Vec<DMat4>,
+    ) -> Result<(), GraphError> {
         self.poses_into(x, &mut out.local);
         compose_f64_into(self.rig, &out.local, chain, &mut out.world)?;
         self.equality_rows_into(&out.local, &out.world, &mut out.equality)?;
         self.inequality_rows_into(x, &out.local, &mut out.inequality);
+        self.bend_rows_into(&out.world, &mut out.bend);
         self.soft_rows_into(&out.local, &mut out.soft);
         self.loss_into(x, &out.local, &out.world, &mut out.loss);
         Ok(())
@@ -2387,14 +2666,18 @@ impl Problem<'_> {
         let parents = &self.rig.skeleton().parents;
         let to_world_linear = DMat3::from_mat4(dmat4(self.rig.skeleton().to_world));
         ws.parent_linear.clear();
-        ws.parent_linear.extend((0..local.len()).map(|joint| match usize::try_from(parents[joint]) {
-            Ok(parent) if parent < joint => DMat3::from_mat4(world[parent]),
-            _ => to_world_linear,
+        ws.parent_linear.extend((0..local.len()).map(|joint| {
+            match usize::try_from(parents[joint]) {
+                Ok(parent) if parent < joint => DMat3::from_mat4(world[parent]),
+                _ => to_world_linear,
+            }
         }));
         ws.local_quat.clear();
-        ws.local_quat.extend(local.iter().map(|pose| dquat(pose.rotation)));
+        ws.local_quat
+            .extend(local.iter().map(|pose| dquat(pose.rotation)));
         ws.local_r3.clear();
-        ws.local_r3.extend(ws.local_quat.iter().map(|&q| DMat3::from_quat(q)));
+        ws.local_r3
+            .extend(ws.local_quat.iter().map(|&q| DMat3::from_quat(q)));
         ws.local_m4.clear();
         ws.local_m4.extend(local.iter().map(dpose_matrix));
         ws.jl.clear();
@@ -2423,8 +2706,23 @@ impl Problem<'_> {
                     let blocks = &mut ws.blocks_pos;
                     blocks.clear();
                     for &(joint, component, start) in t_groups.iter() {
-                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).to_cols_array()));
+                        let after = if component == IkComponent::Translation {
+                            DMat4::IDENTITY
+                        } else {
+                            after_of(joint, k, parents, local_m4, &mut ws.after_path)
+                        };
+                        blocks.push((
+                            start,
+                            position_jac_of(
+                                parent_linear[joint],
+                                local_r3[joint],
+                                local[joint].scale,
+                                after,
+                                jl[start],
+                                component,
+                            )
+                            .to_cols_array(),
+                        ));
                     }
                     for r in 0..3 {
                         for &(start, cols) in blocks.iter() {
@@ -2441,9 +2739,27 @@ impl Problem<'_> {
                     let weight = f64::from(weight);
                     let blocks = &mut ws.blocks_lin;
                     blocks.clear();
-                    for &(joint, component, start) in groups.iter().filter(|&&(joint, _, _)| affects(self.rig, joint, k)) {
-                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).map(|m| m.to_cols_array())));
+                    for &(joint, component, start) in groups
+                        .iter()
+                        .filter(|&&(joint, _, _)| affects(self.rig, joint, k))
+                    {
+                        let after = if component == IkComponent::Translation {
+                            DMat4::IDENTITY
+                        } else {
+                            after_of(joint, k, parents, local_m4, &mut ws.after_path)
+                        };
+                        blocks.push((
+                            start,
+                            linear_jac_of(
+                                parent_linear[joint],
+                                local_r3[joint],
+                                local[joint].scale,
+                                after,
+                                jl[start],
+                                component,
+                            )
+                            .map(|m| m.to_cols_array()),
+                        ));
                     }
                     for r in 0..9 {
                         for &(start, ref cols) in blocks.iter() {
@@ -2461,7 +2777,8 @@ impl Problem<'_> {
             for &(joint, component, start) in &self.starts_flat {
                 if component == IkComponent::Rotation {
                     let phi = drotation_vector(local_quat[joint] * self.base_rot_conj[joint]);
-                    let cols = ((left_jacobian_inverse(phi) * jl[start]) * reg_weight).to_cols_array();
+                    let cols =
+                        ((left_jacobian_inverse(phi) * jl[start]) * reg_weight).to_cols_array();
                     for r in 0..3 {
                         for a in 0..3 {
                             lb.push(start + a, cols[a * 3 + r]);
@@ -2479,11 +2796,14 @@ impl Problem<'_> {
         if self.warm_weight > 0.0 {
             if self.warm.is_some_and(|warm| warm.len() == x.len()) {
                 let weight = (self.warm_weight as f64).sqrt();
-                for (&(joint, component, start), &before) in self.starts_flat.iter().zip(&self.warm_exp) {
+                for (&(joint, component, start), &before) in
+                    self.starts_flat.iter().zip(&self.warm_exp)
+                {
                     if component == IkComponent::Rotation {
                         let now = local_quat[joint] * self.base_rot_conj[joint];
                         let phi = drotation_vector(now * before.conjugate());
-                        let cols = ((left_jacobian_inverse(phi) * jl[start]) * weight).to_cols_array();
+                        let cols =
+                            ((left_jacobian_inverse(phi) * jl[start]) * weight).to_cols_array();
                         for r in 0..3 {
                             for a in 0..3 {
                                 lb.push(start + a, cols[a * 3 + r]);
@@ -2511,8 +2831,23 @@ impl Problem<'_> {
                     let blocks = &mut ws.blocks_pos;
                     blocks.clear();
                     for &(joint, component, start) in c_groups.iter() {
-                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        blocks.push((start, position_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component).to_cols_array()));
+                        let after = if component == IkComponent::Translation {
+                            DMat4::IDENTITY
+                        } else {
+                            after_of(joint, k, parents, local_m4, &mut ws.after_path)
+                        };
+                        blocks.push((
+                            start,
+                            position_jac_of(
+                                parent_linear[joint],
+                                local_r3[joint],
+                                local[joint].scale,
+                                after,
+                                jl[start],
+                                component,
+                            )
+                            .to_cols_array(),
+                        ));
                     }
                     for r in 0..3 {
                         for &(start, cols) in blocks.iter() {
@@ -2532,13 +2867,23 @@ impl Problem<'_> {
                     let j_inv = left_jacobian_inverse(phi);
                     ws.blocks_ori.clear();
                     for &(joint, component, start) in c_groups.iter() {
-                        let after = if component == IkComponent::Translation { DMat4::IDENTITY } else { after_of(joint, k, parents, local_m4, &mut ws.after_path) };
-                        let lin = linear_jac_of(parent_linear[joint], local_r3[joint], local[joint].scale, after, jl[start], component);
+                        let after = if component == IkComponent::Translation {
+                            DMat4::IDENTITY
+                        } else {
+                            after_of(joint, k, parents, local_m4, &mut ws.after_path)
+                        };
+                        let lin = linear_jac_of(
+                            parent_linear[joint],
+                            local_r3[joint],
+                            local[joint].scale,
+                            after,
+                            jl[start],
+                            component,
+                        );
                         let mut dphi_cols = [[0.0; 3]; 3];
                         for a in 0..3 {
                             let m = (lin[a] * basis_inv * r_c_t).to_cols_array();
-                            let omega =
-                                DVec3::new(m[5] - m[7], m[6] - m[2], m[1] - m[3]) * 0.5;
+                            let omega = DVec3::new(m[5] - m[7], m[6] - m[2], m[1] - m[3]) * 0.5;
                             dphi_cols[a] = (j_inv * omega).to_array();
                         }
                         ws.blocks_ori.push((start, dphi_cols));
@@ -2570,7 +2915,9 @@ impl Problem<'_> {
         let mut ib = SparseBuilder::begin(&mut ws.inequality);
         for limit in &self.limits {
             match *limit {
-                ResolvedLimit::Axis { index, min, max, .. } => {
+                ResolvedLimit::Axis {
+                    index, min, max, ..
+                } => {
                     if min.is_some() {
                         ib.push(index, -1.0);
                         ib.end_row();
@@ -2587,14 +2934,17 @@ impl Problem<'_> {
                     min,
                     max,
                 } => {
-                    let row_derivative = self
-                        .starts
-                        .get(&(joint, IkComponent::Rotation))
-                        .map(|&start| {
-                            let phi = drotation_vector(rest.conjugate() * local_quat[joint]);
-                            let cols = (left_jacobian_inverse(phi) * DMat3::from_quat(rest).transpose() * jl[start]).to_cols_array();
-                            (start, [cols[axis], cols[3 + axis], cols[6 + axis]])
-                        });
+                    let row_derivative =
+                        self.starts
+                            .get(&(joint, IkComponent::Rotation))
+                            .map(|&start| {
+                                let phi = drotation_vector(rest.conjugate() * local_quat[joint]);
+                                let cols = (left_jacobian_inverse(phi)
+                                    * DMat3::from_quat(rest).transpose()
+                                    * jl[start])
+                                    .to_cols_array();
+                                (start, [cols[axis], cols[3 + axis], cols[6 + axis]])
+                            });
                     if min.is_some() {
                         if let Some((start, d)) = row_derivative {
                             for a in 0..3 {
@@ -2616,6 +2966,52 @@ impl Problem<'_> {
         }
         ib.finish(inequality_len);
 
+        let bend_len = evaluation.bend.len();
+        let mut bb = SparseBuilder::begin(&mut ws.bend);
+        for (index, bend) in self.bends.iter().enumerate() {
+            let [root, middle, end] = bend.chain;
+            let d_upper = world[middle].w_axis.truncate() - world[root].w_axis.truncate();
+            let d_lower = world[end].w_axis.truncate() - world[middle].w_axis.truncate();
+            let length_upper = d_upper.length().max(1.0e-12);
+            let length_lower = d_lower.length().max(1.0e-12);
+            let u = d_upper / length_upper;
+            let v = d_lower / length_lower;
+            let project_u =
+                (DMat3::IDENTITY - DMat3::from_cols(u * u.x, u * u.y, u * u.z)) / length_upper;
+            let project_v =
+                (DMat3::IDENTITY - DMat3::from_cols(v * v.x, v * v.y, v * v.z)) / length_lower;
+            let skew_u = skew(u);
+            let skew_v = skew(v);
+            for &(joint, component, start) in &self.bend_groups[index] {
+                let position_block = |target: usize, path: &mut Vec<usize>| {
+                    let after = if component == IkComponent::Translation {
+                        DMat4::IDENTITY
+                    } else {
+                        after_of(joint, target, parents, local_m4, path)
+                    };
+                    position_jac_of(
+                        parent_linear[joint],
+                        local_r3[joint],
+                        local[joint].scale,
+                        after,
+                        jl[start],
+                        component,
+                    )
+                };
+                let j_root = position_block(root, &mut ws.after_path);
+                let j_middle = position_block(middle, &mut ws.after_path);
+                let j_end = position_block(end, &mut ws.after_path);
+                let derivative = -skew_v * (project_u * (j_middle - j_root))
+                    + skew_u * (project_v * (j_end - j_middle));
+                let d_value = derivative.transpose() * bend.axis;
+                for a in 0..3 {
+                    bb.push(start + a, -d_value[a]);
+                }
+            }
+            bb.end_row();
+        }
+        bb.finish(bend_len);
+
         // Soft limit rows: swing and twist hinges. A limit inside its bounds
         // has zero rows and zero derivatives.
         let soft_len = evaluation.soft.len();
@@ -2623,24 +3019,43 @@ impl Problem<'_> {
         for (index, limit) in self.soft.iter().enumerate() {
             let base_row = index * ROWS_PER_SOFT_LIMIT;
             let active = |offset: usize| evaluation.soft[base_row + offset] > 0.0;
-            let start = self.starts.get(&(limit.joint, IkComponent::Rotation)).copied();
+            let start = self
+                .starts
+                .get(&(limit.joint, IkComponent::Rotation))
+                .copied();
             let compute = |start: usize| -> (DVec3, DVec3) {
                 let change = limit.rest.conjugate() * local_quat[limit.joint];
                 let phi = drotation_vector(change);
-                let j_phi_t = (left_jacobian_inverse(phi) * DMat3::from_quat(limit.rest).transpose() * jl[start]).transpose();
+                let j_phi_t = (left_jacobian_inverse(phi)
+                    * DMat3::from_quat(limit.rest).transpose()
+                    * jl[start])
+                    .transpose();
                 let (d_swing, d_twist) = swing_twist_jacobian(phi, limit.axis);
                 (j_phi_t * d_swing, j_phi_t * d_twist)
             };
             let rows = match start {
-                Some(start) if evaluation.soft[base_row..base_row + ROWS_PER_SOFT_LIMIT]
-                    .iter()
-                    .any(|&row| row > 0.0) =>
+                Some(start)
+                    if evaluation.soft[base_row..base_row + ROWS_PER_SOFT_LIMIT]
+                        .iter()
+                        .any(|&row| row > 0.0) =>
                 {
                     let (swing, twist) = compute(start);
                     [
-                        if active(0) { swing.to_array() } else { [0.0; 3] },
-                        if active(1) { (twist * -1.0).to_array() } else { [0.0; 3] },
-                        if active(2) { twist.to_array() } else { [0.0; 3] },
+                        if active(0) {
+                            swing.to_array()
+                        } else {
+                            [0.0; 3]
+                        },
+                        if active(1) {
+                            (twist * -1.0).to_array()
+                        } else {
+                            [0.0; 3]
+                        },
+                        if active(2) {
+                            twist.to_array()
+                        } else {
+                            [0.0; 3]
+                        },
                     ]
                 }
                 _ => [[0.0; 3]; ROWS_PER_SOFT_LIMIT],
@@ -2655,7 +3070,6 @@ impl Problem<'_> {
             }
         }
         sb.finish(soft_len);
-
     }
 
     /// The rows' Jacobians by central differences, for checking the analytic
@@ -2697,9 +3111,8 @@ impl Problem<'_> {
         };
         let n = self.variables.len();
         let base = raw(x);
-        let mut out: [Vec<Vec<f64>>; 4] = std::array::from_fn(|b| {
-            vec![vec![0.0; n]; base[b].len()]
-        });
+        let mut out: [Vec<Vec<f64>>; 4] =
+            std::array::from_fn(|b| vec![vec![0.0; n]; base[b].len()]);
         for index in 0..n {
             let mut plus = x.to_vec();
             plus[index] += FINITE_DIFFERENCE;
@@ -2709,8 +3122,7 @@ impl Problem<'_> {
             let minus = raw(&minus);
             for b in 0..4 {
                 for k in 0..out[b].len() {
-                    out[b][k][index] =
-                        (plus[b][k] - minus[b][k]) / (2.0 * FINITE_DIFFERENCE);
+                    out[b][k][index] = (plus[b][k] - minus[b][k]) / (2.0 * FINITE_DIFFERENCE);
                 }
             }
         }
@@ -2719,7 +3131,13 @@ impl Problem<'_> {
     }
 }
 
-fn after_of(joint: usize, k: usize, parents: &[i32], local_m4: &[DMat4], path: &mut Vec<usize>) -> DMat4 {
+fn after_of(
+    joint: usize,
+    k: usize,
+    parents: &[i32],
+    local_m4: &[DMat4],
+    path: &mut Vec<usize>,
+) -> DMat4 {
     path.clear();
     let mut node = k;
     while node != joint {
@@ -2823,12 +3241,15 @@ fn compose_f64(rig: &Rig, local: &[JointPose]) -> Result<Vec<DMat4>, GraphError>
         dmat4(rig.skeleton().to_world),
         local,
     )
-    .map_err(|()| {
-        GraphError::Config("ik_general produced a non-finite joint transform".to_owned())
-    })
+    .map_err(|()| GraphError::Config("ik_general produced a non-finite joint transform".to_owned()))
 }
 
-fn compose_f64_into(rig: &Rig, local: &[JointPose], chain: &mut Vec<DMat4>, world: &mut Vec<DMat4>) -> Result<(), GraphError> {
+fn compose_f64_into(
+    rig: &Rig,
+    local: &[JointPose],
+    chain: &mut Vec<DMat4>,
+    world: &mut Vec<DMat4>,
+) -> Result<(), GraphError> {
     let definition = rig.skeleton();
     let to_world = dmat4(definition.to_world);
     chain.clear();
@@ -2878,8 +3299,10 @@ fn orientation_error_with_inv(world: DMat4, basis_inv: DMat3) -> Option<DVec3> {
     }
     let rotation = DQuat::from_mat3(&change).normalize();
     let got = DMat3::from_quat(rotation).to_cols_array();
-    (got.iter().zip(columns).all(|(got, want)| (got - want).abs() <= 1.0e-3))
-        .then(|| drotation_vector(rotation))
+    (got.iter()
+        .zip(columns)
+        .all(|(got, want)| (got - want).abs() <= 1.0e-3))
+    .then(|| drotation_vector(rotation))
 }
 
 /// How far a world linear map is from the basis an orientation target asks
@@ -2955,6 +3378,7 @@ fn same_rotation(left: [f64; 4], right: [f64; 4]) -> bool {
 fn merit(
     evaluation: &Evaluation,
     mu: f64,
+    guide_mu: f64,
     soft_weight: &[f64],
     lambda: &[f64],
     rho: f64,
@@ -2968,6 +3392,18 @@ fn merit(
             -mu * slack.max(SLACK).ln() + (mu / SLACK) * (-slack).max(0.0)
         })
         .sum::<f64>();
+    let guide = if guide_mu > 0.0 {
+        evaluation
+            .bend
+            .iter()
+            .map(|&row| {
+                let slack = -row;
+                -guide_mu * slack.max(SLACK).ln() + (guide_mu / SLACK) * (-slack).max(0.0)
+            })
+            .sum::<f64>()
+    } else {
+        0.0
+    };
     let soft = evaluation
         .soft
         .iter()
@@ -2980,7 +3416,7 @@ fn merit(
         .zip(lambda)
         .map(|(&row, &multiplier)| multiplier * row + 0.5 * rho * row * row)
         .sum::<f64>();
-    loss + barrier + soft + constraints
+    loss + barrier + guide + soft + constraints
 }
 
 /// The Gauss–Newton step with the equality rows held exactly: the minimizer
@@ -3008,7 +3444,8 @@ fn projected_step<'a>(
         return None;
     }
     ws.kept.clear();
-    ws.kept.extend((0..p).filter(|&k| squared_norm(equality.row(k).1) > 1.0e-18));
+    ws.kept
+        .extend((0..p).filter(|&k| squared_norm(equality.row(k).1) > 1.0e-18));
     ws.lambda.clear();
     ws.lambda.resize(p, 0.0);
     ws.lambda.fill(0.0);
@@ -3174,6 +3611,7 @@ impl Node for IkGeneral {
             .chain(self.limits.iter().map(|limit| match limit {
                 IkLimit::Axes { joint, .. } | IkLimit::SwingTwist { joint, .. } => *joint,
             }))
+            .chain(self.bend_guides.iter().flat_map(|guide| guide.chain))
             .any(|joint| joint >= joint_count);
         if out_of_range {
             return Err(GraphError::UnknownJoint("#out of range".to_owned()));
@@ -3208,6 +3646,18 @@ impl Node for IkGeneral {
             }
             let targets = self.resolve_targets(&input, &placed, time, &references)?;
             let equalities = self.resolve_constraints(&input, &placed, time, &references)?;
+            let mut bend_poles = Vec::with_capacity(self.bend_guides.len());
+            for guide in &self.bend_guides {
+                let direction = match &guide.pole {
+                    Pole::Direction(direction) => direction.as_dvec3().normalize_or_zero(),
+                    Pole::Toward(anchor) => {
+                        let point = anchor.resolve(&input, &placed, time)?;
+                        let root = placed.world[guide.chain[0]].w_axis.truncate();
+                        (point - root).as_dvec3().normalize_or_zero()
+                    }
+                };
+                bend_poles.push(direction);
+            }
             // A bone a layer before placed goes back to the offset the
             // animation gives it, whether or not there is anything to solve at
             // this time: the limb keeps its length either way, and a placement
@@ -3237,11 +3687,18 @@ impl Node for IkGeneral {
                 equalities.clone(),
                 time,
                 warm.as_deref(),
+                &bend_poles,
             ) {
                 Ok(answer) => answer,
-                Err(_) if warm.is_some() => {
-                    self.solve_at(input.rig, &base, targets, equalities, time, None)?
-                }
+                Err(_) if warm.is_some() => self.solve_at(
+                    input.rig,
+                    &base,
+                    targets,
+                    equalities,
+                    time,
+                    None,
+                    &bend_poles,
+                )?,
                 Err(error) => return Err(error),
             };
             solve_time += solve_start.elapsed();
@@ -3273,9 +3730,13 @@ impl Node for IkGeneral {
                                 before.translation,
                             ) =>
                         {
-                            output.delta.key_translation(joint, time, before.translation);
+                            output
+                                .delta
+                                .key_translation(joint, time, before.translation);
                         }
-                        IkComponent::Rotation if !same_rotation(before.rotation, after.rotation) => {
+                        IkComponent::Rotation
+                            if !same_rotation(before.rotation, after.rotation) =>
+                        {
                             output.delta.key_rotation(joint, time, after.rotation);
                         }
                         IkComponent::Scale if !same_translation(before.scale, after.scale) => {
@@ -3340,7 +3801,12 @@ mod tests {
         let scene = scene(rest, true);
         let rig = Rig::new(scene.skeletons[0].clone(), MainAxes::default());
         let animation = Animation::of(&scene, 0);
-        assert!(animation.tracks().iter().all(|track| track.rotations.times == [0.0]));
+        assert!(
+            animation
+                .tracks()
+                .iter()
+                .all(|track| track.rotations.times == [0.0])
+        );
         (rig, animation)
     }
 
@@ -3758,10 +4224,7 @@ mod tests {
         let mut delta = Delta::new();
         delta.place(1, 0.0, [1.0, 0.0, 1.0]);
         placed.apply(&delta);
-        assert_eq!(
-            placed.local(&rig, 1, 0.0).translation,
-            [1.0, 0.0, 1.0]
-        );
+        assert_eq!(placed.local(&rig, 1, 0.0).translation, [1.0, 0.0, 1.0]);
 
         let target = Vec3::new(0.0, 1.0, 0.0);
         let node = IkGeneral {
@@ -3829,15 +4292,14 @@ mod tests {
         );
         assert_eq!(keys[&2].translation().values, vec![[0.0, 0.0, 1.0]]);
         assert!(
-            keys.get(&1).map_or(true, |keys| keys.translation().times.is_empty()),
+            keys.get(&1)
+                .map_or(true, |keys| keys.translation().times.is_empty()),
             "J1's offset is the animation's already"
         );
         let local = solved_local(&rig, &placed, &output, 0.0);
         assert_eq!(local[0].translation, [1.0, 0.0, 0.0]);
         let world = compose(&rig, &local).unwrap();
-        assert!(
-            (world[2].w_axis.truncate() - Vec3::new(2.0, 1.0, 0.0)).length() < 1.0e-4
-        );
+        assert!((world[2].w_axis.truncate() - Vec3::new(2.0, 1.0, 0.0)).length() < 1.0e-4);
     }
 
     /// A `path` anchor is where it says at each time: the same solve reaches
@@ -3875,7 +4337,8 @@ mod tests {
                     controllers: &Controllers::new(),
                     times: &[time],
                     first: time,
-                })                .expect("the solve");
+                })
+                .expect("the solve");
             let local = solved_local(&rig, &animation, &output, time);
             let world = compose(&rig, &local).unwrap();
             assert!(
@@ -3961,7 +4424,7 @@ mod tests {
             constraints: vec![IkConstraint::Orientation {
                 joint: 0,
                 orientation: Orientation::World(basis),
-                }],
+            }],
             ..IkGeneral::default()
         };
         let output = apply(&rig, &animation, &node, &[0.0]);
@@ -3998,7 +4461,10 @@ mod tests {
         let local = solved_local(&rig, &animation, &output, 0.0);
         let change = change_from_rest(&rig, &local, 0);
         assert!((change.x as f64 - bound).abs() < 1.0e-3, "{change:?}");
-        assert!(change.y.abs() < 1.0e-3 && change.z.abs() < 1.0e-3, "{change:?}");
+        assert!(
+            change.y.abs() < 1.0e-3 && change.z.abs() < 1.0e-3,
+            "{change:?}"
+        );
         // The target needed a quarter turn; the bone stopped short of it.
         let world = compose(&rig, &local).unwrap();
         assert!((world[1].w_axis.truncate() + Vec3::Y).length() > 0.9);
@@ -4168,7 +4634,7 @@ mod tests {
 
     #[test]
     fn json_config_builds_the_general_node() {
-        let (rig, _) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        let (_rig, _) = fixture(&[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
         let config = GraphConfig::from_json(
             r#"{
               "times": {"start": 0, "end": 2, "step": 1},
@@ -4227,7 +4693,11 @@ mod tests {
         assert_eq!(residual.time, 0.0);
         assert_eq!(residual.joint, 1);
         assert_eq!(residual.kind, ResidualKind::PositionTarget);
-        assert!(residual.error < 1.0e-3, "the target is met to {}", residual.error);
+        assert!(
+            residual.error < 1.0e-3,
+            "the target is met to {}",
+            residual.error
+        );
     }
 
     #[test]
@@ -4361,7 +4831,11 @@ mod tests {
             .collect::<Vec<_>>();
         errors.sort_by(f64::total_cmp);
         assert_eq!(errors.len(), 2);
-        assert!(errors[0] < 1.0e-3, "the higher target is met: {}", errors[0]);
+        assert!(
+            errors[0] < 1.0e-3,
+            "the higher target is met: {}",
+            errors[0]
+        );
         let apart = (high - low).length() as f64;
         assert!(
             (errors[1] - apart).abs() < 1.0e-2,
@@ -4581,19 +5055,22 @@ mod tests {
             let warm: Vec<f64> = (0..node.variables().len())
                 .map(|i| 0.03 * (i as f64 - 5.0))
                 .collect();
-            let mut problem = node.program(
-                &rig,
-                &base,
-                targets,
-                equalities,
-                soft,
-                Some(&warm),
-                node.regularization,
-                node.warm_weight,
-                None,
-                CONSTRAINT_PENALTY,
-                false,
-            );
+            let mut problem = node
+                .program(
+                    &rig,
+                    &base,
+                    targets,
+                    equalities,
+                    soft,
+                    Some(&warm),
+                    node.regularization,
+                    node.warm_weight,
+                    None,
+                    CONSTRAINT_PENALTY,
+                    false,
+                    &[],
+                )
+                .unwrap();
             problem.param_rot[2] =
                 dexponential(DVec3::new(0.25, -0.15, 0.1)) * problem.param_rot[2];
 
@@ -4622,7 +5099,10 @@ mod tests {
                 let analytic = problem.columns(&x, &eval);
                 let numeric = problem.numeric_columns(&x);
                 let mut failures = Vec::new();
-                let check = |name: &str, sparse: &SparseRows, cols: &[Vec<f64>], failures: &mut Vec<String>| {
+                let check = |name: &str,
+                             sparse: &SparseRows,
+                             cols: &[Vec<f64>],
+                             failures: &mut Vec<String>| {
                     assert_eq!(sparse.row_count(), cols.len());
                     for (r, row) in cols.iter().enumerate() {
                         let (cs, vs) = sparse.row(r);
@@ -4643,7 +5123,12 @@ mod tests {
                 };
                 check("loss", &analytic.loss, &numeric.0, &mut failures);
                 check("equality", &analytic.equality, &numeric.1, &mut failures);
-                check("inequality", &analytic.inequality, &numeric.2, &mut failures);
+                check(
+                    "inequality",
+                    &analytic.inequality,
+                    &numeric.2,
+                    &mut failures,
+                );
                 check("soft", &analytic.soft, &numeric.3, &mut failures);
                 assert!(
                     failures.is_empty(),
@@ -4654,10 +5139,4 @@ mod tests {
             }
         }
     }
-
-
-
-
-
-
 }

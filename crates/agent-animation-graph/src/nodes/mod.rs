@@ -5,9 +5,9 @@ mod blendshape;
 mod freeze;
 mod ik2bone;
 mod ikgeneral;
+mod r#move;
 mod pin;
 mod pivot;
-mod r#move;
 mod turn;
 
 pub use aim::Aim;
@@ -15,12 +15,12 @@ pub use blendshape::Blendshape;
 pub use freeze::Freeze;
 pub use ik2bone::Ik2Bone;
 pub use ikgeneral::{
-    DEFAULT_SOFT_LIMIT_WEIGHT, IkComponent, IkConstraint, IkGeneral, IkLimit, IkLimits, IkParameter,
-    IkTarget,
+    DEFAULT_BEND_GUIDE_MARGIN, DEFAULT_SOFT_LIMIT_WEIGHT, IkBendGuide, IkComponent, IkConstraint,
+    IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget,
 };
+pub use r#move::Move;
 pub use pin::{Orientation, Pin};
 pub use pivot::Pivot;
-pub use r#move::Move;
 pub use turn::Turn;
 
 use agent_usd::JointPose;
@@ -41,8 +41,10 @@ pub(crate) fn emit(
     parent_world: Mat4,
 ) {
     if let Some(name) = name {
-        output
-            .controllers
-            .insert(name.clone(), time, rig.controllers(joint, local, parent_world));
+        output.controllers.insert(
+            name.clone(),
+            time,
+            rig.controllers(joint, local, parent_world),
+        );
     }
 }

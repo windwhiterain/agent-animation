@@ -58,7 +58,15 @@ impl Node for Turn {
             };
             output.delta.key_rotation(self.joint, time, rotation);
             let turned = JointPose { rotation, ..local };
-            emit(&mut output, &self.emit, rig, self.joint, time, turned, parent);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.joint,
+                time,
+                turned,
+                parent,
+            );
         }
         Ok(output)
     }

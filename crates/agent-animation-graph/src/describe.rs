@@ -122,7 +122,11 @@ pub fn describe(
             let count = definition.joints.len();
             let rest = rest_world(definition);
             let bind = (0..count)
-                .map(|joint| (definition.to_world * definition.bind[joint]).w_axis.truncate())
+                .map(|joint| {
+                    (definition.to_world * definition.bind[joint])
+                        .w_axis
+                        .truncate()
+                })
                 .collect::<Vec<_>>();
             let joints = (0..count)
                 .map(|joint| {

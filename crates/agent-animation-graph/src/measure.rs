@@ -52,7 +52,10 @@ pub fn measure(
             joint: joint(name)?,
             to: Vec3::from_array(*to),
         },
-        Measure::Height { joint: name, ground } => Probe::Height {
+        Measure::Height {
+            joint: name,
+            ground,
+        } => Probe::Height {
             joint: joint(name)?,
             ground: *ground,
         },
@@ -79,9 +82,9 @@ pub fn measure(
             Probe::Distance { joint, to } => at(*joint).distance(*to),
             Probe::Height { joint, ground } => at(*joint).z - ground,
             Probe::Between { a, b } => at(*a).distance(at(*b)),
-            Probe::Angle { a, b, c } => {
-                (at(*a) - at(*b)).angle_between(at(*c) - at(*b)).to_degrees()
-            }
+            Probe::Angle { a, b, c } => (at(*a) - at(*b))
+                .angle_between(at(*c) - at(*b))
+                .to_degrees(),
             Probe::Weight { channel } => animation.channel(*channel, time),
         };
         samples.push((time, value));

@@ -72,16 +72,20 @@ impl Controllers {
 
 /// Where a handle is in the world: the end point of its R3 controller.
 pub fn world_position(controllers: &[Controller]) -> Option<Vec3> {
-    controllers.iter().find_map(|controller| match controller.data {
-        DataEnum::R3 { context, data } => Some(context.to_world(data.translation)),
-        DataEnum::SO3 { .. } | DataEnum::R1 { .. } => None,
-    })
+    controllers
+        .iter()
+        .find_map(|controller| match controller.data {
+            DataEnum::R3 { context, data } => Some(context.to_world(data.translation)),
+            DataEnum::SO3 { .. } | DataEnum::R1 { .. } => None,
+        })
 }
 
 /// Which way a handle faces: the world basis its SO3 controller stands for.
 pub fn world_basis(controllers: &[Controller]) -> Option<Mat3> {
-    controllers.iter().find_map(|controller| match controller.data {
-        DataEnum::SO3 { context, data } => Some(context.world(data.rotation.normalize())),
-        DataEnum::R3 { .. } | DataEnum::R1 { .. } => None,
-    })
+    controllers
+        .iter()
+        .find_map(|controller| match controller.data {
+            DataEnum::SO3 { context, data } => Some(context.world(data.rotation.normalize())),
+            DataEnum::R3 { .. } | DataEnum::R1 { .. } => None,
+        })
 }

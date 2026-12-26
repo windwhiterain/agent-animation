@@ -90,19 +90,110 @@ const HINGE: [f32; 3] = [1.0, 0.0, 0.0];
 /// overhead is at the end of its swing, so the arms are given more than the
 /// half turn they need.
 const LIMIT_ROOMS: &[(&str, Limit)] = &[
-    ("Hips", Limit { axis: None, swing: Some(2.4), twist: (-3.2, 3.2) }),
-    ("LArm", Limit { axis: None, swing: Some(3.4), twist: (-2.6, 2.6) }),
-    ("LElbow", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (-0.15, 2.7) }),
-    ("LHand", Limit { axis: None, swing: Some(1.6), twist: (-1.2, 1.2) }),
-    ("RArm", Limit { axis: None, swing: Some(3.4), twist: (-2.6, 2.6) }),
-    ("RElbow", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (-0.15, 2.7) }),
-    ("RHand", Limit { axis: None, swing: Some(1.6), twist: (-1.2, 1.2) }),
-    ("LLeg", Limit { axis: None, swing: Some(2.6), twist: (-1.0, 1.0) }),
-    ("LKnee", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (0.0, 2.9) }),
-    ("LFoot", Limit { axis: None, swing: Some(1.75), twist: (-1.1, 1.1) }),
-    ("RLeg", Limit { axis: None, swing: Some(2.6), twist: (-1.0, 1.0) }),
-    ("RKnee", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (0.0, 2.9) }),
-    ("RFoot", Limit { axis: None, swing: Some(1.75), twist: (-1.1, 1.1) }),
+    (
+        "Hips",
+        Limit {
+            axis: None,
+            swing: Some(2.4),
+            twist: (-3.2, 3.2),
+        },
+    ),
+    (
+        "LArm",
+        Limit {
+            axis: None,
+            swing: Some(3.4),
+            twist: (-2.6, 2.6),
+        },
+    ),
+    (
+        "LElbow",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (-0.15, 2.7),
+        },
+    ),
+    (
+        "LHand",
+        Limit {
+            axis: None,
+            swing: Some(1.6),
+            twist: (-1.2, 1.2),
+        },
+    ),
+    (
+        "RArm",
+        Limit {
+            axis: None,
+            swing: Some(3.4),
+            twist: (-2.6, 2.6),
+        },
+    ),
+    (
+        "RElbow",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (-0.15, 2.7),
+        },
+    ),
+    (
+        "RHand",
+        Limit {
+            axis: None,
+            swing: Some(1.6),
+            twist: (-1.2, 1.2),
+        },
+    ),
+    (
+        "LLeg",
+        Limit {
+            axis: None,
+            swing: Some(2.6),
+            twist: (-1.0, 1.0),
+        },
+    ),
+    (
+        "LKnee",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (0.0, 2.9),
+        },
+    ),
+    (
+        "LFoot",
+        Limit {
+            axis: None,
+            swing: Some(1.75),
+            twist: (-1.1, 1.1),
+        },
+    ),
+    (
+        "RLeg",
+        Limit {
+            axis: None,
+            swing: Some(2.6),
+            twist: (-1.0, 1.0),
+        },
+    ),
+    (
+        "RKnee",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (0.0, 2.9),
+        },
+    ),
+    (
+        "RFoot",
+        Limit {
+            axis: None,
+            swing: Some(1.75),
+            twist: (-1.1, 1.1),
+        },
+    ),
 ];
 
 /// Where the body hangs and where the rings are: everything the graph's
@@ -119,8 +210,12 @@ struct Body {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args().skip(1).filter(|argument| argument != "--json");
-    let json = std::env::args().skip(1).any(|argument| argument == "--json");
+    let mut arguments = std::env::args()
+        .skip(1)
+        .filter(|argument| argument != "--json");
+    let json = std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--json");
     let source = arguments
         .next()
         .unwrap_or_else(|| "examples/HumanFemale.walk.usdc".to_owned());
@@ -140,9 +235,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "rings at ({:.1}, {:.1}, {:.1}) and ({:.1}, {:.1}, {:.1}); the chain from a ring to an ankle reaches {:.1} cm on the left, {:.1} on the right",
-        body.ring[LEFT].x, body.ring[LEFT].y, body.ring[LEFT].z,
-        body.ring[RIGHT].x, body.ring[RIGHT].y, body.ring[RIGHT].z,
-        body.chain[LEFT], body.chain[RIGHT],
+        body.ring[LEFT].x,
+        body.ring[LEFT].y,
+        body.ring[LEFT].z,
+        body.ring[RIGHT].x,
+        body.ring[RIGHT].y,
+        body.ring[RIGHT].z,
+        body.chain[LEFT],
+        body.chain[RIGHT],
     );
 
     std::fs::copy(&source, &output)?;
@@ -325,6 +425,7 @@ fn graph(body: &Body, source: &str) -> GraphConfig {
                 targets,
                 constraints,
                 limits,
+                bend_guides: Vec::new(),
                 iterations: 2048,
                 tolerance: 0.001,
                 damping: 0.001,
@@ -347,8 +448,14 @@ fn report_swing(
     stack: &agent_animation_graph::Stack,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let layer = stack.layers().last().ok_or("the graph composed no layer")?;
-    let hand = [rig.joint("LHand").unwrap_or(0), rig.joint("RHand").unwrap_or(0)];
-    let foot = [rig.joint("LFoot").unwrap_or(0), rig.joint("RFoot").unwrap_or(0)];
+    let hand = [
+        rig.joint("LHand").unwrap_or(0),
+        rig.joint("RHand").unwrap_or(0),
+    ];
+    let foot = [
+        rig.joint("LFoot").unwrap_or(0),
+        rig.joint("RFoot").unwrap_or(0),
+    ];
     let at = |time: f64| {
         move |joint: usize, kind: ResidualKind| -> f64 {
             layer

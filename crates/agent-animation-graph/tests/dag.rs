@@ -10,7 +10,13 @@ fn translation(z: f64) -> Mat4 {
     Mat4::from_translation(glam::Vec3::new(0.0, 0.0, z as f32))
 }
 
-fn skeleton(path: &str, joints: &[&str], parents: &[i32], rest: &[f64], to_world: Mat4) -> SkeletonDef {
+fn skeleton(
+    path: &str,
+    joints: &[&str],
+    parents: &[i32],
+    rest: &[f64],
+    to_world: Mat4,
+) -> SkeletonDef {
     SkeletonDef {
         path: path.to_owned(),
         joints: joints.iter().map(|name| (*name).to_owned()).collect(),
@@ -144,7 +150,8 @@ fn missing_id_and_missing_input_and_unknown_input_are_errors() {
     let missing_input = r#"{ "nodes": [{ "id": "a", "type": "import", "asset": "a.usda" }, { "id": "f", "type": "freeze", "at": 0 }] }"#;
     assert!(GraphConfig::from_json(missing_input).is_err());
 
-    let unknown_input = r#"{ "nodes": [{ "id": "f", "type": "freeze", "input": "nope", "at": 0 }] }"#;
+    let unknown_input =
+        r#"{ "nodes": [{ "id": "f", "type": "freeze", "input": "nope", "at": 0 }] }"#;
     assert!(GraphConfig::from_json(unknown_input).is_err());
 
     let cycle = r#"{ "nodes": [
@@ -224,8 +231,12 @@ fn merge_concatenates_skeletons_and_animations_and_folds_to_world() {
     let original = Animation::of(&b, 0);
     let original_rig = Rig::new(b.skeletons[0].clone(), Default::default());
     for time in [5.0, 15.0] {
-        let before = original.pose(&original_rig, time).world[0].w_axis.truncate();
-        let after = stack.animation().pose(stack.rig(), time).world[2].w_axis.truncate();
+        let before = original.pose(&original_rig, time).world[0]
+            .w_axis
+            .truncate();
+        let after = stack.animation().pose(stack.rig(), time).world[2]
+            .w_axis
+            .truncate();
         assert!(
             (before - after).length() < 1.0e-3,
             "at {time}: {before} vs {after}"
@@ -233,7 +244,9 @@ fn merge_concatenates_skeletons_and_animations_and_folds_to_world() {
     }
     assert_eq!(
         stack.times(),
-        &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+        &[
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0
+        ]
     );
 }
 
@@ -243,7 +256,10 @@ fn topological_order_does_not_depend_on_node_order() {
     let forward = compose(&a, &b, "forward");
     let shuffled = compose(&a, &b, "shuffled");
     assert_eq!(forward.animation(), shuffled.animation());
-    assert_eq!(forward.rig().skeleton().joints, shuffled.rig().skeleton().joints);
+    assert_eq!(
+        forward.rig().skeleton().joints,
+        shuffled.rig().skeleton().joints
+    );
 }
 
 /// A merged flow remembers which parts its joints came from, addresses them by
@@ -268,9 +284,15 @@ fn a_merged_flow_keeps_its_parts_and_qualified_names() {
 
     let rig = stack.rig();
     assert_eq!(rig.joint("a:A1"), Some(1));
-    assert_eq!(rig.joint("a:A1").and_then(|joint| Some(rig.name(joint))), Some("A1"));
+    assert_eq!(
+        rig.joint("a:A1").and_then(|joint| Some(rig.name(joint))),
+        Some("A1")
+    );
     assert_eq!(rig.joint("b:B0"), Some(2));
-    assert_eq!(rig.joint("b:B0").and_then(|joint| Some(rig.name(joint))), Some("B0"));
+    assert_eq!(
+        rig.joint("b:B0").and_then(|joint| Some(rig.name(joint))),
+        Some("B0")
+    );
 
     // The second part's animation, un-folded into its own skeleton frame,
     // evaluates to the world pose the original asset had.
@@ -303,7 +325,11 @@ fn two_parts_with_the_same_joint_names_are_addressed_by_their_import_id() {
     shared.clips[0].joints = vec!["A0".into(), "A1".into()];
     let stack = compose(&a, &shared, "forward");
     let rig = stack.rig();
-    assert_eq!(rig.joint("A0"), Some(0), "an unqualified name stays the first part's");
+    assert_eq!(
+        rig.joint("A0"),
+        Some(0),
+        "an unqualified name stays the first part's"
+    );
     assert_eq!(rig.joint("a:A0"), Some(0));
     assert_eq!(rig.joint("b:A0"), Some(2));
     assert_eq!(rig.joint("b:A1"), Some(3));

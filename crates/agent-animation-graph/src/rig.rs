@@ -67,8 +67,7 @@ impl Rig {
                 let Some(name) = self.skeleton.joints.get(global) else {
                     continue;
                 };
-                self.qualified
-                    .insert(format!("{}:{name}", part.id), global);
+                self.qualified.insert(format!("{}:{name}", part.id), global);
                 let short = name.rsplit('/').next().unwrap_or(name);
                 self.qualified
                     .entry(format!("{}:{short}", part.id))

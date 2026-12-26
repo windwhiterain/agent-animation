@@ -47,7 +47,15 @@ impl Node for Pivot {
             let turned = unplace(rig, self.joint, local, parent, world)?;
             output.delta.place(self.joint, time, turned.translation);
             output.delta.key_rotation(self.joint, time, turned.rotation);
-            emit(&mut output, &self.emit, rig, self.joint, time, turned, parent);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.joint,
+                time,
+                turned,
+                parent,
+            );
         }
         Ok(output)
     }

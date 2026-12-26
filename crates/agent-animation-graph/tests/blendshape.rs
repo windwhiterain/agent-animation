@@ -79,11 +79,8 @@ fn the_asset_speaks_its_face_and_the_graph_reads_it() {
 
     // A channel nobody keys holds the expression the clip's rest sample
     // carries — it is not zero, and it does not drift.
-    let rig = Rig::new(
-        fixture.scene.skeletons[0].clone(),
-        MainAxes::default(),
-    )
-    .with_channels(fixture.scene.clips[0].channels.clone());
+    let rig = Rig::new(fixture.scene.skeletons[0].clone(), MainAxes::default())
+        .with_channels(fixture.scene.clips[0].channels.clone());
     let animation = Animation::of(&fixture.scene, 0);
     let lid = channel_index(&rig, LID);
     assert!((animation.channel(lid, 101.0) - LID_REST).abs() < 1.0e-6);
@@ -122,7 +119,14 @@ fn a_blendshape_node_keys_the_channels_it_names_and_leaves_the_rest_alone() {
     // It writes keys at every sampled time, and hands on no controllers.
     let layer = &stack.layers()[0];
     assert_eq!(layer.delta.channels().count(), 1);
-    assert_eq!(layer.delta.channels().next().map(|(_, keys)| keys.times.len()), Some(29));
+    assert_eq!(
+        layer
+            .delta
+            .channels()
+            .next()
+            .map(|(_, keys)| keys.times.len()),
+        Some(29)
+    );
     assert!(layer.controllers.is_empty());
     assert!(layer.residuals.is_empty());
 
@@ -137,10 +141,7 @@ fn a_blendshape_node_keys_the_channels_it_names_and_leaves_the_rest_alone() {
 fn a_channel_the_rig_does_not_have_is_an_error_and_names_the_nearest() {
     let fixture = fixture("unknown");
     let asset = fixture.path.to_string_lossy().replace('\\', "/");
-    let text = graph(
-        &asset,
-        r#""HumanFemale:Anim:Face:Mouth:JawOpenTypo": 0.5"#,
-    );
+    let text = graph(&asset, r#""HumanFemale:Anim:Face:Mouth:JawOpenTypo": 0.5"#);
     let error = Graph::from_json(&text)
         .expect("the graph builds")
         .compose()
@@ -263,17 +264,58 @@ fn the_example_sidecar_maps_the_fifty_two_aliases_onto_the_asset() {
         .join("../../examples/HumanFemale.walk.axes.json");
     let aliases = FaceAliases::load(&sidecar).expect("the example sidecar's face table");
     const ARKIT: [&str; 52] = [
-        "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
-        "cheekPuff", "cheekSquintLeft", "cheekSquintRight", "eyeBlinkLeft", "eyeBlinkRight",
-        "eyeLookDownLeft", "eyeLookDownRight", "eyeLookInLeft", "eyeLookInRight", "eyeLookOutLeft",
-        "eyeLookOutRight", "eyeLookUpLeft", "eyeLookUpRight", "eyeSquintLeft", "eyeSquintRight",
-        "eyeWideLeft", "eyeWideRight", "jawForward", "jawLeft", "jawOpen", "jawRight",
-        "mouthClose", "mouthDimpleLeft", "mouthDimpleRight", "mouthFrownLeft", "mouthFrownRight",
-        "mouthFunnel", "mouthLeft", "mouthLowerDownLeft", "mouthLowerDownRight", "mouthPressLeft",
-        "mouthPressRight", "mouthPucker", "mouthRight", "mouthRollLower", "mouthRollUpper",
-        "mouthShrugLower", "mouthShrugUpper", "mouthSmileLeft", "mouthSmileRight",
-        "mouthStretchLeft", "mouthStretchRight", "mouthUpperUpLeft", "mouthUpperUpRight",
-        "noseSneerLeft", "noseSneerRight", "tongueOut",
+        "browDownLeft",
+        "browDownRight",
+        "browInnerUp",
+        "browOuterUpLeft",
+        "browOuterUpRight",
+        "cheekPuff",
+        "cheekSquintLeft",
+        "cheekSquintRight",
+        "eyeBlinkLeft",
+        "eyeBlinkRight",
+        "eyeLookDownLeft",
+        "eyeLookDownRight",
+        "eyeLookInLeft",
+        "eyeLookInRight",
+        "eyeLookOutLeft",
+        "eyeLookOutRight",
+        "eyeLookUpLeft",
+        "eyeLookUpRight",
+        "eyeSquintLeft",
+        "eyeSquintRight",
+        "eyeWideLeft",
+        "eyeWideRight",
+        "jawForward",
+        "jawLeft",
+        "jawOpen",
+        "jawRight",
+        "mouthClose",
+        "mouthDimpleLeft",
+        "mouthDimpleRight",
+        "mouthFrownLeft",
+        "mouthFrownRight",
+        "mouthFunnel",
+        "mouthLeft",
+        "mouthLowerDownLeft",
+        "mouthLowerDownRight",
+        "mouthPressLeft",
+        "mouthPressRight",
+        "mouthPucker",
+        "mouthRight",
+        "mouthRollLower",
+        "mouthRollUpper",
+        "mouthShrugLower",
+        "mouthShrugUpper",
+        "mouthSmileLeft",
+        "mouthSmileRight",
+        "mouthStretchLeft",
+        "mouthStretchRight",
+        "mouthUpperUpLeft",
+        "mouthUpperUpRight",
+        "noseSneerLeft",
+        "noseSneerRight",
+        "tongueOut",
     ];
     let mut names = aliases.names().collect::<Vec<_>>();
     names.sort_unstable();
@@ -321,9 +363,7 @@ fn a_from_file_carries_more_tracks_and_the_graph_key_wins() {
     let track_file = fixture.directory.join("face_tracks.json");
     std::fs::write(
         &track_file,
-        format!(
-            r#"{{ "jawOpen": [[101, 0.0], [115, 0.8], [129, 0.0]], "{LID}": 0.25 }}"#
-        ),
+        format!(r#"{{ "jawOpen": [[101, 0.0], [115, 0.8], [129, 0.0]], "{LID}": 0.25 }}"#),
     )
     .expect("write the tracks");
     let asset = fixture.path.to_string_lossy().replace('\\', "/");

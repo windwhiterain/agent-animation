@@ -343,6 +343,35 @@ joint's own by default — the stick, the direction its bone follows — and may
 a knee and an elbow are held to their hinge: their twist is the fold, and their swing is the room
 the fold has to keep the hinge a hinge.
 
+When a limb is exactly straight, its position Jacobian loses the along-bone
+direction: a target or position constraint collinear with the limb leaves
+`Jᵀ·r = 0`, so the weighted loss and its Gauss–Newton step see no pull to bend.
+`bend_guides` adds a **temporary** barrier for this, not a minimum bend limit:
+
+```json
+"bend_guides": [
+  { "chain": ["LLeg", "LKnee", "LFoot"], "pole": { "direction": [0.0, 0.0, 1.0] }, "margin": 0.05 }
+]
+```
+
+Each guide names three adjacent joints (`root`, `middle`, `end`); `middle` must
+have a configured rotation parameter, and `pole` is the same `direction` or
+`toward` pole `ik_2bone` uses, naming which side the limb bends toward. The
+guide has its own barrier parameter `guide_mu`, separate from strict limits'
+`μ`, and adds one logarithmic-barrier row for the signed bend sine (positive
+with the middle joint on the pole side) kept above `-sin(margin)` (`margin`
+defaults to `0.05` rad). Since the boundary sits past straight on the opposite
+side, a straight limb has slack `sin(margin) > 0` and a non-zero pull toward
+the pole even when every position gradient vanishes. `guide_mu` anneals
+quadratically to exact `0` over the first third of `iterations` (at most eight
+sweeps; guides are off for fewer than three). Once `guide_mu` is `0` the guide
+contributes nothing to the gradient, Hessian, merit or step cap, and early
+convergence stopping is only checked after release. The remaining sweeps
+therefore solve the original weighted loss and constraints unchanged — a limb
+whose target is out of reach returns to exact straight rather than holding the
+guide's bend, while a reachable collinear target is reached on the pole's
+branch. Strict limits still bound every step while the guide is active.
+
 Every configured component of a parameter unit's root is a variable, wherever it sits in the chain:
 whether a bone is an ancestor of a target, a descendant of one, or in another branch entirely is
 not asked. A chain parameter's root is its top joint; the joints below it are not variables and
