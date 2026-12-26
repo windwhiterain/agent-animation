@@ -28,8 +28,9 @@ use crate::animation::{Animation, TIME_EPSILON};
 use crate::graph::Graph;
 use crate::node::{GraphError, Node};
 use crate::nodes::{
-    Aim, Blendshape, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint,
-    IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
+    Aim, Blendshape, DEFAULT_BEND_GUIDE_MARGIN, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone,
+    IkBendGuide, IkComponent, IkConstraint, IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget,
+    Move, Orientation, Pin, Pivot, Turn,
 };
 use crate::rig::Rig;
 use crate::track::Track;
@@ -120,7 +121,9 @@ pub enum NodeConfig {
     },
     Freeze {
         id: String,
-        input: String, at: f64 },
+        input: String,
+        at: f64,
+    },
     /// Move a joint to a world position, plus an offset over time.
     Move {
         id: String,
@@ -216,6 +219,10 @@ pub enum NodeConfig {
         /// What the solve must stay inside.
         #[serde(default)]
         limits: Vec<IkLimitConfig>,
+        /// Temporary barrier guides that steer limbs off collinearity while
+        /// the barrier is active and let go as `μ` approaches its floor.
+        #[serde(default)]
+        bend_guides: Vec<IkBendGuideConfig>,
         #[serde(default = "default_iterations")]
         iterations: usize,
         #[serde(default = "default_tolerance")]
@@ -428,6 +435,42 @@ pub enum IkTargetConfig {
     },
 }
 
+/// A temporary bend guide on a three-joint limb (`root`, `middle`, `end`).
+///
+/// It adds a temporary logarithmic-barrier row of its own (separate from
+/// strict limit rows): the signed bend sine, positive with the middle joint on
+/// the pole side, is pulled above `-sin(margin)`. The boundary sits past straight, so a straight
+/// limb starts with positive slack and a pull toward the pole. This guide's
+/// own barrier parameter anneals to exact zero in the early sweeps and the
+/// remaining sweeps polish the original program alone, so it is not a minimum
+/// bend limit and does not change the converged point's KKT conditions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IkBendGuideConfig {
+    /// Three adjacent joint names: limb root, bending joint, limb end.
+    /// `middle` must have a configured rotation parameter.
+    pub chain: [String; 3],
+    /// Which side of the limb the guide bends toward.
+    pub pole: PoleConfig,
+    /// Radians past straight where the auxiliary barrier boundary sits
+    /// (default `0.05`, positive and below π/2).
+    #[serde(default = "default_bend_guide_margin")]
+    pub margin: f64,
+}
+
+impl IkBendGuideConfig {
+    fn resolve(&self, rig: &Rig) -> Result<IkBendGuide, GraphError> {
+        Ok(IkBendGuide {
+            chain: [
+                joint(rig, &self.chain[0])?,
+                joint(rig, &self.chain[1])?,
+                joint(rig, &self.chain[2])?,
+            ],
+            pole: self.pole.resolve(rig)?,
+            margin: self.margin,
+        })
+    }
+}
+
 /// Which way the middle joint of a limb is pushed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -541,6 +584,10 @@ fn default_barrier() -> f32 {
     0.1
 }
 
+fn default_bend_guide_margin() -> f64 {
+    DEFAULT_BEND_GUIDE_MARGIN
+}
+
 fn default_regularization() -> f32 {
     1.0
 }
@@ -581,14 +628,20 @@ impl IkParameterConfig {
                 components,
             } => Ok(IkParameter {
                 chain: vec![joint(rig, name)?],
-                components: components.iter().map(|component| self::component(*component)).collect(),
+                components: components
+                    .iter()
+                    .map(|component| self::component(*component))
+                    .collect(),
             }),
             Self::Chain { chain, components } => Ok(IkParameter {
                 chain: chain
                     .iter()
                     .map(|name| joint(rig, name))
                     .collect::<Result<_, _>>()?,
-                components: components.iter().map(|component| self::component(*component)).collect(),
+                components: components
+                    .iter()
+                    .map(|component| self::component(*component))
+                    .collect(),
             }),
         }
     }
@@ -786,7 +839,8 @@ impl NodeConfig {
                 to,
                 by,
                 emit,
-                .. } => Box::new(Move {
+                ..
+            } => Box::new(Move {
                 joint: joint(rig, name)?,
                 to: to.map(Vec3::from_array),
                 by: by.clone(),
@@ -797,7 +851,8 @@ impl NodeConfig {
                 axis: axis_config,
                 angle,
                 emit,
-                .. } => Box::new(Turn {
+                ..
+            } => Box::new(Turn {
                 joint: joint(rig, name)?,
                 axis: match axis_config {
                     AxisConfig::World(axis) => Axis::World(direction(*axis)?),
@@ -812,7 +867,8 @@ impl NodeConfig {
                 axis,
                 angle,
                 emit,
-                .. } => Box::new(Pivot {
+                ..
+            } => Box::new(Pivot {
                 joint: joint(rig, name)?,
                 about: about.resolve(rig)?,
                 axis: direction(*axis)?,
@@ -824,7 +880,8 @@ impl NodeConfig {
                 position,
                 orientation,
                 emit,
-                .. } => Box::new(Pin {
+                ..
+            } => Box::new(Pin {
                 joint: joint(rig, name)?,
                 position: position
                     .as_ref()
@@ -840,7 +897,8 @@ impl NodeConfig {
                 joint: name,
                 direction: aim,
                 emit,
-                .. } => Box::new(Aim {
+                ..
+            } => Box::new(Aim {
                 joint: joint(rig, name)?,
                 direction: aim.clone(),
                 emit: emit.clone(),
@@ -853,7 +911,8 @@ impl NodeConfig {
                 pole,
                 twist,
                 emit,
-                .. } => Box::new(Ik2Bone {
+                ..
+            } => Box::new(Ik2Bone {
                 root: joint(rig, root)?,
                 middle: joint(rig, middle)?,
                 end: joint(rig, end)?,
@@ -867,6 +926,7 @@ impl NodeConfig {
                 targets,
                 constraints,
                 limits,
+                bend_guides,
                 iterations,
                 tolerance,
                 damping,
@@ -876,7 +936,8 @@ impl NodeConfig {
                 warm_weight,
                 recenter,
                 emit,
-                .. } => Box::new(IkGeneral {
+                ..
+            } => Box::new(IkGeneral {
                 parameters: parameters
                     .iter()
                     .map(|parameter| parameter.resolve(rig))
@@ -893,6 +954,10 @@ impl NodeConfig {
                     .iter()
                     .map(|limit| limit.resolve(rig))
                     .collect::<Result<_, _>>()?,
+                bend_guides: bend_guides
+                    .iter()
+                    .map(|guide| guide.resolve(rig))
+                    .collect::<Result<_, _>>()?,
                 iterations: *iterations,
                 tolerance: *tolerance,
                 damping: *damping,
@@ -903,17 +968,21 @@ impl NodeConfig {
                 recenter: *recenter,
                 emit: emit.clone(),
             }),
-            Self::Blendshape {
-                channels, from, ..
-            } => {
+            Self::Blendshape { channels, from, .. } => {
                 let mut tracks: BTreeMap<String, Track<f32>> = BTreeMap::new();
                 if let Some(path) = from {
                     let text = std::fs::read_to_string(path).map_err(|error| {
-                        GraphError::Config(format!("blendshape node {}: {path}: {error}", self.id()))
+                        GraphError::Config(format!(
+                            "blendshape node {}: {path}: {error}",
+                            self.id()
+                        ))
                     })?;
                     let file: BTreeMap<String, Track<f32>> =
                         serde_json::from_str(&text).map_err(|error| {
-                            GraphError::Config(format!("blendshape node {}: {path}: {error}", self.id()))
+                            GraphError::Config(format!(
+                                "blendshape node {}: {path}: {error}",
+                                self.id()
+                            ))
                         })?;
                     tracks.extend(file);
                 }
@@ -1025,8 +1094,8 @@ impl OrientationConfig {
 impl GraphConfig {
     /// Read a graph from JSON, checking that its ids and inputs form a DAG.
     pub fn from_json(text: &str) -> Result<Self, GraphError> {
-        let config: Self = serde_json::from_str(text)
-            .map_err(|error| GraphError::Config(error.to_string()))?;
+        let config: Self =
+            serde_json::from_str(text).map_err(|error| GraphError::Config(error.to_string()))?;
         crate::graph::topological_order(&config.nodes)?;
         Ok(config)
     }
@@ -1108,9 +1177,7 @@ fn nearest(rig: &Rig, name: &str) -> Vec<String> {
                 .next()
                 .unwrap_or(candidate)
                 .to_ascii_lowercase();
-            last == tail
-                || last.contains(&tail)
-                || candidate.to_ascii_lowercase().contains(&tail)
+            last == tail || last.contains(&tail) || candidate.to_ascii_lowercase().contains(&tail)
         })
         .map(str::to_owned)
         .collect();

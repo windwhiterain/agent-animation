@@ -74,7 +74,10 @@ fn compose(nodes: &str) -> Result<Stack, String> {
 /// The x of the joint and the weight of its channel at an output time.
 fn at(stack: &Stack, time: f64) -> (f64, f32) {
     let pose = stack.animation().pose(stack.rig(), time);
-    (pose.local[0].translation[0], stack.animation().channel(0, time))
+    (
+        pose.local[0].translation[0],
+        stack.animation().channel(0, time),
+    )
 }
 
 fn close(left: f64, right: f64) -> bool {

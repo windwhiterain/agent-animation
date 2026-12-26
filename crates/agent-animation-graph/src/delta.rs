@@ -56,27 +56,46 @@ impl Delta {
 
     /// Key a blend shape channel's weight.
     pub fn key_channel(&mut self, channel: usize, time: f64, value: f32) {
-        self.channels.entry(channel).or_default().insert(time, value);
+        self.channels
+            .entry(channel)
+            .or_default()
+            .insert(time, value);
     }
 
     /// Key a joint's translation: the joint's bone is this long, in its
     /// parent's frame, from now on.
     pub fn key_translation(&mut self, joint: usize, time: f64, value: [f64; 3]) {
-        self.joints.entry(joint).or_default().translation.insert(time, value);
+        self.joints
+            .entry(joint)
+            .or_default()
+            .translation
+            .insert(time, value);
     }
 
     /// Key where a node asks a joint to be. The layers after this one read the
     /// joint there; the joint's own bone is left to the animation.
     pub fn place(&mut self, joint: usize, time: f64, value: [f64; 3]) {
-        self.joints.entry(joint).or_default().placement.insert(time, value);
+        self.joints
+            .entry(joint)
+            .or_default()
+            .placement
+            .insert(time, value);
     }
 
     pub fn key_rotation(&mut self, joint: usize, time: f64, value: [f64; 4]) {
-        self.joints.entry(joint).or_default().rotation.insert(time, value);
+        self.joints
+            .entry(joint)
+            .or_default()
+            .rotation
+            .insert(time, value);
     }
 
     pub fn key_scale(&mut self, joint: usize, time: f64, value: [f64; 3]) {
-        self.joints.entry(joint).or_default().scale.insert(time, value);
+        self.joints
+            .entry(joint)
+            .or_default()
+            .scale
+            .insert(time, value);
     }
 
     /// Key all three components of a joint's local pose at `time`.
@@ -90,7 +109,12 @@ impl Delta {
     /// every channel weight.
     pub fn key_count(&self) -> usize {
         let channels: usize = self.channels.values().map(|keys| keys.times.len()).sum();
-        channels + self.joints.values().map(JointDelta::key_count).sum::<usize>()
+        channels
+            + self
+                .joints
+                .values()
+                .map(JointDelta::key_count)
+                .sum::<usize>()
     }
 
     /// The first and last time the delta keys anything.

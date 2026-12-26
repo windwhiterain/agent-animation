@@ -55,6 +55,7 @@ from typing import Any, Iterable, Mapping, Sequence
 __all__ = [
     "ancestors",
     "axes_limit",
+    "bend_guide",
     "bone_constraint",
     "chain",
     "check",
@@ -413,6 +414,30 @@ def swing_twist_limit(
         entry["weight"] = _number(weight, "a bound weight")
     if priority:
         entry["priority"] = int(priority)
+    return entry
+
+
+def bend_guide(chain: Any, pole: Any, margin: float | None = None) -> dict:
+    """A temporary barrier guide steering a three-joint limb off straight.
+
+    ``chain`` is ``[root, middle, end]`` and ``middle`` must have a configured
+    rotation parameter. ``pole`` is a ``direction(...)`` or ``toward(...)`` pole
+    naming the side to bend toward. ``margin`` (radians, default 0.05) places the
+    auxiliary barrier boundary past straight; it is not a minimum bend limit,
+    and the guide's pull vanishes as the solver's barrier parameter falls.
+    """
+    if isinstance(chain, (str, bytes)) or not isinstance(chain, Sequence) or len(chain) != 3:
+        raise ValueError(f"a bend guide chain needs [root, middle, end], got {chain!r}")
+    if isinstance(pole, (list, tuple)):
+        pole = direction(pole)
+    if not isinstance(pole, Mapping) or not pole or not set(pole) <= {"direction", "toward"}:
+        raise ValueError(f"a pole is direction(...) or toward(...), got {pole!r}")
+    entry: dict[str, Any] = {
+        "chain": [str(joint) for joint in chain],
+        "pole": dict(pole),
+    }
+    if margin is not None:
+        entry["margin"] = _number(margin, "a bend guide margin")
     return entry
 
 

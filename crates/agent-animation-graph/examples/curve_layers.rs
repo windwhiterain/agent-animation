@@ -59,10 +59,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let remap = TimeCurve {
         keys: vec![
-            TimeKey { time: 101.0, parameter: 101.0 },
-            TimeKey { time: 107.5, parameter: 104.0 },
-            TimeKey { time: 115.0, parameter: 121.0 },
-            TimeKey { time: 129.0, parameter: 129.0 },
+            TimeKey {
+                time: 101.0,
+                parameter: 101.0,
+            },
+            TimeKey {
+                time: 107.5,
+                parameter: 104.0,
+            },
+            TimeKey {
+                time: 115.0,
+                parameter: 121.0,
+            },
+            TimeKey {
+                time: 129.0,
+                parameter: 129.0,
+            },
         ],
     };
     authored.set_channel_time_curve(jaw, remap.clone());
@@ -97,7 +109,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stack = Graph::from_json(&json)?.compose_with(sources)?;
 
     let expected_grid: Vec<f64> = (101..=129).map(f64::from).collect();
-    assert_eq!(stack.times(), expected_grid.as_slice(), "uniform solve grid");
+    assert_eq!(
+        stack.times(),
+        expected_grid.as_slice(),
+        "uniform solve grid"
+    );
 
     let before = stack.layer_before(0);
     let after = stack.animation();
@@ -115,8 +131,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Untouched curves keep their sparse, non-uniform authored timelines —
     // per curve, not per joint: Hips' R and another joint's T are still authored.
-    assert_eq!(after.origin(hip, CurveComponent::Rotation), Some(CurveOrigin::Authored));
-    assert_eq!(after.origin(foot, CurveComponent::Translation), Some(CurveOrigin::Authored));
+    assert_eq!(
+        after.origin(hip, CurveComponent::Rotation),
+        Some(CurveOrigin::Authored)
+    );
+    assert_eq!(
+        after.origin(foot, CurveComponent::Translation),
+        Some(CurveOrigin::Authored)
+    );
     assert_eq!(after.tracks()[foot].translations.times, foot_t_before);
 
     let summary = after.curve_summary();

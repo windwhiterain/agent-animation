@@ -21,7 +21,12 @@ fn the_open_face_describes_its_channels_as_they_are() {
     let asset = asset_path();
     let stage = Stage::open(&asset).expect("open the asset");
     let scene = CharacterScene::import(&stage).expect("import the asset");
-    let description = describe(&stage, &scene, &MainAxes::default(), &FaceAliases::default());
+    let description = describe(
+        &stage,
+        &scene,
+        &MainAxes::default(),
+        &FaceAliases::default(),
+    );
 
     assert_eq!(description.time_range, (1.0, 1.0));
     assert_eq!(description.skeletons.len(), 1);
@@ -93,13 +98,9 @@ fn a_graph_keys_the_open_face_by_its_own_channel_names() {
     let animation = stack.animation();
 
     assert!(rig.face().is_empty(), "no alias table is read or invented");
-    let blink = rig
-        .channel("AK_09_EyeBlinkLeft")
-        .expect("blink channel");
+    let blink = rig.channel("AK_09_EyeBlinkLeft").expect("blink channel");
     let jaw = rig.channel("AK_25_JawOpen").expect("jaw channel");
-    let smile = rig
-        .channel("AK_45_MouthSmileRight")
-        .expect("smile channel");
+    let smile = rig.channel("AK_45_MouthSmileRight").expect("smile channel");
 
     assert_eq!(animation.channel(blink, 1.0), 0.0);
     assert!((animation.channel(blink, 3.0) - 1.0).abs() < 1.0e-6);

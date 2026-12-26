@@ -67,7 +67,8 @@ use agent_animation_graph::{
     IkLimitConfig, IkParameterConfig, IkTargetConfig, Measure, MixClipConfig, NodeConfig,
     OrientationConfig, Rig, Times, Track, animated_skeleton, bake, ground, measure, quat,
     swing_twist,
-};use agent_usd::{CharacterScene, SkeletonDef, SkeletonPose, Stage};
+};
+use agent_usd::{CharacterScene, SkeletonDef, SkeletonPose, Stage};
 use glam::{Mat3, Quat, Vec3};
 
 /// The first and last time code of the authored clip.
@@ -87,7 +88,8 @@ const ROLL: (f64, f64) = (119.0, TOE_OFF);
 /// How far the toes bend as the foot rolls onto its toe tip, keyed in time
 /// codes: the curve the foot rolls by, and the one the ankle's place on the
 /// ground follows.
-const TOE_LIFT_KEYS: &[(f64, f32)] = &[(ROLL.0 - 1.0, 0.0), (ROLL.1, TOE_LIFT), (ROLL.1 + 3.0, 0.0)];
+const TOE_LIFT_KEYS: &[(f64, f32)] =
+    &[(ROLL.0 - 1.0, 0.0), (ROLL.1, TOE_LIFT), (ROLL.1 + 3.0, 0.0)];
 /// The times between which the legs are folded as far as they go.
 const TUCK: (f64, f64) = (128.0, 131.0);
 const TOUCHDOWN: f64 = 137.0;
@@ -151,24 +153,150 @@ const HINGE: [f32; 3] = [1.0, 0.0, 0.0];
 
 /// What every joint the solve moves is bounded to.
 const LIMIT_ROOMS: &[(&str, Limit)] = &[
-    ("LLeg", Limit { axis: None, swing: Some(2.6), twist: (-1.0, 1.0) }),
-    ("LKnee", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (0.0, 2.9) }),
-    ("LFoot", Limit { axis: None, swing: Some(1.75), twist: (-1.1, 1.1) }),
-    ("LArm", Limit { axis: None, swing: Some(3.2), twist: (-2.6, 2.6) }),
-    ("LElbow", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (-0.15, 2.7) }),
-    ("LHand", Limit { axis: None, swing: Some(1.6), twist: (-1.2, 1.2) }),
-    ("RLeg", Limit { axis: None, swing: Some(2.6), twist: (-1.0, 1.0) }),
-    ("RKnee", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (0.0, 2.9) }),
-    ("RFoot", Limit { axis: None, swing: Some(1.75), twist: (-1.1, 1.1) }),
-    ("RArm", Limit { axis: None, swing: Some(3.2), twist: (-2.6, 2.6) }),
-    ("RElbow", Limit { axis: Some(HINGE), swing: Some(0.35), twist: (-0.15, 2.7) }),
-    ("RHand", Limit { axis: None, swing: Some(1.6), twist: (-1.2, 1.2) }),
-    ("Hips", Limit { axis: None, swing: Some(2.4), twist: (-3.2, 3.2) }),
-    ("Torso", Limit { axis: None, swing: Some(1.9), twist: (-0.5, 0.5) }),
-    ("Chest", Limit { axis: None, swing: Some(1.0), twist: (-0.6, 0.6) }),
-    ("UpChest", Limit { axis: None, swing: Some(0.7), twist: (-0.4, 0.4) }),
-    ("Neck", Limit { axis: None, swing: Some(1.2), twist: (-0.8, 0.8) }),
-    ("Head", Limit { axis: None, swing: Some(1.2), twist: (-0.8, 0.8) }),
+    (
+        "LLeg",
+        Limit {
+            axis: None,
+            swing: Some(2.6),
+            twist: (-1.0, 1.0),
+        },
+    ),
+    (
+        "LKnee",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (0.0, 2.9),
+        },
+    ),
+    (
+        "LFoot",
+        Limit {
+            axis: None,
+            swing: Some(1.75),
+            twist: (-1.1, 1.1),
+        },
+    ),
+    (
+        "LArm",
+        Limit {
+            axis: None,
+            swing: Some(3.2),
+            twist: (-2.6, 2.6),
+        },
+    ),
+    (
+        "LElbow",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (-0.15, 2.7),
+        },
+    ),
+    (
+        "LHand",
+        Limit {
+            axis: None,
+            swing: Some(1.6),
+            twist: (-1.2, 1.2),
+        },
+    ),
+    (
+        "RLeg",
+        Limit {
+            axis: None,
+            swing: Some(2.6),
+            twist: (-1.0, 1.0),
+        },
+    ),
+    (
+        "RKnee",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (0.0, 2.9),
+        },
+    ),
+    (
+        "RFoot",
+        Limit {
+            axis: None,
+            swing: Some(1.75),
+            twist: (-1.1, 1.1),
+        },
+    ),
+    (
+        "RArm",
+        Limit {
+            axis: None,
+            swing: Some(3.2),
+            twist: (-2.6, 2.6),
+        },
+    ),
+    (
+        "RElbow",
+        Limit {
+            axis: Some(HINGE),
+            swing: Some(0.35),
+            twist: (-0.15, 2.7),
+        },
+    ),
+    (
+        "RHand",
+        Limit {
+            axis: None,
+            swing: Some(1.6),
+            twist: (-1.2, 1.2),
+        },
+    ),
+    (
+        "Hips",
+        Limit {
+            axis: None,
+            swing: Some(2.4),
+            twist: (-3.2, 3.2),
+        },
+    ),
+    (
+        "Torso",
+        Limit {
+            axis: None,
+            swing: Some(1.9),
+            twist: (-0.5, 0.5),
+        },
+    ),
+    (
+        "Chest",
+        Limit {
+            axis: None,
+            swing: Some(1.0),
+            twist: (-0.6, 0.6),
+        },
+    ),
+    (
+        "UpChest",
+        Limit {
+            axis: None,
+            swing: Some(0.7),
+            twist: (-0.4, 0.4),
+        },
+    ),
+    (
+        "Neck",
+        Limit {
+            axis: None,
+            swing: Some(1.2),
+            twist: (-0.8, 0.8),
+        },
+    ),
+    (
+        "Head",
+        Limit {
+            axis: None,
+            swing: Some(1.2),
+            twist: (-0.8, 0.8),
+        },
+    ),
 ];
 
 /// How far past a limit a breach has to be before the report names it. The
@@ -313,8 +441,12 @@ const fn degrees(angle: f32) -> f32 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args().skip(1).filter(|argument| argument != "--json");
-    let json = std::env::args().skip(1).any(|argument| argument == "--json");
+    let mut arguments = std::env::args()
+        .skip(1)
+        .filter(|argument| argument != "--json");
+    let json = std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--json");
     let source = arguments
         .next()
         .unwrap_or_else(|| "examples/HumanFemale.walk.usdc".to_owned());
@@ -344,11 +476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if range.swing.1 > swing || range.twist.0 < limit.twist.0 || range.twist.1 > limit.twist.1 {
             println!(
                 "  the clip turns {name} outside the limit it is held to: swing {:.3} of {swing:.3}, twist {:.3}..{:.3} of {:.3}..{:.3}",
-                range.swing.1,
-                range.twist.0,
-                range.twist.1,
-                limit.twist.0,
-                limit.twist.1
+                range.swing.1, range.twist.0, range.twist.1, limit.twist.0, limit.twist.1
             );
         }
     }
@@ -401,10 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// A contact out of reach is one the solve can only meet by moving the body,
 /// and that lean is the solve's rather than the motion's — so it is said
 /// before the solve is asked for it, with how far short the pose is.
-fn report_reach(
-    source: &str,
-    stand: &Stand,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn report_reach(source: &str, stand: &Stand) -> Result<(), Box<dyn std::error::Error>> {
     let mut authored_nodes = authored_nodes(stand);
     authored_nodes.insert(
         0,
@@ -452,7 +577,10 @@ fn report_reach(
         let mut worst: Option<(f32, f64)> = None;
         for time in FIRST as i64..=LAST as i64 {
             let time = time as f64;
-            if !spans.iter().any(|(start, end)| time >= *start && time <= *end) {
+            if !spans
+                .iter()
+                .any(|(start, end)| time >= *start && time <= *end)
+            {
                 continue;
             }
             let pose = animation.pose(rig, time);
@@ -565,8 +693,8 @@ fn joint_ranges(rig: &Rig, scene: &CharacterScene, skeleton: usize) -> BTreeMap<
                 Some(axis) => Vec3::from_array(axis),
                 None => rig.twist_axis(index, &pose.local, &pose.world),
             };
-            let change = quat(rig.rest(index).rotation).conjugate()
-                * quat(pose.local[index].rotation);
+            let change =
+                quat(rig.rest(index).rotation).conjugate() * quat(pose.local[index].rotation);
             let split = swing_twist(change, axis);
             let range = ranges.entry((*name).to_owned()).or_insert(Range {
                 swing: (f32::MAX, f32::MIN),
@@ -582,12 +710,7 @@ fn joint_ranges(rig: &Rig, scene: &CharacterScene, skeleton: usize) -> BTreeMap<
 }
 
 impl Stand {
-    fn new(
-        definition: &SkeletonDef,
-        scene: &CharacterScene,
-        skeleton: usize,
-        rig: &Rig,
-    ) -> Self {
+    fn new(definition: &SkeletonDef, scene: &CharacterScene, skeleton: usize, rig: &Rig) -> Self {
         let joint = |name: &str| {
             definition
                 .joint_index(name)
@@ -679,8 +802,12 @@ impl Stand {
         let hips = position(&base, "Hips");
         let hip_joint = position(&base, "RLeg") - hips;
         let planted = ankle[RIGHT];
-        let apart =
-            Vec3::new(hips.x + hip_joint.x - planted.x, hips.y + hip_joint.y - planted.y, 0.0).length();
+        let apart = Vec3::new(
+            hips.x + hip_joint.x - planted.x,
+            hips.y + hip_joint.y - planted.y,
+            0.0,
+        )
+        .length();
         let height = planted.z + (reach * reach - apart * apart).max(0.0).sqrt();
         let hips = Vec3::new(hips.x, hips.y, height - hip_joint.z);
 
@@ -692,12 +819,12 @@ impl Stand {
         });
         let fold_sign = [LEFT, RIGHT].map(|side| {
             let name = ["L", "R"][side];
-            let thigh =
-                (position(&base, &format!("{name}Knee")) - position(&base, &format!("{name}Leg")))
-                    .normalize();
-            let shin =
-                (position(&base, &format!("{name}Foot")) - position(&base, &format!("{name}Knee")))
-                    .normalize();
+            let thigh = (position(&base, &format!("{name}Knee"))
+                - position(&base, &format!("{name}Leg")))
+            .normalize();
+            let shin = (position(&base, &format!("{name}Foot"))
+                - position(&base, &format!("{name}Knee")))
+            .normalize();
             hinge[side].dot(thigh.cross(shin)).signum()
         });
 
@@ -705,7 +832,8 @@ impl Stand {
         // of it, where the shoulder comes down over it: the landing folds the
         // torso flat over the thighs, so the shoulder ends up over the feet
         // and the hand catches the floor ahead of them.
-        let fist = ankle[RIGHT] - frame.forward * LANDING_BACK + frame.forward * FIST_REACH
+        let fist = ankle[RIGHT] - frame.forward * LANDING_BACK
+            + frame.forward * FIST_REACH
             + frame.left * FIST_INSIDE;
 
         // The arm's fold, as the leg's is: how long the two bones are, the axis
@@ -719,11 +847,12 @@ impl Stand {
         });
         let elbow_fold = [LEFT, RIGHT].map(|side| {
             let name = ["L", "R"][side];
-            let upper = (position(&base, &format!("{name}Elbow")) - position(&base, &format!("{name}Arm")))
-                .normalize();
-            let fore =
-                (position(&base, &format!("{name}Hand")) - position(&base, &format!("{name}Elbow")))
-                    .normalize();
+            let upper = (position(&base, &format!("{name}Elbow"))
+                - position(&base, &format!("{name}Arm")))
+            .normalize();
+            let fore = (position(&base, &format!("{name}Hand"))
+                - position(&base, &format!("{name}Elbow")))
+            .normalize();
             elbow_hinge[side].dot(upper.cross(fore)).signum()
         });
         let bones = definition
@@ -746,7 +875,8 @@ impl Stand {
             fold_sign,
             ankle,
             tip_offset,
-            takeoff: [LEFT, RIGHT].map(|side| planted_ankle(ankle[side], tip_offset[side], TOE_LIFT, &frame)),
+            takeoff: [LEFT, RIGHT]
+                .map(|side| planted_ankle(ankle[side], tip_offset[side], TOE_LIFT, &frame)),
             landing: [LEFT, RIGHT].map(|side| ankle[side] - frame.forward * LANDING_BACK),
             fist: Vec3::new(fist.x, fist.y, frame.ground + FIST_HEIGHT),
             hang: [LEFT, RIGHT].map(|side| {
@@ -800,7 +930,10 @@ impl Stand {
         let angle = degrees(keyed(PELVIS_PITCH, time) - keyed(FLIP, time));
         let turned =
             Mat3::from_quat(Quat::from_axis_angle(self.frame.left, angle)) * self.pelvis_axes;
-        (self.hips + self.frame.forward * -back + Vec3::Z * up, turned)
+        (
+            self.hips + self.frame.forward * -back + Vec3::Z * up,
+            turned,
+        )
     }
 
     /// Where a place written in the pelvis' own frame is at `time`.
@@ -818,7 +951,10 @@ impl Stand {
 
     /// The linear map that turn is.
     fn chest_turn(&self, time: f64) -> Mat3 {
-        Mat3::from_quat(Quat::from_axis_angle(self.frame.left, self.chest_angle(time)))
+        Mat3::from_quat(Quat::from_axis_angle(
+            self.frame.left,
+            self.chest_angle(time),
+        ))
     }
 
     /// Where the shoulder is at `time`, in the world: the chain the spine
@@ -886,7 +1022,8 @@ impl Stand {
             .map(|(key, [sideways, back, up])| {
                 (
                     *key,
-                    (self.frame.left * (sideways * out) - self.frame.forward * back + Vec3::Z * up).to_array(),
+                    (self.frame.left * (sideways * out) - self.frame.forward * back + Vec3::Z * up)
+                        .to_array(),
                 )
             })
             .collect::<Vec<_>>();
@@ -921,8 +1058,11 @@ impl Stand {
         // solve puts the animation's own bone back, so an offset longer or
         // shorter than the bone is a limb the solve cannot fold to its place.
         let (thigh, shin) = (self.thigh[side], self.shin[side]);
-        let distance = offset.length().clamp((thigh - shin).abs() + 1.0, thigh + shin);
-        let angle = ((thigh * thigh + distance * distance - shin * shin) / (2.0 * thigh * distance))
+        let distance = offset
+            .length()
+            .clamp((thigh - shin).abs() + 1.0, thigh + shin);
+        let angle = ((thigh * thigh + distance * distance - shin * shin)
+            / (2.0 * thigh * distance))
             .clamp(-1.0, 1.0)
             .acos();
         // The knee sticks out across the line to the ankle and the hinge, the
@@ -940,7 +1080,8 @@ impl Stand {
         let (_, turned) = self.pelvis_at(time);
         self.pelvis_place(
             time,
-            self.hip_joint[side] + self.knee_at(side, turned.inverse() * (self.ankle_at(side, time) - hip)),
+            self.hip_joint[side]
+                + self.knee_at(side, turned.inverse() * (self.ankle_at(side, time) - hip)),
         )
     }
 
@@ -951,15 +1092,19 @@ impl Stand {
     fn elbow_at(&self, side: usize, offset: Vec3) -> Vec3 {
         let direction = offset.normalize_or_zero();
         let (upper, fore) = (self.upper[side], self.fore[side]);
-        let distance = offset.length().clamp((upper - fore).abs() + 1.0, upper + fore);
-        let angle = ((upper * upper + distance * distance - fore * fore) / (2.0 * upper * distance))
+        let distance = offset
+            .length()
+            .clamp((upper - fore).abs() + 1.0, upper + fore);
+        let angle = ((upper * upper + distance * distance - fore * fore)
+            / (2.0 * upper * distance))
             .clamp(-1.0, 1.0)
             .acos();
         // The elbow sticks out across the line to the wrist and the hinge, the
         // way the hinge turns the forearm away from it. Turning the line about
         // the hinge itself only gives the same place while the hinge is square
         // to the line, and the wrist goes all the way round the body.
-        let out = direction.cross(self.elbow_hinge[side]).normalize_or_zero() * self.elbow_fold[side];
+        let out =
+            direction.cross(self.elbow_hinge[side]).normalize_or_zero() * self.elbow_fold[side];
         (direction * angle.cos() + out * angle.sin()) * upper
     }
 
@@ -968,7 +1113,12 @@ impl Stand {
     fn elbow_place(&self, side: usize, time: f64) -> Vec3 {
         let chest = self.chest_turn(time);
         let shoulder = self.shoulder_at(side, time);
-        shoulder + chest * self.elbow_at(side, chest.inverse() * (self.wrist_at(side, time) - shoulder))
+        shoulder
+            + chest
+                * self.elbow_at(
+                    side,
+                    chest.inverse() * (self.wrist_at(side, time) - shoulder),
+                )
     }
 
     /// Where the ankle is at `time`: on the ground — flat where it stands, then
@@ -988,7 +1138,12 @@ impl Stand {
     /// body turns, and leave the knee at its limit.
     fn ankle_at(&self, side: usize, time: f64) -> Vec3 {
         if time <= TOE_OFF {
-            return planted_ankle(self.ankle[side], self.tip_offset[side], toe_lift(time), &self.frame);
+            return planted_ankle(
+                self.ankle[side],
+                self.tip_offset[side],
+                toe_lift(time),
+                &self.frame,
+            );
         }
         if time >= TOUCHDOWN {
             return self.landing[side];
@@ -1114,40 +1269,56 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
     // stance is measured in. Held at any other time, the body starts out
     // facing another way than the feet are put in, and the solve turns the
     // hips to square them up: the character stands sideways to its own stance.
-    let mut nodes = vec![NodeConfig::Freeze { id: "freeze".to_owned(), input: "char".to_owned(), at: FIRST }];
+    let mut nodes = vec![NodeConfig::Freeze {
+        id: "freeze".to_owned(),
+        input: "char".to_owned(),
+        at: FIRST,
+    }];
 
     // The hips follow the jump: down into the crouch, up off the toes, a
     // parabola in the air, down into the squat, and back up.
-    push_chain!(nodes, Move {
-        joint: "Hips".to_owned(),
-        to: Some(stand.hips.to_array()),
-        by: Some(every_time(|time| {
-            let (back, up) = hips_path(time);
-            (frame.forward * -back + Vec3::Z * up).to_array()
-        })),
-        emit: None,
-    });
-    push_chain!(nodes, Turn {
-        joint: "Hips".to_owned(),
-        axis: axis.clone(),
-        angle: every_time(|time| degrees(keyed(PELVIS_PITCH, time) - keyed(FLIP, time))),
-        emit: None,
-    });
-    for (joint, share) in ["Torso", "Chest", "UpChest"].into_iter().zip(SPINE_SHARES) {
-        push_chain!(nodes, Turn {
-            joint: joint.to_owned(),
-            axis: axis.clone(),
-            angle: every_time(|time| degrees(keyed(SPINE_PITCH, time) * share)),
+    push_chain!(
+        nodes,
+        Move {
+            joint: "Hips".to_owned(),
+            to: Some(stand.hips.to_array()),
+            by: Some(every_time(|time| {
+                let (back, up) = hips_path(time);
+                (frame.forward * -back + Vec3::Z * up).to_array()
+            })),
             emit: None,
-        });
+        }
+    );
+    push_chain!(
+        nodes,
+        Turn {
+            joint: "Hips".to_owned(),
+            axis: axis.clone(),
+            angle: every_time(|time| degrees(keyed(PELVIS_PITCH, time) - keyed(FLIP, time))),
+            emit: None,
+        }
+    );
+    for (joint, share) in ["Torso", "Chest", "UpChest"].into_iter().zip(SPINE_SHARES) {
+        push_chain!(
+            nodes,
+            Turn {
+                joint: joint.to_owned(),
+                axis: axis.clone(),
+                angle: every_time(|time| degrees(keyed(SPINE_PITCH, time) * share)),
+                emit: None,
+            }
+        );
     }
     for (joint, share) in [("Neck", 0.45), ("Head", 0.55)] {
-        push_chain!(nodes, Turn {
-            joint: joint.to_owned(),
-            axis: axis.clone(),
-            angle: every_time(|time| degrees(keyed(HEAD_PITCH, time) * share)),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Turn {
+                joint: joint.to_owned(),
+                axis: axis.clone(),
+                angle: every_time(|time| degrees(keyed(HEAD_PITCH, time) * share)),
+                emit: None,
+            }
+        );
     }
 
     // The foot rolls onto its toe tip about the heel's axis: the same axis the
@@ -1156,12 +1327,15 @@ fn authored_nodes(stand: &Stand) -> Vec<NodeConfig> {
     // the leg otherwise — a foot pinned to the world would leave the whole
     // turn of the leg to the ankle, and the ankle is not built for that.
     for side in [LEFT, RIGHT] {
-        push_chain!(nodes, Turn {
-            joint: ["LFoot", "RFoot"][side].to_owned(),
-            axis: AxisConfig::World(heel_axis(&stand.frame).to_array()),
-            angle: every_time(|time| toe_lift(time)),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Turn {
+                joint: ["LFoot", "RFoot"][side].to_owned(),
+                axis: AxisConfig::World(heel_axis(&stand.frame).to_array()),
+                angle: every_time(|time| toe_lift(time)),
+                emit: None,
+            }
+        );
     }
     nodes
 }
@@ -1254,23 +1428,36 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
     });
     // The right hand closes into a fist as it comes down to the ground.
     for (index, joint) in [
-        "RIndex", "RIndexMid", "RIndexTip", "RMiddle", "RMiddleMid", "RMiddleTip", "RRing",
-        "RRingMid", "RRingTip", "RPinky", "RPinkyMid", "RPinkyTip",
+        "RIndex",
+        "RIndexMid",
+        "RIndexTip",
+        "RMiddle",
+        "RMiddleMid",
+        "RMiddleTip",
+        "RRing",
+        "RRingMid",
+        "RRingTip",
+        "RPinky",
+        "RPinkyMid",
+        "RPinkyTip",
     ]
     .iter()
     .enumerate()
     {
-        push_chain!(nodes, Turn {
-            joint: (*joint).to_owned(),
-            axis: AxisConfig::Local(Vec3::X.to_array()),
-            angle: Track::through([
-                (FIST.0, 0.0),
-                (FIST.1, FINGER_CURL[index % 3]),
-                (OPEN.0, FINGER_CURL[index % 3]),
-                (OPEN.1, 0.0),
-            ]),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Turn {
+                joint: (*joint).to_owned(),
+                axis: AxisConfig::Local(Vec3::X.to_array()),
+                angle: Track::through([
+                    (FIST.0, 0.0),
+                    (FIST.1, FINGER_CURL[index % 3]),
+                    (OPEN.0, FINGER_CURL[index % 3]),
+                    (OPEN.1, 0.0),
+                ]),
+                emit: None,
+            }
+        );
     }
     GraphConfig {
         times: times(),
@@ -1497,13 +1684,15 @@ fn body_node(
 ) -> NodeConfig {
     let mut constraints = bone_constraints(stand);
     constraints.extend(contact_constraints(stand, contacts));
-    let limits = body_limits(&parameters);    NodeConfig::IkGeneral {
+    let limits = body_limits(&parameters);
+    NodeConfig::IkGeneral {
         id,
         input,
         parameters,
         targets,
         constraints,
         limits,
+        bend_guides: Vec::new(),
         iterations: 2048,
         tolerance: 0.001,
         damping: 0.001,
@@ -1587,13 +1776,34 @@ fn hips_path(time: f64) -> (f32, f32) {
         0.0
     } else if time <= CROUCH.1 as f32 {
         let frames = (CROUCH.1 - CROUCH.0) as f32;
-        cubic(0.0, CROUCH_BACK, 0.0, 0.0, frames, (time - CROUCH.0 as f32) / frames)
+        cubic(
+            0.0,
+            CROUCH_BACK,
+            0.0,
+            0.0,
+            frames,
+            (time - CROUCH.0 as f32) / frames,
+        )
     } else if time <= TOE_OFF as f32 {
-        cubic(CROUCH_BACK, TAKEOFF_BACK, 0.0, drift, push, (time - CROUCH.1 as f32) / push)
+        cubic(
+            CROUCH_BACK,
+            TAKEOFF_BACK,
+            0.0,
+            drift,
+            push,
+            (time - CROUCH.1 as f32) / push,
+        )
     } else if time <= TOUCHDOWN as f32 {
         TAKEOFF_BACK + drift * (time - TOE_OFF as f32)
     } else if time <= RISE.0 as f32 {
-        cubic(LANDING_BACK, HERO_BACK, drift, 0.0, settle, (time - TOUCHDOWN as f32) / settle)
+        cubic(
+            LANDING_BACK,
+            HERO_BACK,
+            drift,
+            0.0,
+            settle,
+            (time - TOUCHDOWN as f32) / settle,
+        )
     } else {
         let amount = smooth((time - RISE.0 as f32) / (RISE.1 - RISE.0) as f32);
         HERO_BACK + (LANDING_BACK - HERO_BACK) * amount
@@ -1611,7 +1821,14 @@ fn hips_path(time: f64) -> (f32, f32) {
         let elapsed = (time - TOE_OFF as f32) / RATE;
         TAKEOFF_GAIN + takeoff_speed() * elapsed - 0.5 * GRAVITY * elapsed * elapsed
     } else if time <= RISE.0 as f32 {
-        cubic(-LAND_DROP, -HERO_DEPTH, -landing_speed, 0.0, settle, (time - TOUCHDOWN as f32) / settle)
+        cubic(
+            -LAND_DROP,
+            -HERO_DEPTH,
+            -landing_speed,
+            0.0,
+            settle,
+            (time - TOUCHDOWN as f32) / settle,
+        )
     } else {
         let amount = smooth((time - RISE.0 as f32) / (RISE.1 - RISE.0) as f32);
         -HERO_DEPTH * (1.0 - amount)
@@ -1794,8 +2011,8 @@ fn report_motion(path: &str, stand: &Stand) -> Result<(), Box<dyn std::error::Er
                 Some(axis) => Vec3::from_array(axis),
                 None => rig.twist_axis(joint, &pose.local, &pose.world),
             };
-            let change = quat(rig.rest(joint).rotation).conjugate()
-                * quat(pose.local[joint].rotation);
+            let change =
+                quat(rig.rest(joint).rotation).conjugate() * quat(pose.local[joint].rotation);
             let split = swing_twist(change, axis);
             if split.swing > swing.0 {
                 swing = (split.swing, time as f64);

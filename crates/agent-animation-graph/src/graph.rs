@@ -262,7 +262,11 @@ pub struct Stack {
 impl Graph {
     pub fn new(times: Times, nodes: Vec<NodeConfig>) -> Result<Self, GraphError> {
         let order = topological_order(&nodes)?;
-        Ok(Self { times, nodes, order })
+        Ok(Self {
+            times,
+            nodes,
+            order,
+        })
     }
 
     /// The node configurations, in the order they are written in.
@@ -382,7 +386,12 @@ impl Graph {
         };
         let mut preopened: HashMap<String, Flow> = HashMap::new();
         for entry in &self.nodes {
-            if let NodeConfig::Import { id, asset, skeleton } = entry {
+            if let NodeConfig::Import {
+                id,
+                asset,
+                skeleton,
+            } = entry
+            {
                 if wanted.as_ref().is_some_and(|needed| !needed.contains(id)) {
                     continue;
                 }
@@ -447,9 +456,9 @@ impl Graph {
                     clock.ranges.insert(id.to_owned(), span);
                 }
                 _ => {
-                    let input = node.input().ok_or_else(|| {
-                        GraphError::Config(format!("node {id} is missing input"))
-                    })?;
+                    let input = node
+                        .input()
+                        .ok_or_else(|| GraphError::Config(format!("node {id} is missing input")))?;
                     let span = clock.spans.get(input).copied().flatten();
                     let mut times = clock.grid.clone();
                     if let Some((start, end)) = span {
@@ -513,10 +522,9 @@ impl Graph {
                 Some(sample) => wanted.push(sample),
                 None => {
                     let said = match (grid.first(), grid.last()) {
-                        (Some(first), Some(last)) => format!(
-                            "{first}..{last} by {}",
-                            self.times.step.unwrap_or(0.0)
-                        ),
+                        (Some(first), Some(last)) => {
+                            format!("{first}..{last} by {}", self.times.step.unwrap_or(0.0))
+                        }
                         _ => "no time".to_owned(),
                     };
                     return Err(GraphError::Config(format!(
@@ -586,9 +594,9 @@ impl Graph {
                     }
                 }
                 _ => {
-                    let input = node.input().ok_or_else(|| {
-                        GraphError::Config(format!("node {id} is missing input"))
-                    })?;
+                    let input = node
+                        .input()
+                        .ok_or_else(|| GraphError::Config(format!("node {id} is missing input")))?;
                     let mut asks: Vec<f64> = Vec::new();
                     match reads.fixed {
                         Some(at) => asks.push(at),
@@ -636,9 +644,7 @@ impl Graph {
                         .map(NodeConfig::id)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    GraphError::Config(format!(
-                        "the graph has no node {id}; its nodes are {known}"
-                    ))
+                    GraphError::Config(format!("the graph has no node {id}; its nodes are {known}"))
                 })?;
             pending.extend(node.inputs().into_iter().map(str::to_owned));
         }
@@ -759,9 +765,7 @@ impl Graph {
                     let base = match sources.first() {
                         Some(flow) => (*flow).clone(),
                         None => {
-                            return Err(GraphError::Config(format!(
-                                "mix node {id} has no inputs"
-                            )));
+                            return Err(GraphError::Config(format!("mix node {id} has no inputs")));
                         }
                     };
                     // A mix lays its cuts on the whole graph clock, whatever

@@ -37,9 +37,10 @@ mod controllers;
 mod delta;
 mod describe;
 mod graph;
-mod merge;
 mod measure;
-mod mix;mod node;
+mod merge;
+mod mix;
+mod node;
 mod nodes;
 mod numeric;
 mod part;
@@ -53,10 +54,11 @@ pub use anchor::{Anchor, Axis, Pole};
 pub use animation::{Animation, CurveComponent, CurveOrigin, CurveSummary, Pose};
 pub use bake::{BakeReport, bake};
 pub use config::{
-    AnchorConfig, AxisConfig, BlendConfig, Ease, GraphConfig, IkComponentConfig,
+    AnchorConfig, AxisConfig, BlendConfig, Ease, GraphConfig, IkBendGuideConfig, IkComponentConfig,
     IkConstraintConfig, IkLimitConfig, IkParameterConfig, IkTargetConfig, MixClipConfig,
     NodeConfig, OrientationConfig, PoleConfig, Times,
-};pub use controllers::{Controllers, world_basis, world_position};
+};
+pub use controllers::{Controllers, world_basis, world_position};
 pub use delta::{Delta, JointDelta};
 pub use describe::{
     BlendShapeDescription, ChannelDescription, ClipDescription, Description, JointDescription,
@@ -65,11 +67,12 @@ pub use describe::{
 pub use graph::{Flow, Graph, Layer, Stack, Window};
 pub use measure::{Measure, Measurement, ground, measure};
 pub use node::{GraphError, Input, Node, Output, TimeReads};
-pub use part::Part;
 pub use nodes::{
-    Aim, Blendshape, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint,
-    IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget, Move, Orientation, Pin, Pivot, Turn,
+    Aim, Blendshape, DEFAULT_BEND_GUIDE_MARGIN, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone,
+    IkBendGuide, IkComponent, IkConstraint, IkGeneral, IkLimit, IkLimits, IkParameter, IkTarget,
+    Move, Orientation, Pin, Pivot, Turn,
 };
+pub use part::Part;
 pub use residual::{Residual, ResidualKind};
 pub use rig::{Rig, animated_skeleton};
 pub use solve::{SwingTwist, quat, swing_twist};

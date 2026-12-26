@@ -195,10 +195,8 @@ mod tests {
     use agent_usd::CharacterScene;
 
     fn fixture() -> (std::path::PathBuf, CharacterScene, agent_usd::Stage) {
-        let directory = std::env::temp_dir().join(format!(
-            "agent-animation-graph-bake-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("agent-animation-graph-bake-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("temp directory");
         let target = directory.join("skin_character.usda");
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -237,7 +235,10 @@ mod tests {
         assert_eq!(track.rotations.times, vec![0.0, 10.0, 12.0, 14.0]);
         assert_eq!(track.translations.times, vec![0.0, 10.0]);
         for value in &track.rotations.values[1..] {
-            assert!((value[0] - turn[0]).abs() < 1.0e-9 && value[3] == turn[3], "{value:?}");
+            assert!(
+                (value[0] - turn[0]).abs() < 1.0e-9 && value[3] == turn[3],
+                "{value:?}"
+            );
         }
         scene.save(&stage).expect("save");
 
@@ -265,7 +266,9 @@ mod tests {
                 animation.local(&rig, 1, time).rotation,
             );
             assert!(
-                left.iter().zip(right).all(|(left, right)| (left - right).abs() < 1.0e-5),
+                left.iter()
+                    .zip(right)
+                    .all(|(left, right)| (left - right).abs() < 1.0e-5),
                 "at {time}: {left:?} against {right:?}"
             );
         }

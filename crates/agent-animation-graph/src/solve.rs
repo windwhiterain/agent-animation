@@ -246,7 +246,9 @@ pub(crate) fn same_offset(left: [f64; 3], right: [f64; 3]) -> bool {
 /// Whether two linear maps agree to within a ten-thousandth of the larger.
 fn close(left: Mat3, right: Mat3) -> bool {
     let (left, right) = (left.to_cols_array(), right.to_cols_array());
-    let largest = right.iter().fold(1.0f32, |largest, value| largest.max(value.abs()));
+    let largest = right
+        .iter()
+        .fold(1.0f32, |largest, value| largest.max(value.abs()));
     left.iter()
         .zip(right)
         .all(|(left, right)| (left - right).abs() <= 1.0e-4 * largest)
@@ -255,7 +257,9 @@ fn close(left: Mat3, right: Mat3) -> bool {
 /// Whether two transforms agree to within a ten-thousandth of the larger.
 fn close4(left: Mat4, right: Mat4) -> bool {
     let (left, right) = (left.to_cols_array(), right.to_cols_array());
-    let largest = right.iter().fold(1.0f32, |largest, value| largest.max(value.abs()));
+    let largest = right
+        .iter()
+        .fold(1.0f32, |largest, value| largest.max(value.abs()));
     left.iter()
         .zip(right)
         .all(|(left, right)| (left - right).abs() <= 1.0e-4 * largest)

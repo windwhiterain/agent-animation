@@ -30,9 +30,10 @@
 use agent_animation::MainAxes;
 use agent_animation_graph::{
     AnchorConfig, Animation, AxisConfig, BlendConfig, GraphConfig, Measure, MixClipConfig,
-    NodeConfig, OrientationConfig, PoleConfig, Rig, Times, Track, animated_skeleton, bake,
-    ground, measure,
-};use agent_usd::{CharacterScene, SkeletonDef, Stage};
+    NodeConfig, OrientationConfig, PoleConfig, Rig, Times, Track, animated_skeleton, bake, ground,
+    measure,
+};
+use agent_usd::{CharacterScene, SkeletonDef, Stage};
 use glam::{Mat3, Quat, Vec3};
 
 /// The first and last time code of the authored clip.
@@ -79,8 +80,12 @@ const fn degrees(angle: f32) -> f32 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args().skip(1).filter(|argument| argument != "--json");
-    let json = std::env::args().skip(1).any(|argument| argument == "--json");
+    let mut arguments = std::env::args()
+        .skip(1)
+        .filter(|argument| argument != "--json");
+    let json = std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--json");
     let source = arguments
         .next()
         .unwrap_or_else(|| "examples/HumanFemale.walk.usdc".to_owned());
@@ -208,8 +213,9 @@ impl Stand {
         let ankle_height = position("LFoot").z - frame.ground;
         let ankle = [LEFT, RIGHT].map(|side| {
             let across = if side == LEFT { 1.0 } else { -1.0 };
-            let point =
-                frame.center + frame.left * (STANCE_WIDTH * 0.5 * across) + frame.forward * ANKLE_AHEAD;
+            let point = frame.center
+                + frame.left * (STANCE_WIDTH * 0.5 * across)
+                + frame.forward * ANKLE_AHEAD;
             Vec3::new(point.x, point.y, frame.ground + ankle_height)
         });
         let (sin, cos) = TOE_OUT.sin_cos();
@@ -232,9 +238,14 @@ impl Stand {
 
         // The hips stand where the shorter leg is all but straight.
         let leg = |side: &str| {
-            let knee = definition.joint_index(&format!("{side}Knee")).expect("a knee");
-            let foot = definition.joint_index(&format!("{side}Foot")).expect("a foot");
-            vec3(base.local[knee].translation).length() + vec3(base.local[foot].translation).length()
+            let knee = definition
+                .joint_index(&format!("{side}Knee"))
+                .expect("a knee");
+            let foot = definition
+                .joint_index(&format!("{side}Foot"))
+                .expect("a foot");
+            vec3(base.local[knee].translation).length()
+                + vec3(base.local[foot].translation).length()
         };
         let reach = leg("L").min(leg("R")) * 0.995;
         let hips = position("Hips");
@@ -285,52 +296,71 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
     // How far along each part of the motion a time code is, as tracks: 0
     // standing, 1 at the bottom of the squat; 0 with the arm at the side, 1
     // with the hand on the object; 0 with the fingers open, 1 closed.
-    let mut nodes = vec![NodeConfig::Freeze { id: "freeze".to_owned(), input: "char".to_owned(), at: 0.0 }];    // The feet are planted before the body moves. A node turns a joint from
+    let mut nodes = vec![NodeConfig::Freeze {
+        id: "freeze".to_owned(),
+        input: "char".to_owned(),
+        at: 0.0,
+    }]; // The feet are planted before the body moves. A node turns a joint from
     // where it is, so a foot's handle carries the world orientation the foot is
     // to keep only while nothing above it has moved yet; the leg is solved to
     // that handle once the hips have gone down.
     for (side, name) in [(LEFT, "L"), (RIGHT, "R")] {
         let foot = format!("{name}Foot");
         let handle = format!("foot.{name}");
-        push_chain!(nodes, Move {
-            joint: foot.clone(),
-            to: Some(stand.ankle[side].to_array()),
-            by: None,
-            emit: Some(handle.clone()),
-        });
-        push_chain!(nodes, Pin {
-            joint: foot.clone(),
-            position: None,
-            orientation: Some(OrientationConfig::World(columns(stand.foot[side]))),
-            emit: Some(handle.clone()),
-        });
-        push_chain!(nodes, Pivot {
-            joint: foot,
-            about: AnchorConfig::Joint(format!("{name}Toes")),
-            axis: stand.lateral[side].to_array(),
-            angle: squat_scaled(HEEL_LIFT),
-            emit: Some(handle),
-        });
+        push_chain!(
+            nodes,
+            Move {
+                joint: foot.clone(),
+                to: Some(stand.ankle[side].to_array()),
+                by: None,
+                emit: Some(handle.clone()),
+            }
+        );
+        push_chain!(
+            nodes,
+            Pin {
+                joint: foot.clone(),
+                position: None,
+                orientation: Some(OrientationConfig::World(columns(stand.foot[side]))),
+                emit: Some(handle.clone()),
+            }
+        );
+        push_chain!(
+            nodes,
+            Pivot {
+                joint: foot,
+                about: AnchorConfig::Joint(format!("{name}Toes")),
+                axis: stand.lateral[side].to_array(),
+                angle: squat_scaled(HEEL_LIFT),
+                emit: Some(handle),
+            }
+        );
     }
     // The hips go down and back, and pitch; a world-space pitch then turns the
     // spine and the head as a whole, each joint from where its parent left it.
-    push_chain!(nodes, Move {
-        joint: "Hips".to_owned(),
-        to: Some(stand.hips.to_array()),
-        by: Some(Track::through([
-            (DESCEND.0, [0.0; 3]),
-            (DESCEND.1, drop(stand).to_array()),
-            (RISE.0, drop(stand).to_array()),
-            (RISE.1, [0.0; 3]),
-        ])),
-        emit: Some("hips".to_owned()),
-    });
-    push_chain!(nodes, Turn {
-        joint: "Hips".to_owned(),
-        axis: AxisConfig::World(frame.left.to_array()),
-        angle: squat_scaled(HIPS_PITCH),
-        emit: None,
-    });
+    push_chain!(
+        nodes,
+        Move {
+            joint: "Hips".to_owned(),
+            to: Some(stand.hips.to_array()),
+            by: Some(Track::through([
+                (DESCEND.0, [0.0; 3]),
+                (DESCEND.1, drop(stand).to_array()),
+                (RISE.0, drop(stand).to_array()),
+                (RISE.1, [0.0; 3]),
+            ])),
+            emit: Some("hips".to_owned()),
+        }
+    );
+    push_chain!(
+        nodes,
+        Turn {
+            joint: "Hips".to_owned(),
+            axis: AxisConfig::World(frame.left.to_array()),
+            angle: squat_scaled(HIPS_PITCH),
+            emit: None,
+        }
+    );
     for (joint, pitch) in [
         ("Torso", SPINE_PITCH[0]),
         ("Chest", SPINE_PITCH[1]),
@@ -338,65 +368,81 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
         ("Neck", NECK_PITCH),
         ("Head", HEAD_PITCH),
     ] {
-        push_chain!(nodes, Turn {
-            joint: joint.to_owned(),
-            axis: AxisConfig::World(frame.left.to_array()),
-            angle: squat_scaled(pitch),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Turn {
+                joint: joint.to_owned(),
+                axis: AxisConfig::World(frame.left.to_array()),
+                angle: squat_scaled(pitch),
+                emit: None,
+            }
+        );
     }
     // Each leg is solved to wherever the planted foot left its handle, and the
     // foot is pinned back there with the orientation the handle carries.
     for (side, name) in [(LEFT, "L"), (RIGHT, "R")] {
         let foot = format!("{name}Foot");
         let handle = format!("foot.{name}");
-        push_chain!(nodes, Ik2Bone {
-            root: format!("{name}Leg"),
-            middle: format!("{name}Knee"),
-            end: foot.clone(),
-            target: AnchorConfig::Controller(handle.clone()),
-            pole: PoleConfig::Direction(stand.heading[side].to_array()),
-            twist: None,
-            emit: Some(format!("ankle.{name}")),
-        });        push_chain!(nodes, Pin {
-            joint: foot,
-            position: Some(AnchorConfig::Controller(handle.clone())),
-            orientation: Some(OrientationConfig::Controller(handle)),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Ik2Bone {
+                root: format!("{name}Leg"),
+                middle: format!("{name}Knee"),
+                end: foot.clone(),
+                target: AnchorConfig::Controller(handle.clone()),
+                pole: PoleConfig::Direction(stand.heading[side].to_array()),
+                twist: None,
+                emit: Some(format!("ankle.{name}")),
+            }
+        );
+        push_chain!(
+            nodes,
+            Pin {
+                joint: foot,
+                position: Some(AnchorConfig::Controller(handle.clone())),
+                orientation: Some(OrientationConfig::Controller(handle)),
+                emit: None,
+            }
+        );
         // The toes stay flat on the ground while the foot lifts its heel.
-        push_chain!(nodes, Pin {
-            joint: format!("{name}Toes"),
-            position: None,
-            orientation: Some(OrientationConfig::Reference),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Pin {
+                joint: format!("{name}Toes"),
+                position: None,
+                orientation: Some(OrientationConfig::Reference),
+                emit: None,
+            }
+        );
     }
     // The shoulder girdle goes with the reaching arm: forward and down.
-    for (axis, angle) in [
-        (frame.forward, SHOULDER_DOWN),
-        (Vec3::Z, SHOULDER_FORWARD),
-    ] {
-        push_chain!(nodes, Turn {
-            joint: "RShldr".to_owned(),
-            axis: AxisConfig::World(axis.to_array()),
-            angle: scaled(REACH, ARM_HOME, angle),
-            emit: None,
-        });
+    for (axis, angle) in [(frame.forward, SHOULDER_DOWN), (Vec3::Z, SHOULDER_FORWARD)] {
+        push_chain!(
+            nodes,
+            Turn {
+                joint: "RShldr".to_owned(),
+                axis: AxisConfig::World(axis.to_array()),
+                angle: scaled(REACH, ARM_HOME, angle),
+                emit: None,
+            }
+        );
     }
     // The free arm hangs by its own weight rather than with the chest, and
     // swings a little behind for balance.
     let hang = (-Vec3::Z - frame.forward * ARM_BACK.tan()).normalize();
-    push_chain!(nodes, Aim {
-        joint: "LArm".to_owned(),
-        direction: Track::through([
-            (DESCEND.0, (-Vec3::Z).to_array()),
-            (DESCEND.1, hang.to_array()),
-            (RISE.0, hang.to_array()),
-            (RISE.1, (-Vec3::Z).to_array()),
-        ]),
-        emit: None,
-    });
+    push_chain!(
+        nodes,
+        Aim {
+            joint: "LArm".to_owned(),
+            direction: Track::through([
+                (DESCEND.0, (-Vec3::Z).to_array()),
+                (DESCEND.1, hang.to_array()),
+                (RISE.0, hang.to_array()),
+                (RISE.1, (-Vec3::Z).to_array()),
+            ]),
+            emit: None,
+        }
+    );
     // The reaching arm is solved toward a wrist target. That branch is cut
     // into the timeline over the reach — the editor's transition is what
     // fades an arm in and out, not a weight on the solve.
@@ -404,29 +450,45 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
         .last()
         .map(|node| node.id().to_owned())
         .expect("the chain has nodes");
-    push_chain!(nodes, Ik2Bone {
-        root: "RArm".to_owned(),
-        middle: "RElbow".to_owned(),
-        end: "RHand".to_owned(),
-        target: AnchorConfig::Point(stand.wrist.to_array()),
-        pole: PoleConfig::Direction(stand.pole.to_array()),
-        twist: None,
-        emit: Some("wrist.R".to_owned()),
-    });
+    push_chain!(
+        nodes,
+        Ik2Bone {
+            root: "RArm".to_owned(),
+            middle: "RElbow".to_owned(),
+            end: "RHand".to_owned(),
+            target: AnchorConfig::Point(stand.wrist.to_array()),
+            pole: PoleConfig::Direction(stand.pole.to_array()),
+            twist: None,
+            emit: Some("wrist.R".to_owned()),
+        }
+    );
     // The fingers curl toward the palm, about the joint's own X.
     for (index, joint) in [
-        "RIndex", "RIndexMid", "RIndexTip", "RMiddle", "RMiddleMid", "RMiddleTip", "RRing",
-        "RRingMid", "RRingTip", "RPinky", "RPinkyMid", "RPinkyTip",
+        "RIndex",
+        "RIndexMid",
+        "RIndexTip",
+        "RMiddle",
+        "RMiddleMid",
+        "RMiddleTip",
+        "RRing",
+        "RRingMid",
+        "RRingTip",
+        "RPinky",
+        "RPinkyMid",
+        "RPinkyTip",
     ]
     .iter()
     .enumerate()
     {
-        push_chain!(nodes, Turn {
-            joint: (*joint).to_owned(),
-            axis: AxisConfig::Local(Vec3::X.to_array()),
-            angle: Track::through([(GRASP.0, 0.0), (GRASP.1, FINGER_CURL[index % 3])]),
-            emit: None,
-        });
+        push_chain!(
+            nodes,
+            Turn {
+                joint: (*joint).to_owned(),
+                axis: AxisConfig::Local(Vec3::X.to_array()),
+                angle: Track::through([(GRASP.0, 0.0), (GRASP.1, FINGER_CURL[index % 3])]),
+                emit: None,
+            }
+        );
     }
     // The arm that reaches is a branch of its own, cut into the timeline: in
     // over the reach, out again as the hand comes home to the side. Nothing on
@@ -470,7 +532,8 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             },
         ],
     });
-    let mut with_import = vec![NodeConfig::Import { id: "char".to_owned(),
+    let mut with_import = vec![NodeConfig::Import {
+        id: "char".to_owned(),
         asset: source.to_owned(),
         skeleton: None,
     }];

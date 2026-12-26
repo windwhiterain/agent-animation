@@ -94,10 +94,30 @@ impl Node for Ik2Bone {
             // joint — under the root as it now is — swings its own onto the
             // lower one. Each swing keeps the twist its parent gives it, so a
             // knee stays a hinge.
-            let root_rotation = swing(rig, self.root, root_local, root_parent, upper, limb.upper, 1.0)?;
-            let root_world =
-                root_parent * JointPose { rotation: usd(root_rotation), ..root_local }.matrix();
-            let middle_rotation = swing(rig, self.middle, middle_local, root_world, lower, limb.lower, 1.0)?;
+            let root_rotation = swing(
+                rig,
+                self.root,
+                root_local,
+                root_parent,
+                upper,
+                limb.upper,
+                1.0,
+            )?;
+            let root_world = root_parent
+                * JointPose {
+                    rotation: usd(root_rotation),
+                    ..root_local
+                }
+                .matrix();
+            let middle_rotation = swing(
+                rig,
+                self.middle,
+                middle_local,
+                root_world,
+                lower,
+                limb.lower,
+                1.0,
+            )?;
             // The roll about the bone, when asked for: a turn of the middle
             // joint about the direction it now points, which carries the end
             // joint round the bone without moving it off the target.
@@ -122,11 +142,19 @@ impl Node for Ik2Bone {
                 }
                 None => middle_rotation,
             };
-            let middle_world =
-                root_world * JointPose { rotation: usd(middle_rotation), ..middle_local }.matrix();
+            let middle_world = root_world
+                * JointPose {
+                    rotation: usd(middle_rotation),
+                    ..middle_local
+                }
+                .matrix();
 
-            output.delta.key_rotation(self.root, time, usd(root_rotation));
-            output.delta.key_rotation(self.middle, time, usd(middle_rotation));
+            output
+                .delta
+                .key_rotation(self.root, time, usd(root_rotation));
+            output
+                .delta
+                .key_rotation(self.middle, time, usd(middle_rotation));
             for (joint, bone, now) in [
                 (self.middle, middle_bone, pose.local[self.middle]),
                 (self.end, end_bone, pose.local[self.end]),
@@ -135,7 +163,15 @@ impl Node for Ik2Bone {
                     output.delta.key_translation(joint, time, bone.translation);
                 }
             }
-            emit(&mut output, &self.emit, rig, self.end, time, end_local, middle_world);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.end,
+                time,
+                end_local,
+                middle_world,
+            );
         }
         Ok(output)
     }

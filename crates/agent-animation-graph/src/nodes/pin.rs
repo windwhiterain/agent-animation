@@ -83,7 +83,15 @@ impl Node for Pin {
                 local.rotation = usd(orient(rig, self.joint, local, parent, basis)?);
                 output.delta.key_rotation(self.joint, time, local.rotation);
             }
-            emit(&mut output, &self.emit, rig, self.joint, time, local, parent);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.joint,
+                time,
+                local,
+                parent,
+            );
         }
         Ok(output)
     }

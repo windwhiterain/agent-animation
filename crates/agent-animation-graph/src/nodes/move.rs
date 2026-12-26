@@ -45,7 +45,15 @@ impl Node for Move {
                 translation,
                 ..pose.local[self.joint]
             };
-            emit(&mut output, &self.emit, rig, self.joint, time, local, parent);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.joint,
+                time,
+                local,
+                parent,
+            );
         }
         Ok(output)
     }

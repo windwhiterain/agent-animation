@@ -35,7 +35,15 @@ impl Node for Aim {
             let rotation = usd(swing(rig, self.joint, local, parent, axis, direction, 1.0)?);
             output.delta.key_rotation(self.joint, time, rotation);
             let aimed = JointPose { rotation, ..local };
-            emit(&mut output, &self.emit, rig, self.joint, time, aimed, parent);
+            emit(
+                &mut output,
+                &self.emit,
+                rig,
+                self.joint,
+                time,
+                aimed,
+                parent,
+            );
         }
         Ok(output)
     }
