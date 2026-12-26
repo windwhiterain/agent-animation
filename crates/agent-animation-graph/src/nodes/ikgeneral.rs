@@ -596,10 +596,12 @@ impl IkGeneral {
     }
 
     fn reference_bases(&self, input: &Input<'_>) -> BTreeMap<usize, Mat3> {
-        let Some(&time) = input.times.first() else {
+        if input.times.is_empty() {
             return BTreeMap::new();
-        };
-        let pose = input.animation.pose(input.rig, time);
+        }
+        // The clip's first sampled pose: the same pose a full composition
+        // reads, even when only a few times are answered on their own.
+        let pose = input.animation.pose(input.rig, input.first);
         self.targets
             .iter()
             .filter_map(|target| match target {
@@ -3423,6 +3425,7 @@ mod tests {
             unplaced: animation,
             controllers: &Controllers::new(),
             times,
+            first: times.first().copied().unwrap_or(0.0),
         })
         .unwrap()
     }
@@ -3721,6 +3724,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .is_err()
         );
@@ -3734,6 +3738,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .is_err()
         );
@@ -3772,6 +3777,7 @@ mod tests {
                 unplaced: &unplaced,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .expect("the solve");
         let keys: BTreeMap<_, _> = output.delta.joints().collect();
@@ -3813,6 +3819,7 @@ mod tests {
                 unplaced: &unplaced,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .expect("the solve");
         let keys: BTreeMap<_, _> = output.delta.joints().collect();
@@ -3867,8 +3874,8 @@ mod tests {
                     unplaced: &animation,
                     controllers: &Controllers::new(),
                     times: &[time],
-                })
-                .expect("the solve");
+                    first: time,
+                })                .expect("the solve");
             let local = solved_local(&rig, &animation, &output, time);
             let world = compose(&rig, &local).unwrap();
             assert!(
@@ -4035,6 +4042,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[3.0],
+                first: 3.0,
             })
             .unwrap_err();
         let message = error.to_string();
@@ -4069,6 +4077,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .unwrap_err();
         let message = error.to_string();
@@ -4099,6 +4108,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .is_err()
         );
@@ -4136,6 +4146,7 @@ mod tests {
                 unplaced: &animation,
                 controllers: &Controllers::new(),
                 times: &[0.0],
+                first: 0.0,
             })
             .expect("the solve");
         let mut local = animation.pose(&rig, 0.0).local;

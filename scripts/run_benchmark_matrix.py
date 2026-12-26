@@ -131,14 +131,16 @@ def storyboard_reference(benchmark: Benchmark, topic: str, session_cwd: str | No
 
 
 def render_hint(benchmark: Benchmark, model: str, topic: str, video_path: str) -> str:
-    command = benchmark.render_command(model, topic, Path("<baked.usdc>"), Path(video_path))
+    graph = f"benchmark/models/{model}/topics/{topic}/source/graph.json"
+    command = benchmark.render_command(model, topic, Path(graph), Path(video_path))
     text = shlex.join(command)
     for key, value in {
         "{workspace}": "/workspace",
         "{root}": "/workspace",
         "{python}": "python3",
         "{animation_cli}": "python/agent_animation_cli.py",
-        "{asset}": "<baked.usdc>",
+        "{graph}": graph,
+        "{asset}": "<asset>",
         "{video}": video_path,
         "{model}": model,
         "{topic}": topic,

@@ -53,13 +53,15 @@ first clip; without `eye`/`target`, frames the skeleton's rest bounds. Returns
   measurements. Each entry is in the tool's own text form, e.g.
   `height=["Hips:0"]`, `angle=["LLeg:LKnee:LFoot"]`, `channel=["AK_25_JawOpen"]`.
 - `jumps(asset, skeleton=None, from_time=None, to_time=None, step=None, threshold=None)` → joints whose speed changes abruptly.
-- `run_graph(graph, out=None, skeleton=None, from_time=None, to_time=None, step=None)` → compose a graph and, with `out`, bake it into a copy of its imported
-  asset. `graph` is a dict, JSON text, a path, or a `Graph` from the graph
-  builder below; returns the `run --json` report (`times`, `range`, `layers`,
-  `controllers`, `bake`).- `layers(graph, layer=None, at_time=None, from_time=None, to_time=None, step=None, skeleton=None)` → per-layer summary and residuals.
-- `paths(graph, joint=None, controller=None, layer=None, view=None, out_png=None, from_time=None, to_time=None, step=None, skeleton=None)` →
-  trajectories as JSON, or draws them to `out_png` when given.
-- `camera_add(asset, out, eye=None, target=None, yaw=None, pitch=None, distance=None, start=None, end=None)` → seed a camera bone into a copy; returns a
+- `run_graph(graph, out=None, skeleton=None, node=None, from_time=None, to_time=None, step=None)` → compose a graph and, with `out`, bake it into a copy of its imported
+  asset. `graph` is a dict, JSON text or a path; `node` names the node to read
+  the graph only as far as — only the nodes it reads are composed, and with
+  `out` it is that node's clip that is baked. Returns the `run --json` report
+  (`times`, `range`, `layers`, `controllers`, `bake`).
+- `layers(graph, layer=None, at_time=None, from_time=None, to_time=None, step=None, skeleton=None, node=None)` → per-layer summary and residuals; `node` reads the graph only as far as that node. `at_time` answers one time on its own: only the nodes and sampled times that time needs are solved — a pointwise node once, an `ik_general` with `warm_start` over the chain of sampled times up to it — and each layer of the answer carries `solved`, how many sampled times it was solved at. (Needs `step` on the graph's `times`; without it the whole clock is composed.)
+- `paths(graph, joint=None, controller=None, layer=None, view=None, out_png=None, from_time=None, to_time=None, step=None, skeleton=None, node=None)` →
+  trajectories as JSON, or draws them to `out_png` when given; `node` traces
+  that node's clip instead of the graph's last one.- `camera_add(asset, out, eye=None, target=None, yaw=None, pitch=None, distance=None, start=None, end=None)` → seed a camera bone into a copy; returns a
   report with `skeleton`, `clip`, `keyed_at`, `eye`.
 - `camera_info(asset)` → a report of the camera bone an asset has
   (`has_camera`, and its `skeleton`, `joint`, `clip`, `key_times`, `plays`).
@@ -69,43 +71,66 @@ first clip; without `eye`/`target`, frames the skeleton's rest bounds. Returns
 
 ### `graph(start=None, end=None, step=None)`
 
-Start a graph as Python instead of as JSON: returns a `Graph` — the dict `run_graph`, `layers`
-and `paths` read, so it goes where a path would — with one method per node kind. Every method
-returns the node's id, which is what the next node's `input` names; `g.save(path)` writes the JSON
-document and `Graph.load(path)` reads one back.
+A graph in Python is the document itself — `{"times": {...}, "nodes": [...]}`, a plain `dict` — so
+`graph(...)` starts that dict and nodes are appended, patched and generated with Python's own list
+and dict operations. `agent_animation_graph` (on `sys.path` beside the client) holds the vocabulary
+a node's fields are written in and helpers over the document; it builds nothing that has to be
+passed back through it.
 
 ```python
 import animation
 import agent_animation_graph as ag
 
-graph = animation.graph(start=101, end=173, step=1)
-char = graph.import_asset("examples/HumanFemale.walk.usdc")
-hold = graph.freeze(char, at=101)
-foot = graph.move(hold, "LFoot", to=[6.5, 0.4, 10.5], emit="foot.L")
-leg = graph.ik_2bone(foot, "LLeg", "LKnee", "LFoot",
-                     target=ag.controller("foot.L"), pole=[-0.7, -0.7, 0.0])
-animation.run_graph(graph, out="baked.usdc")      # a Graph goes where a path does
+g = animation.graph(start=101, end=173, step=1)
+g["nodes"] += [
+    {"id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc"},
+    {"id": "hold", "type": "freeze", "input": "char", "at": 101},
+    {"id": "foot", "type": "move", "input": "hold", "joint": "LFoot",
+     "to": [6.5, 0.4, 10.5], "emit": "foot.L"},
+    {"id": "leg", "type": "ik_2bone", "input": "foot",
+     "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+     "target": ag.controller("foot.L"), "pole": ag.direction([-0.7, -0.7, 0.0])},
+]
+ag.check(g)                                      # ids, inputs, cycles
+animation.run_graph(g, out="baked.usdc")         # a dict goes where a path does
+ag.save(g, "graph.json"); g2 = ag.load("graph.json")
 ```
 
-Node methods: `import_asset`, `merge`, `mix`, `freeze`, `move`, `turn`, `pivot`, `pin`, `aim`,
-`ik_2bone`, `ik_general`, `blendshape`; `graph.add({...})` adds any other node as its JSON. `mix`
-is the editor: cuts of clips of one rig placed on one clock and blended into one clip
-(`ag.clip("reach", from_=140, to=168, at=132, blend=[132, 140])` is one cut). The
-vocabulary the fields are written in is `agent_animation_graph` (on `sys.path` beside the client):
+A node's fields are the JSON ones `docs/animation-graph.md` writes: `import` names its `asset`,
+`merge` and `mix` name their `inputs`, every other node takes one `input`. The vocabulary is
 `point`, `path`, `joint`, `frame`, `controller`, `reference`, `world`, `local`, `direction`,
 `toward`, `track`, `clip`, `parameter`, `chain`, `position_target`, `orientation_target`,
 `position_constraint`, `orientation_constraint`, `bone_constraint`, `axes_limit`,
-`swing_twist_limit` — and bare values work too: `[x, y, z]` is a fixed point, a name is a joint, a
-number or vector is a constant track, `[[time, value], ...]` a track through its keys. Nodes are
-checked as they are added: a duplicate id, an `input` naming no earlier node, a bad track or a pin
-with no position raises in Python, not from the daemon.
+`swing_twist_limit` — each returns the JSON value its field takes (`ag.point(1, 2, 3)` →
+`{"point": [1.0, 2.0, 3.0]}`, `ag.track((0, 0.0), (24, 1.0))` → `[[0.0, 0.0], [24.0, 1.0]]`), and
+`ag.clip("reach", from_=140, to=168, at=132, blend=[132, 140])` builds one `mix` cut. `mix` is the
+editor: cuts of clips of one rig placed on one clock and blended into one clip.
+
+Over the document: `ag.check(g)` refuses a duplicate id, a read naming no node, a cycle and a mix
+cut that is not one of the mix's inputs (the daemon settles field names and values and names the
+node it refused); `ag.node(g, id)` is that node's dict, `ag.ancestors(g, id)` the ids it reads,
+`ag.until(g, id)` the graph cut down to them, and `ag.to_json`/`ag.save`/`ag.load` the file form.
+
+To look at one node's clip rather than the graph's last one: `render_node(g, "leg",
+out="leg.mp4")` renders it straight from the composed animation (no USD written), and
+`run_graph(g, node="leg", out="node.usdc")` bakes it to a copy if a file is what you want.
 
 ## Rendering and assets
-- `render_still(asset, out, time=None, width=960, height=720, yaw=None, pitch=None, no_camera=False, eye=None, target=None, skeleton=None, curves=None)` → render one frame to a
+- `render_still(asset=None, out=None, time=None, width=960, height=720, yaw=None, pitch=None, no_camera=False, eye=None, target=None, skeleton=None, curves=None, graph=None, node=None)` → render one frame to a
   PNG through the daemon's warm renderer and return `{"out", "time", "width", "height", "camera_bone", "diagnostics"}` (plus `"skeleton"` / `"curves"` when those overlays were asked for).
-- `clip_video(asset, out, start=None, end=None, fps=None, step=None, width=960, height=720, yaw=None, pitch=None, no_camera=False, eye=None, target=None, skeleton=None, curves=None)` → render a clip to an H.264 mp4 and return `{"out", "frames", "width", "height", "fps", ...}`. `eye`
+  `graph` (with `node`, one of its nodes) renders the graph's own animation —
+  **nothing is baked to USD** — and with `time` only what that time needs is
+  solved; `asset` renders an asset's clip.
+- `clip_video(asset=None, out=None, start=None, end=None, fps=None, step=None, width=960, height=720, yaw=None, pitch=None, no_camera=False, eye=None, target=None, skeleton=None, curves=None, graph=None, node=None)` → render a clip to an H.264 mp4 and return `{"out", "frames", "width", "height", "fps", ...}`; `graph` plays the graph's composed animation (start/end default to its range), `asset` the asset's clip. `eye`
   and `target` are `[x, y, z]` or `"x,y,z"` and come together (a face close-up,
   for example).
+- `render_node(graph, node, out, time=None, **shot)` → render one graph node's
+  clip (or, with `time`, one frame of it) to `out`, straight from the composed
+  animation (no USD written): `render_still` with `time`, `clip_video` without,
+  and their shot arguments (`start`, `end`, `fps`, `step`, `width`, `height`,
+  `yaw`, `pitch`, `no_camera`, `eye`, `target`, `skeleton`). The way to look at
+  an intermediate node — a limb solve, a `mix` cut, the animation before a
+  merge — without disturbing the graph.
 - `skeleton` draws the evaluated skeleton's topology over the frame — a dot at
   every joint and a line from each parent to its child, projected with the
   frame's own camera — so the bones sit on top of the mesh they drive. It takes

@@ -4,7 +4,7 @@ use glam::Mat4;
 
 use crate::math;
 use crate::spline;
-use crate::{CharacterScene, ComponentTimes, JointPose, SkeletonPose};
+use crate::{CharacterScene, ComponentTimes, JointPose, SkeletonDef, SkeletonPose};
 
 pub(crate) fn evaluate(scene: &CharacterScene, skeleton: usize, time: f64) -> SkeletonPose {
     evaluate_with(scene, skeleton, time, &|_, time| ComponentTimes::same(time))
@@ -47,16 +47,25 @@ where
     };
     let time = if time.is_finite() { time } else { 0.0 };
     let local = local_poses(scene, skeleton, time, remap);
+    skin_pose(definition, &local)
+}
+
+/// Lift joint-local poses into one frame: the chain composed down the skeleton
+/// with its own world transform multiplied in once, and every joint's
+/// `world * inverse(bind)` — what the renderer uploads. The steps [`evaluate`]
+/// takes after it has read the clip's curves, for a caller that has the poses
+/// already.
+pub fn skin_pose(definition: &SkeletonDef, local: &[JointPose]) -> SkeletonPose {
     let count = definition.joints.len();
+    let local: Vec<JointPose> = (0..count)
+        .map(|joint| local.get(joint).copied().unwrap_or(JointPose::IDENTITY))
+        .collect();
 
     // Compose joint-local transforms down the hierarchy. Parents precede their
     // children in UsdSkel's canonical order, so one forward pass is enough.
     let mut chain = vec![Mat4::IDENTITY; count];
     for joint in 0..count {
-        let local_matrix = local
-            .get(joint)
-            .map(JointPose::matrix)
-            .unwrap_or(Mat4::IDENTITY);
+        let local_matrix = local[joint].matrix();
         chain[joint] = match usize::try_from(definition.parents[joint]) {
             Ok(parent) if parent < joint => chain[parent] * local_matrix,
             _ => local_matrix,

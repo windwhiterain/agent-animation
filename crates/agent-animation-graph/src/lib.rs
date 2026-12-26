@@ -64,7 +64,7 @@ pub use describe::{
 };
 pub use graph::{Flow, Graph, Layer, Stack, Window};
 pub use measure::{Measure, Measurement, ground, measure};
-pub use node::{GraphError, Input, Node, Output};
+pub use node::{GraphError, Input, Node, Output, TimeReads};
 pub use part::Part;
 pub use nodes::{
     Aim, Blendshape, DEFAULT_SOFT_LIMIT_WEIGHT, Freeze, Ik2Bone, IkComponent, IkConstraint,

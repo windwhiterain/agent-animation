@@ -13,9 +13,30 @@ pub fn layers(args: &Args) -> Result<Value, String> {
         .get("graph")
         .ok_or("layers wants graph")?;
     let graph = load_graph(graph_value)?;
-    let stack = graph
-        .compose_window(&args.window()?)
-        .map_err(|error| error.to_string())?;
+    let window = args.window()?;
+    let node = args.string("node");
+    let at = args.f64("at")?;
+    // One time is answered on its own: `compose_at` solves only the nodes and
+    // sampled times that time needs, and pulls an `ik_general` warm chain
+    // along with it. A graph whose times carry no step is answered by the
+    // whole composition, and a time its clock does not sample has no
+    // residuals — the same answer as before, without solving anything.
+    let demand = match at {
+        Some(at) => match graph.clock_times(&window) {
+            Ok(clock) if clock.iter().any(|time| (time - at).abs() <= 1.0e-6) => Some(at),
+            Ok(_) => {
+                return Ok(serde_json::json!({ "time": at, "layers": [] }));
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let stack = match (demand, node.as_deref()) {
+        (Some(at), node) => graph.compose_at(&window, node, &[at]),
+        (None, Some(node)) => graph.compose_until(&window, node),
+        (None, None) => graph.compose_window(&window),
+    }
+    .map_err(|error| error.to_string())?;
     let times = stack.times();
     let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
         return Err("the graph samples no time".into());
@@ -32,7 +53,7 @@ pub fn layers(args: &Args) -> Result<Value, String> {
         }
         None => None,
     };
-    if let Some(at) = args.f64("at")? {
+    if let Some(at) = at {
         return at_time(&stack, selected, at);
     }
 
@@ -92,6 +113,10 @@ fn at_time(stack: &Stack, selected: Option<usize>, at: f64) -> Result<Value, Str
                 "id": stack.ids().get(*index),
                 "index": index,
                 "kind": kind,
+                // How many sampled times this layer was solved at: one for a
+                // pointwise node, and the chain up to the asked time for a
+                // warm-started solve.
+                "solved": stack.layer_times(*index).len(),
                 "residuals": residuals.iter().map(|residual| json_residual(rig, residual)).collect::<Vec<_>>(),
             })
         }).collect::<Vec<_>>(),

@@ -41,8 +41,8 @@ pub mod units;
 mod weights;
 
 pub use assemble::{append_asset, copy_asset};pub use diagnostics::{Diagnostic, ImportError};
-pub use spline::JointRate;
-pub use weights::{ReducedInfluences, reduce_influences};
+pub use evaluate::skin_pose;
+pub use spline::JointRate;pub use weights::{ReducedInfluences, reduce_influences};
 /// The most joint influences per vertex the renderer's widest vertex format
 /// accepts. Anything beyond this is dropped, heaviest first, and reported.
 pub const MAX_INFLUENCES: u8 = 16;

@@ -48,11 +48,13 @@ impl Node for Pin {
 
     fn apply(&self, input: Input<'_>) -> Result<Output, GraphError> {
         let rig = input.rig;
-        let Some(&first) = input.times.first() else {
+        if input.times.is_empty() {
             return Ok(Output::default());
-        };
+        }
         // What the reference orientation is is settled once, before any layer
-        // of this node's own keys exists.
+        // of this node's own keys exists: the clip's first sampled pose, which
+        // is the first of `times` whenever the whole clock is composed.
+        let first = input.first;
         let source = match &self.orientation {
             None => None,
             Some(Orientation::Controller(name)) => Some(Source::Controller(name.as_str())),

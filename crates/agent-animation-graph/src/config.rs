@@ -686,6 +686,70 @@ impl NodeConfig {
         }
     }
 
+    /// Which times this node reads besides the ones it is asked for, and
+    /// whether its answer at one sampled time follows from the times before
+    /// it: what a composition that answers a few times on their own
+    /// ([`Graph::compose_at`]) pulls through the graph.
+    ///
+    /// A node that reads nothing else is its own answer at each sampled time:
+    /// - `freeze` reads its input at `at` and nowhere else;
+    /// - `pin` and `ik_general` read the clip's first sampled pose for an
+    ///   orientation `reference`;
+    /// - `ik_general` with `warm_start` starts each sampled time's solve from
+    ///   the sampled time before it, so its answer at one time depends on the
+    ///   times up to it.
+    pub fn time_reads(&self) -> crate::node::TimeReads {
+        use crate::node::TimeReads;
+        match self {
+            Self::Freeze { at, .. } => TimeReads {
+                fixed: Some(*at),
+                ..TimeReads::default()
+            },
+            Self::Pin { orientation, .. } => TimeReads {
+                first: matches!(orientation, Some(OrientationConfig::Reference)),
+                ..TimeReads::default()
+            },
+            Self::IkGeneral {
+                warm_start,
+                targets,
+                constraints,
+                ..
+            } => TimeReads {
+                chain: *warm_start,
+                first: targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        IkTargetConfig::Orientation {
+                            orientation: OrientationConfig::Reference,
+                            ..
+                        }
+                    )
+                }) || constraints.iter().any(|constraint| {
+                    matches!(
+                        constraint,
+                        IkConstraintConfig::Orientation {
+                            orientation: OrientationConfig::Reference,
+                            ..
+                        }
+                    )
+                }),
+                fixed: None,
+            },
+            _ => TimeReads::default(),
+        }
+    }
+
+    /// Every node id this one reads: none for an `import`, the input list for
+    /// a `merge` or a `mix`, and the one `input` for a step.
+    pub fn inputs(&self) -> Vec<&str> {
+        match self {
+            Self::Import { .. } => Vec::new(),
+            Self::Merge { inputs, .. } => inputs.iter().map(String::as_str).collect(),
+            Self::Mix { inputs, .. } => inputs.iter().map(String::as_str).collect(),
+            _ => self.input().into_iter().collect(),
+        }
+    }
+
     /// What the node is called in a configuration file.
     pub fn kind(&self) -> &'static str {
         match self {

@@ -17,9 +17,11 @@ used by the ``animation`` skill and by the thin command shim
 ``agent_animation_cli.py``; there is no separate command-line implementation.
 
 A graph argument — ``run_graph``, ``layers``, ``paths`` — is a path, JSON text
-or a JSON object; ``python/agent_animation_graph.py`` builds that object in
-Python (``Graph`` with one method per node kind), and ``Graph`` is a dict, so
-it goes in where a path would.
+or a JSON object; ``python/agent_animation_graph.py`` holds the vocabulary the
+object's fields are written in (anchors, tracks, mix cuts, targets) and the
+helpers over the document itself, so a graph written in Python is that plain
+dict and goes in where a path would. ``run_graph``, ``layers`` and ``paths``
+also take ``node``: the id of the node to read the graph only as far as.
 """
 
 from __future__ import annotations

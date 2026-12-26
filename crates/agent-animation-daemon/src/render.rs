@@ -5,20 +5,25 @@
 //! so a creator can inspect a frame and change the graph without paying a cold
 //! start for every look.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_animation::Character;
+use agent_animation::{Character, Evaluation};
+use agent_animation_graph::{Graph as Composed, Stack, Window};
 use agent_animation_render::{
     BoneLines, BoneStyle, CurveLines, SkinRenderer, name_matches,
 };
 use agent_renderer::{Graph, Resources, WgpuRenderer};
+use agent_usd::{CharacterScene, SkeletonDef};
 use glam::{Mat4, Vec3};
 use serde_json::Value;
 
 use crate::args::Args;
+use crate::asset::load_graph;
 use crate::overlay::{self, CurvesOption};
 
 /// The vertical field of view the shot is rendered with, matching the viewport.
@@ -29,18 +34,186 @@ pub struct RenderService {
     loaded: Option<Loaded>,
 }
 
+/// What a render plays: an asset's own clip, or a graph's composed animation.
+///
+/// A graph never goes through USD: `import` reads the assets' USD, and the
+/// animation the graph composes is what the renderer is handed, frame by
+/// frame.
+enum Playing {
+    /// An asset opened from its USD; its clip is the clip.
+    Asset(Character),
+    /// A composed graph: its animation is the clip, and its scene is what the
+    /// renderer builds its meshes, skin and blend shapes from.
+    Graph { stack: Stack },
+}
+
+impl Playing {
+    fn scene(&self) -> &CharacterScene {
+        match self {
+            Self::Asset(character) => character.scene(),
+            Self::Graph { stack, .. } => stack.scene(),
+        }
+    }
+}
+
+/// What a render command was asked to render.
+enum Target {
+    Asset(String),
+    Graph {
+        graph: Composed,
+        node: Option<String>,
+        /// The graph document's identity, for the warm cache.
+        key: String,
+        /// The times asked for when the command answers a few on their own
+        /// (`render_still`), so only what they need is composed.
+        demand: Option<Vec<f64>>,
+    },
+}
+
+impl Target {
+    fn parse(args: &Args, command: &str, demand: Option<Vec<f64>>) -> Result<Self, String> {
+        match (args.string("asset"), args.get("graph")) {
+            (Some(asset), None) => Ok(Self::Asset(asset)),
+            (None, Some(value)) => {
+                let graph = load_graph(value)?;
+                let node = args.string("node");
+                let mut hasher = DefaultHasher::new();
+                value.to_string().hash(&mut hasher);
+                node.hash(&mut hasher);
+                if let Some(times) = &demand {
+                    for time in times {
+                        time.to_bits().hash(&mut hasher);
+                    }
+                }
+                Ok(Self::Graph {
+                    graph,
+                    node,
+                    key: format!("graph:{:x}", hasher.finish()),
+                    demand,
+                })
+            }
+            (Some(_), Some(_)) => Err(format!("{command} takes asset or graph, not both")),
+            (None, None) => Err(format!("{command} wants asset or graph")),
+        }
+    }
+
+    fn key(&self) -> &str {
+        match self {
+            Self::Asset(asset) => asset,
+            Self::Graph { key, .. } => key,
+        }
+    }
+}
+
 struct Loaded {
-    asset: String,
+    /// The asset path, or the graph's identity, for the warm cache.
+    key: String,
     width: u32,
     height: u32,
     modified: Option<std::time::SystemTime>,
     length: u64,
-    character: Character,
+    playing: Playing,
+    /// The stage's time codes per second: 24 when nothing names one.
+    rate: f64,
     skin: SkinRenderer,
     bones: BoneLines,
     curves: CurveLines,
     resources: Resources,
     diagnostics: Vec<String>,
+}
+
+impl Loaded {
+    fn playing_key(&self) -> &str {
+        &self.key
+    }
+
+    /// The frame at `time`: an asset's clip at that time, or the graph's
+    /// animation evaluated there.
+    fn evaluate(&mut self, time: f64) -> Evaluation {
+        match &mut self.playing {
+            Playing::Asset(character) => {
+                character.set_time(time);
+                character.evaluate()
+            }
+            Playing::Graph { stack, .. } => stack.animation().evaluation(stack.rig(), time),
+        }
+    }
+
+    fn skeletons(&self) -> &[SkeletonDef] {
+        match &self.playing {
+            Playing::Asset(character) => character.skeletons(),
+            Playing::Graph { stack, .. } => std::slice::from_ref(stack.rig().skeleton()),
+        }
+    }
+
+    /// The camera bone as `(skeleton, joint)`, when this plays one.
+    fn camera_joint(&self) -> Option<(usize, usize)> {
+        match &self.playing {
+            Playing::Asset(character) => character.camera_bone().map(|skeleton| (skeleton, 0)),
+            Playing::Graph { stack, .. } => graph_camera(stack).map(|joint| (stack.skeleton(), joint)),
+        }
+    }
+
+    /// The view-projection the camera bone gives at `time`.
+    fn camera_view_projection(
+        &mut self,
+        time: f64,
+        fov_y: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+    ) -> Option<Mat4> {
+        match &mut self.playing {
+            Playing::Asset(character) => {
+                character.set_time(time);
+                character.camera_view_projection(fov_y, aspect, near, far)
+            }
+            Playing::Graph { stack, .. } => {
+                let joint = graph_camera(stack)?;
+                let world = stack
+                    .animation()
+                    .pose(stack.rig(), time)
+                    .world
+                    .get(joint)
+                    .copied()?;
+                Some(agent_animation::camera::view_projection(
+                    world, fov_y, aspect, near, far,
+                ))
+            }
+        }
+    }
+
+    /// The stretch that plays: the clip's range, or the graph's.
+    fn range(&self) -> Option<(f64, f64)> {
+        match &self.playing {
+            Playing::Asset(character) => played_range(character),
+            Playing::Graph { stack, .. } => {
+                stack.animation().range().or_else(|| match (stack.times().first(), stack.times().last()) {
+                    (Some(first), Some(last)) => Some((*first, *last)),
+                    _ => None,
+                })
+            }
+        }
+    }
+}
+
+/// The joint a graph's camera bone is, when the graph carries one: a part of
+/// the rig with one joint named the camera joint (`camera_add`'s convention).
+fn graph_camera(stack: &Stack) -> Option<usize> {
+    let definition = stack.rig().skeleton();
+    let is_camera = |joint: usize| {
+        definition
+            .joints
+            .get(joint)
+            .and_then(|name| name.rsplit('/').next())
+            == Some(agent_usd::camera::CAMERA_JOINT)
+    };
+    stack
+        .flow()
+        .parts()
+        .iter()
+        .find_map(|part| (part.joint_count == 1 && is_camera(part.joint_offset)).then_some(part.joint_offset))
+        .or_else(|| (definition.joints.len() == 1 && is_camera(0)).then_some(0))
 }
 
 struct Shot {
@@ -71,20 +244,25 @@ impl RenderService {
     }
 
     pub fn render_still(&mut self, args: &Args) -> Result<Value, String> {
-        let asset = args.required_string("asset", "render_still")?;
         let out = args.required_string("out", "render_still")?;
         let shot = shot(args, 960, 720)?;
-        let time = match args.f64("time")? {
+        let asked = args.f64("time")?;
+        // A graph asked for one time answers only what that time needs
+        // (`compose_at` pulls the chain an `ik_general` warm start depends on);
+        // without a time the whole clock is composed to find the clip's middle.
+        let target = Target::parse(args, "render_still", asked.map(|time| vec![time]))?;
+        self.load(&target, shot.width, shot.height)?;
+        let time = match asked {
             Some(time) => time,
-            None => {
-                let character = Character::open(&asset).map_err(|error| error.to_string())?;
-                played_range(&character)
-                    .map(|(start, end)| (start + end) / 2.0)
-                    .unwrap_or(0.0)
-            }
+            None => self
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.range())
+                .map(|(start, end)| (start + end) / 2.0)
+                .unwrap_or(0.0),
         };
         let output = Path::new(&out);
-        let result = self.render_frames(&asset, &shot, &[time], FrameOut::Still(output))?;
+        let result = self.render_frames(&shot, &[time], FrameOut::Still(output))?;
         let mut value = serde_json::json!({
             "out": out,
             "time": time,
@@ -103,18 +281,18 @@ impl RenderService {
     }
 
     pub fn render_clip(&mut self, args: &Args) -> Result<Value, String> {
-        let asset = args.required_string("asset", "render_clip")?;
         let out = args.required_string("out", "render_clip")?;
         let shot = shot(args, 960, 720)?;
-        let character = Character::open(&asset).map_err(|error| error.to_string())?;
-        let (default_start, default_end) =
-            played_range(&character).ok_or("the asset has no clip to play")?;
+        let target = Target::parse(args, "render_clip", None)?;
+        self.load(&target, shot.width, shot.height)?;
+        let loaded = self.loaded.as_ref().ok_or("the renderer loaded nothing")?;
+        let (default_start, default_end) = loaded.range().ok_or("the clip has no stretch to play")?;
+        let rate = loaded.rate;
         let start = args.f64("start")?.unwrap_or(default_start);
         let end = args.f64("end")?.unwrap_or(default_end);
         if !(end >= start) {
             return Err(format!("the clip range {start}..{end} is empty"));
         }
-        let rate = stage_rate(&asset);
         let fps = args.f64("fps")?.unwrap_or(rate);
         let step = args.f64("step")?.unwrap_or(fps / rate);
         if !(step.is_finite() && step > 0.0) {
@@ -127,7 +305,7 @@ impl RenderService {
 
         let directory = temp_frame_dir();
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let result = self.render_frames(&asset, &shot, &times, FrameOut::Directory(&directory))?;
+        let result = self.render_frames(&shot, &times, FrameOut::Directory(&directory))?;
 
         let output = Path::new(&out);
         if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -167,38 +345,34 @@ impl RenderService {
 
     fn render_frames(
         &mut self,
-        asset: &str,
         shot: &Shot,
         times: &[f64],
         target: FrameOut<'_>,
     ) -> Result<FrameReport, String> {
-        self.load(asset, shot.width, shot.height)?;
         if self.renderer.is_none() {
             self.renderer = Some(
                 pollster::block_on(WgpuRenderer::new()).map_err(|error| error.to_string())?,
             );
         }
         let renderer = self.renderer.as_mut().expect("renderer is present");
-        let loaded = self.loaded.as_mut().expect("loaded just above");
-        let (center, radius) = motion_bounds(&mut loaded.character, times);
-        let use_camera =
-            !shot.no_camera && shot.eye.is_none() && loaded.character.camera_bone().is_some();
+        let loaded = self.loaded.as_mut().expect("the renderer loaded nothing");
+        let (center, radius) = motion_bounds(loaded, times);
+        let use_camera = !shot.no_camera && shot.eye.is_none() && loaded.camera_joint().is_some();
         let far = (radius * 4.0 + 100.0).max(100.0);
         let fixed = fixed_camera(center, radius, shot);
         let aspect = shot.width as f32 / shot.height as f32;
         if let Some(option) = &shot.curves {
             prepare_curves(loaded, shot, option, radius)?;
         }
+        let skeleton_defs = loaded.skeletons().to_vec();
         let skeleton_report = shot.skeleton.as_ref().map(overlay::describe_skeleton);
         let curves_report = shot.curves.as_ref().map(overlay::describe_curves);
         let mut paths = Vec::with_capacity(times.len());
         for (index, &time) in times.iter().enumerate() {
-            loaded.character.set_time(time);
-            let evaluation = loaded.character.evaluate();
+            let evaluation = loaded.evaluate(time);
             let view_projection = if use_camera {
                 loaded
-                    .character
-                    .camera_view_projection(FOV_Y, aspect, 0.05, far)
+                    .camera_view_projection(time, FOV_Y, aspect, 0.05, far)
                     .unwrap_or(fixed)
             } else {
                 fixed
@@ -210,12 +384,9 @@ impl RenderService {
             let mut passes = loaded.skin.graph().passes.clone();
             if let Some(style) = &shot.skeleton {
                 let Loaded {
-                    character,
-                    bones,
-                    resources,
-                    ..
+                    bones, resources, ..
                 } = &mut *loaded;
-                bones.update(character.skeletons(), &evaluation.skeletons, style)?;
+                bones.update(&skeleton_defs, &evaluation.skeletons, style)?;
                 let frame = bones.layer_frame_for(shot.width, shot.height, view_projection);
                 bones.apply(&frame, resources);
                 passes.extend(frame.color_passes);
@@ -253,12 +424,21 @@ impl RenderService {
         })
     }
 
-    fn load(&mut self, asset: &str, width: u32, height: u32) -> Result<(), String> {
-        let metadata = std::fs::metadata(asset).ok();
-        let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-        let length = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+    /// Open what the command renders: an asset from its USD, or a graph
+    /// composed into its animation (no USD is written for it).
+    fn load(&mut self, target: &Target, width: u32, height: u32) -> Result<(), String> {
+        let (modified, length) = match target {
+            Target::Asset(asset) => {
+                let metadata = std::fs::metadata(asset).ok();
+                (
+                    metadata.as_ref().and_then(|meta| meta.modified().ok()),
+                    metadata.as_ref().map(|meta| meta.len()).unwrap_or(0),
+                )
+            }
+            Target::Graph { .. } => (None, 0),
+        };
         let same = self.loaded.as_ref().is_some_and(|loaded| {
-            loaded.asset == asset
+            loaded.playing_key() == target.key()
                 && loaded.width == width
                 && loaded.height == height
                 && loaded.modified == modified
@@ -267,24 +447,73 @@ impl RenderService {
         if same {
             return Ok(());
         }
-        let character = Character::open(asset).map_err(|error| error.to_string())?;
+        let playing = match target {
+            Target::Asset(asset) => {
+                Playing::Asset(Character::open(asset).map_err(|error| error.to_string())?)
+            }
+            Target::Graph {
+                graph,
+                node,
+                demand,
+                ..
+            } => {
+                // A still asked for one time composes only what that time
+                // needs when the graph's clock can answer it on its own; a
+                // clip, or a time its clock does not sample, composes the
+                // whole clock and is sampled through its curves.
+                let on_clock = demand.as_ref().is_some_and(|times| {
+                    graph.clock_times(&Window::all()).is_ok_and(|clock| {
+                        times
+                            .iter()
+                            .all(|time| clock.iter().any(|sample| (sample - time).abs() <= 1.0e-6))
+                    })
+                });
+                let composed = match (demand.as_ref(), on_clock) {
+                    (Some(times), true) => graph.compose_at(&Window::all(), node.as_deref(), times),
+                    _ => match node.as_deref() {
+                        Some(node) => graph.compose_until(&Window::all(), node),
+                        None => graph.compose_window(&Window::all()),
+                    },
+                };
+                let stack = composed.map_err(|error| error.to_string())?;
+                Playing::Graph { stack }
+            }
+        };
         let mut skin = SkinRenderer::new();
         let mut resources = Resources::default();
         let report = skin
-            .sync(character.scene(), (width, height), &mut resources)
+            .sync(playing.scene(), (width, height), &mut resources)
             .map_err(|error| error.to_string())?;
         let diagnostics = report
             .diagnostics
             .iter()
             .map(|diagnostic| diagnostic.to_string())
             .collect::<Vec<_>>();
+        let rate = match &playing {
+            Playing::Asset(_) => match target {
+                Target::Asset(asset) => stage_rate(asset),
+                Target::Graph { .. } => 24.0,
+            },
+            Playing::Graph { stack, .. } => stack
+                .flow()
+                .parts()
+                .first()
+                .and_then(|part| {
+                    agent_usd::Stage::open(&part.asset)
+                        .ok()
+                        .map(|stage| stage.inner().time_codes_per_second())
+                })
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .unwrap_or(24.0),
+        };
         self.loaded = Some(Loaded {
-            asset: asset.to_owned(),
+            key: target.key().to_owned(),
             width,
             height,
             modified,
             length,
-            character,
+            playing,
+            rate,
             skin,
             bones: BoneLines::new(3),
             curves: CurveLines::new(4),
@@ -312,8 +541,18 @@ fn prepare_curves(
     radius: f32,
 ) -> Result<(), String> {
     let Loaded {
-        character, curves, ..
+        playing, curves, ..
     } = loaded;
+    let character = match playing {
+        Playing::Asset(character) => character,
+        Playing::Graph { .. } => {
+            return Err(
+                "the curves overlay is drawn from an asset's clip; render an asset, or ask for \
+                 skeletons only"
+                    .to_owned(),
+            );
+        }
+    };
     let definitions = character.skeletons();
     let index = match &option.skeleton {
         Some(name) => definitions
@@ -416,17 +655,17 @@ fn stage_rate(asset: &str) -> f64 {
         .unwrap_or(24.0)
 }
 
-fn motion_bounds(character: &mut Character, times: &[f64]) -> (Vec3, f32) {
-    let camera = character.camera_bone();
+fn motion_bounds(loaded: &mut Loaded, times: &[f64]) -> (Vec3, f32) {
+    let camera = loaded.camera_joint();
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for time in times {
-        character.set_time(*time);
-        for (index, pose) in character.evaluate().skeletons.iter().enumerate() {
-            if Some(index) == camera {
-                continue;
-            }
-            for matrix in &pose.world {
+    for &time in times {
+        let evaluation = loaded.evaluate(time);
+        for (index, pose) in evaluation.skeletons.iter().enumerate() {
+            for (joint, matrix) in pose.world.iter().enumerate() {
+                if camera == Some((index, joint)) {
+                    continue;
+                }
                 let point = matrix.w_axis.truncate();
                 min = min.min(point);
                 max = max.max(point);

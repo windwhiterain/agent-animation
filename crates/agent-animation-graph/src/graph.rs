@@ -77,6 +77,121 @@ impl Window {
     }
 }
 
+/// The clock a full composition runs on, worked out without solving anything:
+/// the window kept grid, and per node the sampled times it is applied at, the
+/// span of its clip and the range that clip plays over. What a composition
+/// that answers a few times on their own rests on.
+struct Clock {
+    grid: Vec<f64>,
+    grids: HashMap<String, Vec<f64>>,
+    spans: HashMap<String, Option<(f64, f64)>>,
+    ranges: HashMap<String, Option<(f64, f64)>>,
+}
+
+impl Clock {
+    fn grid_of(&self, id: &str) -> &[f64] {
+        self.grids.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn range_of(&self, id: &str) -> Result<Option<(f64, f64)>, GraphError> {
+        self.ranges
+            .get(id)
+            .copied()
+            .ok_or_else(|| GraphError::Config(format!("{id} is not a node of the graph")))
+    }
+}
+
+/// The times a demand composition answers each node at.
+struct Plan {
+    /// node id -> the sampled times it is applied at, ascending. A node the
+    /// answer does not read has none and is not composed.
+    times: HashMap<String, Vec<f64>>,
+    /// node id -> the first time its clip is sampled at in a full composition:
+    /// what an orientation `reference` reads.
+    first: HashMap<String, f64>,
+    /// The times the composition was asked for: what `Stack::times` holds.
+    requested: Vec<f64>,
+}
+
+impl Plan {
+    fn times(&self, id: &str) -> &[f64] {
+        self.times.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn first(&self, id: &str) -> f64 {
+        self.first.get(id).copied().unwrap_or(0.0)
+    }
+}
+
+/// Add to what `input` must answer the times `asks` at which a consumer reads
+/// it: the sampled time itself when the input is sampled there, and the
+/// input's whole sampled grid when a read lands off it — an off-grid read is a
+/// spline read of the input's whole clip, and only the whole clip answers it
+/// the way a composition of the clock does.
+fn demand(
+    clock: &Clock,
+    needed: &mut HashMap<String, Vec<f64>>,
+    input: &str,
+    asks: &[f64],
+) -> Result<(), GraphError> {
+    let grid = clock.grid_of(input);
+    let mut add: Vec<f64> = Vec::new();
+    let mut whole = false;
+    for &time in asks {
+        match grid
+            .iter()
+            .copied()
+            .find(|sample| (*sample - time).abs() <= TIME_EPSILON)
+        {
+            Some(sample) => add.push(sample),
+            None => {
+                whole = true;
+                break;
+            }
+        }
+    }
+    if whole {
+        add = grid.to_vec();
+    }
+    if add.is_empty() {
+        return Ok(());
+    }
+    let entry = needed.entry(input.to_owned()).or_default();
+    entry.extend(add);
+    entry.sort_by(f64::total_cmp);
+    entry.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
+    Ok(())
+}
+
+/// The wider of two ranges, when either holds one.
+fn widen(range: Option<(f64, f64)>, extra: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    match (range, extra) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (Some(range), None) | (None, Some(range)) => Some(range),
+        (None, None) => None,
+    }
+}
+
+/// The stretch of a clip a `mix` cut takes when it names no `from`/`to`: the
+/// clip's range, or — where the planning does not know the clip's keys — the
+/// times its grid runs over.
+fn clip_range_planned(
+    name: &str,
+    ranges: &HashMap<String, Option<(f64, f64)>>,
+    grids: &HashMap<String, Vec<f64>>,
+) -> Result<(f64, f64), GraphError> {
+    if let Some(range) = ranges.get(name).copied().flatten() {
+        return Ok(range);
+    }
+    let grid = grids.get(name).map(Vec::as_slice).unwrap_or(&[]);
+    match (grid.first(), grid.last()) {
+        (Some(first), Some(last)) if *last > *first + TIME_EPSILON => Ok((*first, *last)),
+        _ => Err(GraphError::Config(format!(
+            "a mix cut of {name} names no from/to and that clip has no stretch to cut"
+        ))),
+    }
+}
+
 /// A graph of nodes connected by explicit inputs, and the times they write
 /// keys at.
 pub struct Graph {
@@ -132,6 +247,10 @@ pub struct Stack {
     ids: Vec<String>,
     /// How long each step node took to apply, parallel to `layers`.
     durations: Vec<Duration>,
+    /// The sampled times each step node answered, parallel to `layers`: the
+    /// whole clock in a composition of it, the demanded times in one that
+    /// answered a few times on their own.
+    layer_times: Vec<Vec<f64>>,
     layer_rigs: Vec<Rig>,
     befores: Vec<Animation>,
     before_controllers: Vec<Controllers>,
@@ -176,7 +295,354 @@ impl Graph {
         window: &Window,
         sources: HashMap<String, CharacterScene>,
     ) -> Result<Stack, GraphError> {
-        self.compose_window_impl(window, sources)
+        self.compose_window_impl(window, sources, None, None, &HashMap::new())
+    }
+
+    /// Run the nodes `node` reads and answer the flow that node holds: every
+    /// other node is skipped, so a node ahead of the rest of the graph can be
+    /// solved and baked on its own, and an unfinished branch does not have to
+    /// compose at all.
+    ///
+    /// The flow is the one the whole graph gives that node, bit for bit: a
+    /// node reads only what its inputs hand it. The stack's layers, ids and
+    /// imports are those of the subgraph, in topological order, and its times
+    /// are the node's own.
+    pub fn compose_until(&self, window: &Window, node: &str) -> Result<Stack, GraphError> {
+        self.compose_until_with(window, node, HashMap::new())
+    }
+
+    /// [`Graph::compose_until`] over scenes the caller holds in memory.
+    pub fn compose_until_with(
+        &self,
+        window: &Window,
+        node: &str,
+        sources: HashMap<String, CharacterScene>,
+    ) -> Result<Stack, GraphError> {
+        self.compose_window_impl(window, sources, Some(node), None, &HashMap::new())
+    }
+
+    /// The times the graph's clock samples at under `window`: the window kept
+    /// grid of its `times`. Needs a `step` — without one the sampled times are
+    /// the clip's own keys, which a demand composition does not plan.
+    pub fn clock_times(&self, window: &Window) -> Result<Vec<f64>, GraphError> {
+        if self.times.step.is_none() {
+            return Err(GraphError::Config(
+                "the graph's times carry no step: its sampled times are the clip's own keys"
+                    .to_owned(),
+            ));
+        }
+        window.keep(self.times.resolve(&Animation::default())?)
+    }
+
+    /// Answer `times` at `node` (the graph's last node when `None`) on their
+    /// own: only the nodes and sampled times that answering them needs are
+    /// composed, and each demand is pulled back through the graph along what a
+    /// node reads (`NodeConfig::time_reads`).
+    ///
+    /// - A node that reads its input only at the times it is asked for is
+    ///   applied at exactly those times.
+    /// - A node whose answer at one sampled time follows from the sampled time
+    ///   before it — `ik_general` with `warm_start` — is applied at every
+    ///   sampled time up to the latest one asked for, in order, and every one
+    ///   of those times pulls its own inputs along: the chain runs in space
+    ///   and time exactly as the solve depends on it.
+    /// - A `freeze` pulls the one time it holds its input at; an orientation
+    ///   `reference` pulls the clip's first sampled time (which `Input::first`
+    ///   keeps, so a reference means the same pose it means in a composition
+    ///   of the whole clock); a `mix` pulls the input time each of its cuts
+    ///   reads at each demanded output time.
+    /// - A read at a time the input is not sampled at is a spline read of the
+    ///   input's whole clip, so that input is composed on its whole grid: the
+    ///   answer stays the one a composition of the whole clock gives.
+    ///
+    /// The stack's `times` are the requested times, and `Stack::layer_times`
+    /// says which sampled times each layer was applied at.
+    pub fn compose_at(
+        &self,
+        window: &Window,
+        node: Option<&str>,
+        times: &[f64],
+    ) -> Result<Stack, GraphError> {
+        self.compose_at_with(window, node, times, HashMap::new())
+    }
+
+    /// [`Graph::compose_at`] over scenes the caller holds in memory.
+    pub fn compose_at_with(
+        &self,
+        window: &Window,
+        node: Option<&str>,
+        times: &[f64],
+        mut sources: HashMap<String, CharacterScene>,
+    ) -> Result<Stack, GraphError> {
+        // The imports the answer reads are opened once: the clock reads their
+        // clip ranges, and the composition uses the same flows.
+        let wanted = match node {
+            Some(target) => Some(self.ancestors(target)?),
+            None => None,
+        };
+        let mut preopened: HashMap<String, Flow> = HashMap::new();
+        for entry in &self.nodes {
+            if let NodeConfig::Import { id, asset, skeleton } = entry {
+                if wanted.as_ref().is_some_and(|needed| !needed.contains(id)) {
+                    continue;
+                }
+                let flow = import_flow(id, asset, skeleton.as_deref(), &mut sources)?;
+                preopened.insert(id.clone(), flow);
+            }
+        }
+        let plan = self.plan(window, node, times, &preopened)?;
+        self.compose_window_impl(window, sources, node, Some(&plan), &preopened)
+    }
+
+    /// What a full composition of the clock would do with time, worked out
+    /// without solving anything: the times each node is applied at, the span
+    /// each node's clip covers and the range it plays over.
+    fn clock(&self, window: &Window, imports: &HashMap<String, Flow>) -> Result<Clock, GraphError> {
+        if self.times.step.is_none() {
+            return Err(GraphError::Config(
+                "answering a time on its own needs the graph's times to carry a step: without \
+                 one the sampled times are the clip's own keys"
+                    .to_owned(),
+            ));
+        }
+        let grid = window.keep(self.times.resolve(&Animation::default())?)?;
+        let clock_first = grid.first().copied().unwrap_or(0.0);
+        let mut clock = Clock {
+            grid,
+            grids: HashMap::new(),
+            spans: HashMap::new(),
+            ranges: HashMap::new(),
+        };
+        for &index in &self.order {
+            let node = self.nodes.get(index).ok_or_else(|| {
+                GraphError::Config("topological order names a missing node".to_owned())
+            })?;
+            let id = node.id();
+            match node {
+                NodeConfig::Import { .. } => {
+                    let flow = imports
+                        .get(id)
+                        .ok_or_else(|| GraphError::Config(format!("import {id} has no flow")))?;
+                    clock.grids.insert(id.to_owned(), clock.grid.clone());
+                    clock.spans.insert(id.to_owned(), None);
+                    clock.ranges.insert(id.to_owned(), flow.animation.range());
+                }
+                NodeConfig::Merge { inputs, .. } => {
+                    let mut range: Option<(f64, f64)> = None;
+                    for input in inputs {
+                        range = widen(range, clock.range_of(input)?);
+                    }
+                    clock.grids.insert(id.to_owned(), clock.grid.clone());
+                    clock.spans.insert(id.to_owned(), None);
+                    clock.ranges.insert(id.to_owned(), range);
+                }
+                NodeConfig::Mix { inputs, clips, .. } => {
+                    let span = {
+                        let mut range_of =
+                            |name: &str| clip_range_planned(name, &clock.ranges, &clock.grids);
+                        crate::mix::mix_span(inputs, clips, &mut range_of, clock_first)?
+                    };
+                    clock.grids.insert(id.to_owned(), clock.grid.clone());
+                    clock.spans.insert(id.to_owned(), span);
+                    clock.ranges.insert(id.to_owned(), span);
+                }
+                _ => {
+                    let input = node.input().ok_or_else(|| {
+                        GraphError::Config(format!("node {id} is missing input"))
+                    })?;
+                    let span = clock.spans.get(input).copied().flatten();
+                    let mut times = clock.grid.clone();
+                    if let Some((start, end)) = span {
+                        times.retain(|time| {
+                            *time >= start - TIME_EPSILON && *time <= end + TIME_EPSILON
+                        });
+                    }
+                    // The clip's range is the input's, widened by the times
+                    // this node writes at.
+                    let written = match (times.first(), times.last()) {
+                        (Some(first), Some(last)) => Some((*first, *last)),
+                        _ => None,
+                    };
+                    let range = widen(clock.range_of(input)?, written);
+                    clock.grids.insert(id.to_owned(), times);
+                    clock.spans.insert(id.to_owned(), span);
+                    clock.ranges.insert(id.to_owned(), range);
+                }
+            }
+        }
+        Ok(clock)
+    }
+
+    /// Which sampled times of each node answering `requested` at `until` needs:
+    /// the demanded times pulled back through the graph along the reads
+    /// (`NodeConfig::time_reads`) and the cuts each `mix` makes.
+    fn plan(
+        &self,
+        window: &Window,
+        until: Option<&str>,
+        requested: &[f64],
+        imports: &HashMap<String, Flow>,
+    ) -> Result<Plan, GraphError> {
+        let clock = self.clock(window, imports)?;
+        let target = match until {
+            Some(id) => {
+                self.ancestors(id)?;
+                id.to_owned()
+            }
+            None => self
+                .order
+                .last()
+                .and_then(|index| self.nodes.get(*index))
+                .map(NodeConfig::id)
+                .ok_or_else(|| GraphError::Config("the graph has no nodes".to_owned()))?
+                .to_owned(),
+        };
+        if requested.is_empty() {
+            return Err(GraphError::Config(
+                "answering times on their own wants at least one time".to_owned(),
+            ));
+        }
+        let grid = clock.grid_of(&target);
+        let mut wanted: Vec<f64> = Vec::with_capacity(requested.len());
+        for &time in requested {
+            match grid
+                .iter()
+                .copied()
+                .find(|sample| (*sample - time).abs() <= TIME_EPSILON)
+            {
+                Some(sample) => wanted.push(sample),
+                None => {
+                    let said = match (grid.first(), grid.last()) {
+                        (Some(first), Some(last)) => format!(
+                            "{first}..{last} by {}",
+                            self.times.step.unwrap_or(0.0)
+                        ),
+                        _ => "no time".to_owned(),
+                    };
+                    return Err(GraphError::Config(format!(
+                        "the graph does not sample {time} at {target} (its clock runs {said})"
+                    )));
+                }
+            }
+        }
+        wanted.sort_by(f64::total_cmp);
+        wanted.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
+
+        let mut needed: HashMap<String, Vec<f64>> = HashMap::new();
+        let mut first: HashMap<String, f64> = HashMap::new();
+        needed.insert(target.clone(), wanted.clone());
+        // Consumers first: every node is asked for its times before the nodes
+        // it reads are, so a node's demand is whole when its own reads are
+        // pulled back.
+        for &index in self.order.iter().rev() {
+            let node = self.nodes.get(index).ok_or_else(|| {
+                GraphError::Config("topological order names a missing node".to_owned())
+            })?;
+            let id = node.id();
+            let Some(ask) = needed.get(id).cloned() else {
+                continue;
+            };
+            if ask.is_empty() {
+                continue;
+            }
+            let reads = node.time_reads();
+            let mut times = ask;
+            if reads.chain {
+                let last = times.last().copied().unwrap_or(f64::NEG_INFINITY);
+                times = clock
+                    .grid_of(id)
+                    .iter()
+                    .copied()
+                    .filter(|time| *time <= last + TIME_EPSILON)
+                    .collect();
+                needed.insert(id.to_owned(), times.clone());
+            }
+            match node {
+                NodeConfig::Import { .. } => {}
+                NodeConfig::Merge { inputs, .. } => {
+                    for input in inputs {
+                        demand(&clock, &mut needed, input, &times)?;
+                    }
+                }
+                NodeConfig::Mix { inputs, clips, .. } => {
+                    let base = inputs.first().ok_or_else(|| {
+                        GraphError::Config(format!("mix node {id} has no inputs"))
+                    })?;
+                    // The base plays wherever no cut covers the time.
+                    demand(&clock, &mut needed, base, &times)?;
+                    let clock_first = clock.grid.first().copied().unwrap_or(0.0);
+                    let cuts = {
+                        let mut range_of =
+                            |name: &str| clip_range_planned(name, &clock.ranges, &clock.grids);
+                        crate::mix::cut_times(inputs, clips, &mut range_of, clock_first)?
+                    };
+                    for cut in &cuts {
+                        for &time in &times {
+                            if cut.weight(time) <= 0.0 {
+                                continue;
+                            }
+                            demand(&clock, &mut needed, &cut.input, &[cut.source_time(time)])?;
+                        }
+                    }
+                }
+                _ => {
+                    let input = node.input().ok_or_else(|| {
+                        GraphError::Config(format!("node {id} is missing input"))
+                    })?;
+                    let mut asks: Vec<f64> = Vec::new();
+                    match reads.fixed {
+                        Some(at) => asks.push(at),
+                        None => {
+                            asks.extend(times.iter().copied());
+                            if reads.first {
+                                if let Some(first_time) = clock.grid_of(id).first() {
+                                    asks.push(*first_time);
+                                }
+                            }
+                        }
+                    }
+                    demand(&clock, &mut needed, input, &asks)?;
+                }
+            }
+            if let Some(first_time) = clock.grid_of(id).first().copied() {
+                first.insert(id.to_owned(), first_time);
+            }
+        }
+        needed.retain(|_, times| !times.is_empty());
+        Ok(Plan {
+            times: needed,
+            first,
+            requested: wanted,
+        })
+    }
+
+    /// The node ids `target` reads, its own id included, or an error naming the
+    /// ids the graph does have.
+    fn ancestors(&self, target: &str) -> Result<BTreeSet<String>, GraphError> {
+        let mut needed = BTreeSet::new();
+        let mut pending = vec![target.to_owned()];
+        while let Some(id) = pending.pop() {
+            if !needed.insert(id.clone()) {
+                continue;
+            }
+            let node = self
+                .nodes
+                .iter()
+                .find(|node| node.id() == id)
+                .ok_or_else(|| {
+                    let known = self
+                        .nodes
+                        .iter()
+                        .map(NodeConfig::id)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    GraphError::Config(format!(
+                        "the graph has no node {id}; its nodes are {known}"
+                    ))
+                })?;
+            pending.extend(node.inputs().into_iter().map(str::to_owned));
+        }
+        Ok(needed)
     }
 
     /// The times a node reading `flow` samples: the graph's own, kept by the
@@ -210,31 +676,61 @@ impl Graph {
         self.compose_window_with(&Window::all(), sources)
     }
 
+    /// Run the nodes in topological order. `until` stops at one node (only
+    /// what it reads is composed, and its flow is the answer); `plan`, when
+    /// given, is a demand composition, where each node is applied only at the
+    /// times the plan gives it, and `preopened` holds the import flows the
+    /// clock already opened.
     fn compose_window_impl(
         &self,
         window: &Window,
         mut sources: HashMap<String, CharacterScene>,
+        until: Option<&str>,
+        plan: Option<&Plan>,
+        preopened: &HashMap<String, Flow>,
     ) -> Result<Stack, GraphError> {
         let mut flows: HashMap<String, Flow> = HashMap::with_capacity(self.nodes.len());
         let mut layers = Vec::new();
         let mut kinds = Vec::new();
         let mut ids = Vec::new();
         let mut durations = Vec::new();
+        let mut layer_times: Vec<Vec<f64>> = Vec::new();
         let mut layer_rigs = Vec::new();
         let mut befores = Vec::new();
         let mut before_controllers = Vec::new();
+        // A composition asked to stop at one node reads only what that node
+        // reads: every other node is left out, and the flow it answers is the
+        // one it would have had in the whole graph. In a demand composition
+        // the plan says the same by giving a node no times at all.
+        let needed = match (until, plan) {
+            (Some(target), _) => Some(self.ancestors(target)?),
+            (None, _) => None,
+        };
 
         for &index in &self.order {
             let node = self.nodes.get(index).ok_or_else(|| {
                 GraphError::Config("topological order names a missing node".to_owned())
             })?;
+            if let Some(needed) = &needed {
+                if !needed.contains(node.id()) {
+                    continue;
+                }
+            }
+            if let Some(plan) = plan {
+                if plan.times(node.id()).is_empty() {
+                    continue;
+                }
+            }
             match node {
                 NodeConfig::Import {
                     id,
                     asset,
                     skeleton,
                 } => {
-                    let flow = import_flow(id, asset, skeleton.as_deref(), &mut sources)?;
+                    let flow = match preopened.get(id) {
+                        Some(flow) => flow.clone(),
+                        None => import_flow(id, asset, skeleton.as_deref(), &mut sources)?,
+                    };
                     flows.insert(id.clone(), flow);
                 }
                 NodeConfig::Merge { id, inputs } => {
@@ -270,9 +766,14 @@ impl Graph {
                     };
                     // A mix lays its cuts on the whole graph clock, whatever
                     // span its first input happens to cover: the cuts carry
-                    // their own stretches.
-                    let times = window.keep(self.times.resolve(&base.animation)?)?;
-                    let mixed = crate::mix::mix(&base, inputs, clips, &sources, &times)
+                    // their own stretches. A demand composition samples it
+                    // only at the times its consumers asked of it.
+                    let clock = window.keep(self.times.resolve(&base.animation)?)?;
+                    let wanted: Vec<f64> = match plan {
+                        Some(plan) => plan.times(id).to_vec(),
+                        None => clock.clone(),
+                    };
+                    let mixed = crate::mix::mix(&base, inputs, clips, &sources, &clock, &wanted)
                         .map_err(|error| error.at(id))?;
                     flows.insert(id.clone(), mixed);
                 }
@@ -289,7 +790,17 @@ impl Graph {
                     let built = node
                         .build(&input_flow.rig)
                         .map_err(|error| error.at(node.id()))?;
-                    let times = self.sample_times(&input_flow, window)?;
+                    let times = match plan {
+                        Some(plan) => plan.times(node.id()).to_vec(),
+                        None => self.sample_times(&input_flow, window)?,
+                    };
+                    // The clip's first sampled time: the first of `times` in a
+                    // composition of the whole clock, and still the clip's own
+                    // first when only a few times of it are answered.
+                    let first = match plan {
+                        Some(plan) => plan.first(node.id()),
+                        None => times.first().copied().unwrap_or(0.0),
+                    };
                     let started = Instant::now();
                     let output = built
                         .apply(Input {
@@ -298,9 +809,11 @@ impl Graph {
                             unplaced: &input_flow.unplaced,
                             controllers: &input_flow.controllers,
                             times: &times,
+                            first,
                         })
                         .map_err(|error| error.at(node.id()))?;
                     durations.push(started.elapsed());
+                    layer_times.push(times.clone());
 
                     let mut animation = input_flow.animation.clone();
                     animation.apply_operation(&output.delta, &times, self.times.step, true);
@@ -336,19 +849,27 @@ impl Graph {
             }
         }
 
-        let last_id = self
-            .order
-            .last()
-            .and_then(|index| self.nodes.get(*index))
-            .map(NodeConfig::id)
-            .ok_or_else(|| GraphError::Config("the graph has no nodes".to_owned()))?;
+        let final_id = match until {
+            Some(target) => target.to_owned(),
+            None => self
+                .order
+                .last()
+                .and_then(|index| self.nodes.get(*index))
+                .map(NodeConfig::id)
+                .ok_or_else(|| GraphError::Config("the graph has no nodes".to_owned()))?
+                .to_owned(),
+        };
         let flow = flows
-            .get(last_id)
+            .get(&final_id)
             .cloned()
-            .ok_or_else(|| GraphError::Config(format!("final node {last_id} has no flow")))?;
+            .ok_or_else(|| GraphError::Config(format!("final node {final_id} has no flow")))?;
         // The graph's times are the times of the animation the whole DAG
-        // delivers: the final flow's animation.
-        let times = self.sample_times(&flow, window)?;
+        // delivers: the final flow's animation. A demand composition's times
+        // are the times it was asked for.
+        let times = match plan {
+            Some(plan) => plan.requested.clone(),
+            None => self.sample_times(&flow, window)?,
+        };
 
         let mut imports = Vec::new();
         for node in &self.nodes {
@@ -366,6 +887,7 @@ impl Graph {
             kinds,
             ids,
             durations,
+            layer_times,
             layer_rigs,
             befores,
             before_controllers,
@@ -430,6 +952,17 @@ impl Stack {
     /// How long each step node took to apply, parallel to `layers()`.
     pub fn layer_durations(&self) -> &[Duration] {
         &self.durations
+    }
+
+    /// The sampled times step layer `index` was applied at: its whole sampled
+    /// grid in a composition of the clock, and in one that answered a few
+    /// times on their own (`Graph::compose_at`) only the times it had to
+    /// answer — the requested one and whatever a time dependency pulled along.
+    pub fn layer_times(&self, index: usize) -> &[f64] {
+        self.layer_times
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// The rig step layer `index` read and wrote on.

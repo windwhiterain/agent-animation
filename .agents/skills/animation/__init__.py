@@ -62,7 +62,7 @@ def _cache_dir() -> Path:
 if str(_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(_ROOT / "python"))
 import agent_animation as _ipc  # noqa: E402
-from agent_animation_graph import Graph  # noqa: E402
+import agent_animation_graph as _graph_document  # noqa: E402
 
 __all__ = [
     "catalog",
@@ -72,12 +72,12 @@ __all__ = [
     "measure",
     "jumps",
     "graph",
-    "Graph",
     "layers",
     "paths",
     "run_graph",
     "render_still",
     "clip_video",
+    "render_node",
     "camera_add",
     "camera_info",
     "units",
@@ -672,8 +672,16 @@ def layers(
     to_time: float | None = None,
     step: float | None = None,
     skeleton: str | None = None,
+    node: str | None = None,
 ) -> dict[str, Any]:
-    """What each layer of a graph wrote, moved, turned and asked for."""
+    """What each layer of a graph wrote, moved, turned and asked for.
+
+    `node` reads the graph only as far as that node: the layers are the ones it
+    reads, and the residuals are that node's. `at_time` answers one sampled time
+    on its own: only what that time needs is solved (an `ik_general` with
+    `warm_start` pulls the sampled times before it), and each layer carries
+    `solved`, how many sampled times it was solved at.
+    """
     arguments: dict[str, Any] = {
         "graph": _graph_value(graph),
         **_window(from_time, to_time, step, at_time=at_time),
@@ -682,6 +690,8 @@ def layers(
         arguments["layer"] = layer
     if skeleton:
         arguments["skeleton"] = skeleton
+    if node is not None:
+        arguments["node"] = str(node)
     return _call("layers", **arguments)
 
 
@@ -696,8 +706,14 @@ def paths(
     to_time: float | None = None,
     step: float | None = None,
     skeleton: str | None = None,
+    node: str | None = None,
 ) -> Any:
-    """Where a joint or controller is at every sampled time; optionally a PNG."""
+    """Where a joint or controller is at every sampled time; optionally a PNG.
+
+    `node` reads the graph only as far as that node: the trajectories are that
+    node's. `layer` names a layer index instead, which is what `paths` traces
+    before the layer — the node names are the stable handle.
+    """
     joints = [str(value) for value in _list(joint)]
     controllers = [str(value) for value in _list(controller)]
     if not joints and not controllers:
@@ -708,6 +724,8 @@ def paths(
     }
     if layer is not None:
         arguments["layer"] = layer
+    if node is not None:
+        arguments["node"] = str(node)
     if view:
         arguments["view"] = view
     if skeleton:
@@ -730,34 +748,42 @@ def graph(
     start: float | None = None,
     end: float | None = None,
     step: float | None = None,
-) -> Graph:
-    """Start a graph to author in Python: a `Graph`, one method per node kind.
+) -> dict[str, Any]:
+    """A new graph: `{"times": {...}, "nodes": []}`, a plain dict to fill in.
 
-    `g = graph(start=0, end=48, step=1)`, then `char = g.import_asset(...)`,
-    `hold = g.freeze(char, at=0)`, `g.ik_2bone(hold, ...)`: every method returns
-    the node id the next node's `input` names. The graph *is* the dict
-    `run_graph`, `layers` and `paths` read, so they take it as it stands, and
-    `g.save("graph.json")` writes the JSON. The vocabulary a node is written in
-    — `track`, `point`, `joint`, `controller`, `world`, `parameter`,
-    `position_target`, `axes_limit` … — is in `agent_animation_graph`, which
-    this package puts on `sys.path`: `import agent_animation_graph as ag`.
+    `g = graph(start=0, end=48, step=1)`, then `g["nodes"].append({...})`: a
+    node is its JSON object (`id`, `type`, its fields), and the whole graph is
+    the document `run_graph`, `layers` and `paths` read. The vocabulary a node
+    is written in — `track`, `point`, `joint`, `controller`, `world`, `clip`,
+    `parameter`, `position_target`, `axes_limit` … — and the helpers over the
+    document (`check`, `node`, `ancestors`, `until`, `save`, `load`) are in
+    `agent_animation_graph`, which this package puts on `sys.path`:
+    `import agent_animation_graph as ag`.
     """
-    return Graph(start, end, step)
+    return _graph_document.graph(start, end, step)
 
 
 def run_graph(
     graph: Any,
     out: str | None = None,
     skeleton: str | None = None,
+    node: str | None = None,
     from_time: float | None = None,
     to_time: float | None = None,
     step: float | None = None,
 ) -> dict[str, Any]:
-    """Compose a graph (a `Graph`, dict, JSON text, or file path) and optionally bake a copy."""
+    """Compose a graph (a dict, JSON text, or file path) and optionally bake a copy.
+
+    `node` names the node whose clip to answer: only the nodes that node reads
+    are composed, and with `out` it is that node's animation that is baked into
+    the copy — the way to look at one node of a graph on its own.
+    """
     arguments: dict[str, Any] = {
         "graph": _graph_value(graph),
         **_window(from_time, to_time, step),
     }
+    if node is not None:
+        arguments["node"] = str(node)
     if out is not None:
         output = _resolve(out)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -767,9 +793,35 @@ def run_graph(
     return _call("run_graph", **arguments)
 
 
-def render_still(
-    asset: str,
+def render_node(
+    graph: Any,
+    node: str,
     out: str,
+    time: float | None = None,
+    **shot: Any,
+) -> dict[str, Any]:
+    """Render one node's clip — or, with `time`, one frame of it — to `out`.
+
+    The node and what it reads are composed and rendered straight from the
+    composed animation: no USD is written. With `time` only the times that
+    time needs are solved (an `ik_general` warm start pulls its chain). Shot
+    arguments are `render_still`'s / `clip_video`'s: `start`/`end`/`fps`/
+    `step`, `width`/`height`/`yaw`/`pitch`/`no_camera`, `eye`/`target`,
+    `skeleton`.
+    """
+    if time is not None:
+        if shot.pop("time", None) is not None:
+            raise ValueError("render_node takes one time, not one twice")
+        result = render_still(graph=graph, node=node, out=out, time=time, **shot)
+    else:
+        result = clip_video(graph=graph, node=node, out=out, **shot)
+    result["node"] = str(node)
+    return result
+
+
+def render_still(
+    asset: str | None = None,
+    out: str | None = None,
     time: float | None = None,
     width: int = 960,
     height: int = 720,
@@ -780,29 +832,47 @@ def render_still(
     target: Sequence[float] | str | None = None,
     skeleton: bool | dict[str, Any] | None = None,
     curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
+    graph: Any = None,
+    node: str | None = None,
 ) -> dict[str, Any]:
-    """Render one frame of `asset` to a PNG at `out`.
+    """Render one frame to a PNG at `out`: of `asset`, or of `graph`.
+
+    With `graph` (and `node`, one of its nodes) the frame is composed and
+    evaluated straight from the graph — nothing is baked to USD — and with
+    `time` only the times that time needs are solved (a warm-started
+    `ik_general` pulls the sampled times before it). Without `time` the middle
+    of the clip is rendered. `asset` renders an asset's own clip, the way it
+    always has.
 
     `skeleton` draws the evaluated skeleton's topology (a point at every joint
     and a line from each parent to its child) over the frame, and `curves`
-    draws joint trajectory curves. Both select joints the same way: `True` for
-    everything, a joint name or list of names for those joints, or a dict with
-    `joints` and `skeleton` / `skeletons`. `skeleton` also takes `lines`,
-    `dots`, `color`, `width`, `radius`, `alpha`; `curves` also takes
-    `translation`, `rotation`, `twist`, `markers`, `nodes` (key-point
-    handles), `time_nodes` (time-curve control-point rings), `width`,
+    draws joint trajectory curves (assets only). Both select joints the same
+    way: `True` for everything, a joint name or list of names for those
+    joints, or a dict with `joints` and `skeleton` / `skeletons`. `skeleton`
+    also takes `lines`, `dots`, `color`, `width`, `radius`, `alpha`; `curves`
+    also takes `translation`, `rotation`, `twist`, `markers`, `nodes`
+    (key-point handles), `time_nodes` (time-curve control-point rings), `width`,
     `node_radius`, `alpha`.
     """
     if (eye is None) != (target is None):
         raise ValueError("eye and target come together")
+    if out is None:
+        raise ValueError("render_still wants out")
+    if (asset is None) == (graph is None):
+        raise ValueError("render_still wants asset or graph, not both")
     output = _resolve(out)
     output.parent.mkdir(parents=True, exist_ok=True)
     arguments: dict[str, Any] = {
-        "asset": _display(asset),
         "out": str(output),
         "width": width,
         "height": height,
     }
+    if graph is not None:
+        arguments["graph"] = _graph_value(graph)
+        if node is not None:
+            arguments["node"] = str(node)
+    else:
+        arguments["asset"] = _display(asset)
     if time is not None:
         arguments["time"] = time
     if yaw is not None:
@@ -824,8 +894,8 @@ def render_still(
 
 
 def clip_video(
-    asset: str,
-    out: str,
+    asset: str | None = None,
+    out: str | None = None,
     start: float | None = None,
     end: float | None = None,
     fps: float | None = None,
@@ -839,26 +909,40 @@ def clip_video(
     target: Sequence[float] | str | None = None,
     skeleton: bool | dict[str, Any] | None = None,
     curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
+    graph: Any = None,
+    node: str | None = None,
 ) -> dict[str, Any]:
-    """Render a clip of `asset` to an H.264 mp4 through the daemon renderer.
+    """Render a clip to an H.264 mp4: of `asset`, or of `graph`.
 
-    `skeleton=True` (or an options dict) draws the skeleton topology over every
-    frame, and `curves` the joint trajectory curves, the same options
-    `render_still` takes.
+    With `graph` (and `node`, one of its nodes) the clip is composed and
+    rendered straight from the graph — nothing is baked to USD — and `start`/
+    `end` default to the clip's own range. With `asset` it renders the asset's
+    clip, the way it always has. `skeleton=True` (or an options dict) draws the
+    skeleton topology over every frame, and `curves` the joint trajectory curves
+    (assets only), the same options `render_still` takes.
     """
     if (eye is None) != (target is None):
         raise ValueError("eye and target come together")
     if start is not None or end is not None:
         if start is None or end is None:
             raise ValueError("start and end come together")
+    if out is None:
+        raise ValueError("clip_video wants out")
+    if (asset is None) == (graph is None):
+        raise ValueError("clip_video wants asset or graph, not both")
     output = _resolve(out)
     output.parent.mkdir(parents=True, exist_ok=True)
     arguments: dict[str, Any] = {
-        "asset": _display(asset),
         "out": str(output),
         "width": width,
         "height": height,
     }
+    if graph is not None:
+        arguments["graph"] = _graph_value(graph)
+        if node is not None:
+            arguments["node"] = str(node)
+    else:
+        arguments["asset"] = _display(asset)
     if start is not None:
         arguments["start"] = start
         arguments["end"] = end

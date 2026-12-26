@@ -22,7 +22,16 @@ pub struct Input<'a> {
     /// them here.
     pub unplaced: &'a Animation,
     pub controllers: &'a Controllers,
+    /// The times this node is asked to answer — all of its sampled times in a
+    /// composition of the whole clock, a subset of them when only some times
+    /// were asked for (`Graph::compose_at`).
     pub times: &'a [f64],
+    /// The first sampled time of the clip this node reads: what an orientation
+    /// `reference` is read at. It is the first of `times` when the whole clock
+    /// is composed; when a few times are answered on their own it stays the
+    /// clip's first sampled time, so a reference means the same pose it means
+    /// in the whole composition.
+    pub first: f64,
 }
 
 /// What a node answers: the keys it changes, the handles it hands on, and how
@@ -38,9 +47,36 @@ pub struct Output {
     pub residuals: Vec<Residual>,
 }
 
+/// Which times a node reads besides the ones it is asked for, and whether its
+/// own answer at one sampled time follows from the times before it.
+///
+/// A composition of the whole clock never needs to know: it hands every node
+/// its whole sampled list and every read lands inside it. Answering one time
+/// on its own (`Graph::compose_at`) does, and this is how a node says so:
+///
+/// - a node with `chain` starts its solve at a sampled time from the answer at
+///   the sampled time before it, so answering a time means answering every
+///   sampled time up to it, in order — the solve is pulled back along the
+///   times it depends on;
+/// - a node with `first` reads the clip's first sampled pose (an orientation
+///   `reference`), so that time is asked of its input as well;
+/// - a node with `fixed` reads its input at one time whatever time it is asked
+///   for (`freeze`), so that one time is what its input is asked for.
+///
+/// Everything else a node reads is the time it is asked for, and each time is
+/// its own answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeReads {
+    pub chain: bool,
+    pub first: bool,
+    pub fixed: Option<f64>,
+}
+
 /// One step of a graph. A node reads the animation as the layers before it
-/// left it, so it never sees its own keys; whatever it writes at one time
-/// depends on that time alone.
+/// left it, so it never sees its own keys; a node that keeps nothing between
+/// times writes at one time what depends on that time alone, and a node whose
+/// answer at one time follows from the times before it says so in
+/// [`NodeConfig::time_reads`](crate::NodeConfig::time_reads).
 pub trait Node {
     /// What the node is called in a configuration file.
     fn kind(&self) -> &'static str;

@@ -15,124 +15,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_animation_graph as ag  # noqa: E402
 
 
+def sample():
+    """One small graph: an import, a hold and two branches off it."""
+    graph = ag.graph(0, 48, 2)
+    graph["nodes"] += [
+        {"id": "a", "type": "import", "asset": "a.usdc"},
+        {"id": "hold", "type": "freeze", "input": "a", "at": 0},
+        {"id": "up", "type": "move", "input": "hold", "joint": "Hips", "by": [0, 5, 0]},
+        {"id": "side", "type": "move", "input": "hold", "joint": "Hips", "by": [0, 0, 5]},
+        {"id": "joined", "type": "mix", "inputs": ["up", "side"],
+         "clips": [ag.clip("side", from_=0, to=48, at=0)]},
+    ]
+    return graph
+
+
 class GraphTests(unittest.TestCase):
-    def test_builds_the_documented_json(self):
-        documented = {
-            "times": {"start": 101.0, "end": 173.0, "step": 1.0},
-            "nodes": [
-                {"id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc"},
-                {"id": "hold", "type": "freeze", "input": "char", "at": 0.0},
-                {"id": "hips", "type": "move", "input": "hold", "joint": "Hips",
-                 "to": [0.0, 8.0, 73.0], "emit": "hips"},
-                {"id": "leg", "type": "ik_2bone", "input": "hips", "root": "LLeg",
-                 "middle": "LKnee", "end": "LFoot", "target": {"point": [6.5, 0.4, 10.5]},
-                 "pole": {"direction": [-0.7, -0.7, 0.0]}},
-            ],
-        }
-        graph = ag.Graph(start=101, end=173, step=1)
-        char = graph.import_asset("examples/HumanFemale.walk.usdc", id="char")
-        hold = graph.freeze(char, at=0, id="hold")
-        hips = graph.move(hold, "Hips", to=[0, 8, 73], emit="hips", id="hips")
-        leg = graph.ik_2bone(hips, "LLeg", "LKnee", "LFoot",
-                             target=ag.point(6.5, 0.4, 10.5), pole=[-0.7, -0.7, 0.0], id="leg")
-        self.assertEqual((char, hold, hips, leg), ("char", "hold", "hips", "leg"))
-        self.assertEqual(graph, documented)
-        self.assertEqual(json.loads(graph.to_json()), documented)
-        self.assertIsInstance(graph, dict)
-
-    def test_every_node_kind_and_its_vocabulary(self):
-        graph = ag.Graph(0, 48, 2)
-        a = graph.import_asset("a.usdc")
-        b = graph.import_asset("b.usdc")
-        pair = graph.merge(a, b, id="pair")
-        hold = graph.freeze(pair, at=1)
-        moved = graph.move(hold, "Hips", by=ag.track((0, [0, 0, 0]), (24, [0, 0, -20])), emit="hips")
-        turned = graph.turn(moved, "Spine", axis=[0, 0, 1], angle=ag.track((0, 0.0), (24, 0.4)), emit="spine")
-        pivoted = graph.pivot(turned, "Hips", about=ag.point([0, 0, 70]), axis=[0, 0, 1],
-                              angle=[(0, 0.0), (24, 0.2)])
-        pinned = graph.pin(pivoted, "LFoot", orientation="reference", emit="foot.L")
-        aimed = graph.aim(pinned, "Head", direction=[0, 0, -1])
-        solved = graph.ik_general(
-            aimed,
-            parameters=[ag.parameter("LLeg", ["rotation"]), "LFoot", ag.chain(["Hips", "Spine"])],
-            targets=[
-                ag.position_target("LFoot", ag.controller("foot.L"), weight=[(0, 0.0), (12, 1.0)], priority=1),
-                ag.orientation_target("LFoot", ag.joint("RFoot"), weight=0.5),
-            ],
-            constraints=[
-                ag.position_constraint("LFoot", ag.controller("foot.L")),
-                ag.orientation_constraint("LFoot", "reference"),
-                ag.bone_constraint("Hips"),
-            ],
-            limits=[
-                ag.axes_limit("LKnee", "rotation", minimum=[-0.1, None, None], maximum=[0.1, None, None]),
-                ag.swing_twist_limit("LLeg", axis=[0, 1, 0], swing=1.2, twist=(-0.6, 0.6),
-                                     weight=2.0, priority=1),
-            ],
-            iterations=32, warm_start=False, recenter=True,
+    def test_a_graph_is_the_plain_document(self):
+        self.assertEqual(
+            ag.graph(101, 173, 1),
+            {"times": {"start": 101.0, "end": 173.0, "step": 1.0}, "nodes": []},
         )
-        face = graph.blendshape(solved, channels={"jawOpen": [(0, 0.0), (10, 0.8)]}, from_file="face.json")
-        self.assertEqual(face, "blendshape")
+        self.assertEqual(ag.graph()["times"], {})
+        self.assertEqual(ag.graph(1, 10)["times"], {"start": 1.0, "end": 10.0})
+        # The nodes are a plain list of plain dicts: edited with list methods.
+        graph = sample()
+        self.assertIs(type(graph), dict)
+        self.assertEqual([node["id"] for node in graph["nodes"]],
+                         ["a", "hold", "up", "side", "joined"])
+        self.assertEqual(json.loads(ag.to_json(graph)), graph)
+        ag.check(graph)
 
-        kinds = [node["type"] for node in graph["nodes"]]
-        self.assertEqual(kinds, ["import", "import", "merge", "freeze", "move", "turn", "pivot",
-                                 "pin", "aim", "ik_general", "blendshape"])
-        node = graph["nodes"][-2]
-        self.assertEqual(node["parameters"][0], {"joint": "LLeg", "components": ["rotation"]})
-        self.assertEqual(node["parameters"][1], "LFoot")
-        self.assertEqual(node["parameters"][2], {"chain": ["Hips", "Spine"]})
-        self.assertEqual(node["targets"][0], {
-            "joint": "LFoot", "position": {"controller": "foot.L"},
-            "weight": [[0.0, 0.0], [12.0, 1.0]], "priority": 1,
-        })
-        self.assertEqual(node["constraints"][2], {"joint": "Hips"})
-        self.assertEqual(node["limits"][0], {
-            "joint": "LKnee", "component": "rotation",
-            "min": [-0.1, None, None], "max": [0.1, None, None],
-        })
-        self.assertEqual(node["limits"][1], {
-            "joint": "LLeg", "axis": [0.0, 1.0, 0.0], "swing": 1.2, "twist": [-0.6, 0.6],
-            "weight": 2.0, "priority": 1,
-        })
-        self.assertEqual(node["iterations"], 32)
-        self.assertIs(node["warm_start"], False)
-        self.assertNotIn("tolerance", node)
-        self.assertEqual(graph["nodes"][-1]["from"], "face.json")
-
-    def test_mix_cuts_clips_into_one(self):
-        graph = ag.Graph(0, 48, 1)
-        a = graph.import_asset("a.usdc", id="a")
-        b = graph.import_asset("b.usdc", id="b")
-        mixed = graph.mix(
-            a, b, id="shot",
-            clips=[
-                ag.clip("b", from_=2, to=10, at=4, stretch=2, blend=[4, 6]),
-                {"input": "a", "from": 10, "blend": {"from": 8, "to": 10, "ease": "linear"}},
-            ],
-        )
-        self.assertEqual(mixed, "shot")
-        node = graph["nodes"][-1]
-        self.assertEqual(node["type"], "mix")
-        self.assertEqual(node["inputs"], ["a", "b"])
-        self.assertEqual(node["clips"], [
-            {"input": "b", "from": 2.0, "to": 10.0, "at": 4.0, "stretch": 2.0, "blend": [4.0, 6.0]},
-            {"input": "a", "from": 10.0,
-             "blend": {"from": 8.0, "to": 10.0, "ease": "linear"}},
-        ])
-        # Round-trip through the file form keeps the cuts verbatim.
-        self.assertEqual(ag.Graph.from_dict(graph).to_json(), graph.to_json())
-        with self.assertRaises(ValueError) as caught:
-            graph.mix(a, clips=[ag.clip("b", from_=0, to=4)])
-        self.assertIn("not one of its inputs", str(caught.exception))
-        with self.assertRaises(ValueError):
-            graph.mix(a, clips=[])
-
-    def test_anchors_axes_and_poles_spell_their_json(self):
+    def test_the_vocabulary_spells_its_json(self):
         self.assertEqual(ag.point([1, 2, 3]), {"point": [1.0, 2.0, 3.0]})
+        self.assertEqual(ag.point(1, 2, 3), {"point": [1.0, 2.0, 3.0]})
         self.assertEqual(ag.path((0, [0, 0, 0]), (10, [0, 0, 5])),
                          {"path": [[0.0, [0.0, 0.0, 0.0]], [10.0, [0.0, 0.0, 5.0]]]})
         self.assertEqual(ag.joint("Hips"), {"joint": "Hips"})
-        self.assertEqual(ag.frame("Hips", [0, 1, 0]), {"frame": {"joint": "Hips", "offset": [0.0, 1.0, 0.0]}})
+        self.assertEqual(ag.frame("Hips", [0, 1, 0]),
+                         {"frame": {"joint": "Hips", "offset": [0.0, 1.0, 0.0]}})
         self.assertEqual(ag.controller("foot.L"), {"controller": "foot.L"})
         self.assertEqual(ag.reference(), "reference")
         self.assertEqual(ag.world([1, 0, 0]), {"world": [1.0, 0.0, 0.0]})
@@ -140,56 +60,123 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(ag.direction([0, -1, 0]), {"direction": [0.0, -1.0, 0.0]})
         self.assertEqual(ag.toward([1, 0, 0]), {"toward": {"point": [1.0, 0.0, 0.0]}})
         self.assertEqual(ag.toward("LKnee"), {"toward": {"joint": "LKnee"}})
-        graph = ag.Graph()
-        char = graph.import_asset("a.usdc")
-        # A bare vector is a fixed point, a bare name a joint, a keyed list a path.
-        moved = graph.move(char, "Hips", to=[1, 2, 3])
-        pinned = graph.pin(moved, "LFoot", position="RFoot")
-        aimed = graph.aim(pinned, "Head", direction=ag.track((0, [0, 0, -1])))
-        pulled = graph.ik_2bone(aimed, "LLeg", "LKnee", "LFoot",
-                                target=ag.path((0, [1, 2, 3]), (10, [1, 2, 4])), pole="LKnee")
-        self.assertEqual(graph["nodes"][1]["to"], [1.0, 2.0, 3.0])
-        self.assertEqual(graph["nodes"][2]["position"], {"joint": "RFoot"})
-        self.assertEqual(graph["nodes"][3]["direction"], [[0.0, [0.0, 0.0, -1.0]]])
-        self.assertEqual(graph["nodes"][4]["pole"], {"toward": {"joint": "LKnee"}})
-        self.assertEqual(graph["nodes"][4]["target"]["path"][0], [0.0, [1.0, 2.0, 3.0]])
-        self.assertTrue(pulled)
+        self.assertEqual(ag.track((0, 0.0), (24, 1.0)), [[0.0, 0.0], [24.0, 1.0]])
+        self.assertEqual(
+            ag.clip("reach", from_=140, to=168, at=132, blend=[132, 140]),
+            {"input": "reach", "from": 140.0, "to": 168.0, "at": 132.0,
+             "blend": [132.0, 140.0]},
+        )
+        self.assertEqual(ag.parameter("LLeg", ["rotation"]),
+                         {"joint": "LLeg", "components": ["rotation"]})
+        self.assertEqual(ag.chain(["Hips", "Spine"]), {"chain": ["Hips", "Spine"]})
+        self.assertEqual(
+            ag.position_target("LFoot", ag.controller("foot.L"), weight=[(0, 0.0), (12, 1.0)], priority=1),
+            {"joint": "LFoot", "position": {"controller": "foot.L"},
+             "weight": [[0.0, 0.0], [12.0, 1.0]], "priority": 1},
+        )
+        self.assertEqual(ag.orientation_target("LFoot", ag.joint("RFoot"), weight=0.5),
+                         {"joint": "LFoot", "orientation": {"joint": "RFoot"}, "weight": 0.5})
+        self.assertEqual(ag.position_constraint("LFoot", ag.controller("foot.L")),
+                         {"joint": "LFoot", "position": {"controller": "foot.L"}})
+        self.assertEqual(ag.orientation_constraint("LFoot", ag.reference()),
+                         {"joint": "LFoot", "orientation": "reference"})
+        self.assertEqual(ag.bone_constraint("Hips"), {"joint": "Hips"})
+        self.assertEqual(
+            ag.axes_limit("LKnee", "rotation", minimum=[-0.1, None, None], maximum=[0.1, None, None]),
+            {"joint": "LKnee", "component": "rotation",
+             "min": [-0.1, None, None], "max": [0.1, None, None]},
+        )
+        self.assertEqual(
+            ag.swing_twist_limit("LLeg", axis=[0, 1, 0], swing=1.2, twist=(-0.6, 0.6),
+                                 weight=2.0, priority=1),
+            {"joint": "LLeg", "axis": [0.0, 1.0, 0.0], "swing": 1.2, "twist": [-0.6, 0.6],
+             "weight": 2.0, "priority": 1},
+        )
 
-    def test_round_trips_through_a_file(self):
-        graph = ag.Graph(0, 48, 4)
-        char = graph.import_asset("a.usdc")
-        graph.freeze(char, at=0)
-        with tempfile.TemporaryDirectory() as temporary:
-            written = graph.save(Path(temporary) / "graph.json")
-            self.assertEqual(ag.Graph.load(written), graph)
-        self.assertEqual(ag.Graph()["times"], {})
-        self.assertEqual(ag.Graph(1, 10)["times"], {"start": 1.0, "end": 10.0})
-
-    def test_refuses_what_the_daemon_would_refuse(self):
+    def test_refuses_values_that_are_not_what_their_field_takes(self):
         def refuses(expected, build):
             with self.assertRaises((ValueError, TypeError)) as caught:
                 build()
             self.assertIn(expected, str(caught.exception))
 
-        refuses("span", lambda: ag.Graph(start=1))
-        refuses("step", lambda: ag.Graph(step=1))
-        refuses("positive", lambda: ag.Graph(0, 10, 0))
-        refuses("not in the graph", lambda: ag.Graph().freeze("missing"))
-        refuses("not in the graph", lambda: ag.Graph().merge("a", "b"))
-
-        graph = ag.Graph()
-        char = graph.import_asset("a.usdc")
-        graph.freeze(char, id="hold")
-        refuses("duplicate", lambda: graph.freeze(char, id="hold"))
-        refuses("input", lambda: graph.add({"type": "freeze", "at": 0}))
-        refuses("position", lambda: graph.move(char, "Hips"))
-        refuses("orientation", lambda: graph.pin(char, "Hips"))
-        refuses("three numbers", lambda: graph.move(char, "Hips", to=[1, 2]))
-        refuses("rise", lambda: graph.turn(char, "Hips", axis=[0, 0, 1], angle=[(10, 1.0), (10, 2.0)]))
-        refuses("finite", lambda: graph.freeze(char, at=float("nan")))
+        refuses("span", lambda: ag.graph(start=1))
+        refuses("step", lambda: ag.graph(step=1))
+        refuses("positive", lambda: ag.graph(0, 10, 0))
+        refuses("three numbers", lambda: ag.point([1, 2]))
+        refuses("finite", lambda: ag.point(float("nan"), 0, 0))
+        refuses("rise", lambda: ag.track((10, 1.0), (10, 2.0)))
         refuses("components", lambda: ag.parameter("Hips", ["spin"]))
         refuses("chain", lambda: ag.chain([]))
-        refuses("axis", lambda: ag.world([0, 0, 1]) and graph.turn(char, "Hips", axis={"sideways": [1, 0, 0]}, angle=1.0))
+        refuses("blend", lambda: ag.clip("a", blend=[0, 1, 2]))
+        refuses("anchor", lambda: ag.position_target("Hips", {"where": [0, 0, 0]}))
+        refuses("orientation", lambda: ag.orientation_constraint("Hips", {"sideways": [0, 0, 1]}))
+
+    def test_check_refuses_a_graph_whose_nodes_do_not_hold_together(self):
+        def refuses(expected, graph):
+            with self.assertRaises(ValueError) as caught:
+                ag.check(graph)
+            self.assertIn(expected, str(caught.exception))
+
+        refuses("duplicate", {"times": {}, "nodes": [
+            {"id": "a", "type": "import", "asset": "a.usdc"},
+            {"id": "a", "type": "freeze", "input": "a", "at": 0},
+        ]})
+        refuses("not in the graph", {"times": {}, "nodes": [
+            {"id": "hold", "type": "freeze", "input": "missing", "at": 0},
+        ]})
+        refuses("reads no input", {"times": {}, "nodes": [
+            {"id": "hold", "type": "freeze", "at": 0},
+        ]})
+        refuses("needs an asset", {"times": {}, "nodes": [
+            {"id": "a", "type": "import"},
+        ]})
+        refuses("cycle", {"times": {}, "nodes": [
+            {"id": "a", "type": "import", "asset": "a.usdc"},
+            {"id": "one", "type": "freeze", "input": "two", "at": 0},
+            {"id": "two", "type": "freeze", "input": "one", "at": 0},
+        ]})
+        refuses("not one of its inputs", {"times": {}, "nodes": [
+            {"id": "a", "type": "import", "asset": "a.usdc"},
+            {"id": "m", "type": "mix", "inputs": ["a"], "clips": [{"input": "b"}]},
+        ]})
+        refuses("span", {"times": {"start": 2}, "nodes": []})
+        refuses("step", {"times": {"step": 1}, "nodes": []})
+        # A merge of three inputs is the daemon's to refuse, not the graph's.
+        ag.check({"times": {}, "nodes": [
+            {"id": "a", "type": "import", "asset": "a.usdc"},
+            {"id": "m", "type": "merge", "inputs": ["a", "a", "a"]},
+        ]})
+        # A node may be written after the node that reads it.
+        ag.check({"times": {}, "nodes": [
+            {"id": "hold", "type": "freeze", "input": "a", "at": 0},
+            {"id": "a", "type": "import", "asset": "a.usdc"},
+        ]})
+
+    def test_until_is_the_part_of_the_graph_one_node_reads(self):
+        graph = sample()
+        self.assertEqual(ag.ancestors(graph, "up"), ["a", "hold", "up"])
+        self.assertEqual(ag.ancestors(graph, "joined"), ["a", "hold", "up", "side", "joined"])
+        self.assertEqual(ag.node(graph, "up")["by"], [0, 5, 0])
+
+        cut = ag.until(graph, "up")
+        self.assertEqual(cut["times"], graph["times"])
+        self.assertEqual([node["id"] for node in cut["nodes"]], ["a", "hold", "up"])
+        ag.check(cut)
+        # The subgraph is a copy: editing it leaves the graph as it was.
+        cut["nodes"][2]["by"] = [0, 9, 0]
+        self.assertEqual(ag.node(graph, "up")["by"], [0, 5, 0])
+
+        with self.assertRaises(ValueError) as caught:
+            ag.until(graph, "nope")
+        self.assertIn("nope", str(caught.exception))
+        self.assertIn("joined", str(caught.exception))
+
+    def test_round_trips_through_a_file(self):
+        graph = sample()
+        with tempfile.TemporaryDirectory() as temporary:
+            written = ag.save(graph, Path(temporary) / "graph.json")
+            self.assertEqual(ag.load(written), graph)
+            self.assertEqual(json.loads(written.read_text(encoding="utf-8")), graph)
 
 
 if __name__ == "__main__":

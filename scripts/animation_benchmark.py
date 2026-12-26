@@ -165,17 +165,14 @@ class Benchmark:
         model, topic = self.pair(model, topic)
         recipe = {
             "schema": SCHEMA,
-            "description": f"Build {model}'s answer to {topic} from graph.json.",
+            "description": f"Compose {model}'s answer to {topic} from graph.json.",
             "command": [
                 "{python}",
                 "{animation_cli}",
                 json.dumps(
                     {
                         "name": "run_graph",
-                        "args": {
-                            "graph": "{source}/graph.json",
-                            "out": "{work}/animation.usdc",
-                        },
+                        "args": {"graph": "{source}/graph.json"},
                     }
                 ),
             ],
@@ -185,8 +182,10 @@ class Benchmark:
             f"Task: {self.topics[topic]['prompt']}\n\n"
             "Put the model-authored source here, including `graph.json` for the default recipe.\n"
             "The library's Python client is under `python/` (`import agent_animation`).\n"
-            "Edit `build.json` when the answer uses another program. The output must be\n"
-            "`{work}/animation.usdc`. Do not hand-edit generated videos or result manifests.\n"
+            "Edit `build.json` when the answer uses another program; the video is rendered from\n"
+            "`graph.json` in this directory, so the build must leave it there. Nothing is baked\n"
+            "to USD: `import` reads the assets' USD and the graph's animation is what is rendered.\n"
+            "Do not hand-edit generated videos or result manifests.\n"
         )
         return recipe, readme
 
@@ -231,14 +230,14 @@ class Benchmark:
         self._commit(model, topic, staging, manifest)
         return slot / "video" / LATEST_VIDEO
 
-    def render_command(self, model: str, topic: str, asset: Path, output: Path) -> list[str]:
+    def render_command(self, model: str, topic: str, graph: Path, output: Path) -> list[str]:
         render = dict(self.config.get("render", {}))
         render.update(self.topics[topic].get("render", {}))
         render.update(self.models[model].get("render", {}))
         command = render.get("command")
         if command is None:
             arguments = {
-                "asset": "{asset}",
+                "graph": "{graph}",
                 "out": "{video}",
                 "width": render.get("width", 960),
                 "height": render.get("height", 720),
@@ -358,14 +357,18 @@ class Benchmark:
             if asset is not None:
                 values["asset"] = Path("/input/asset.usdc")
         build = self.expand(recipe.get("command"), values)
-        baked = work / "animation.usdc"
         render_values = dict(values)
-        render_values["asset"] = Path("/run/work/animation.usdc") if docker else baked
+        render_values["graph"] = (
+            Path("/run/source/graph.json") if docker else staged_source / "graph.json"
+        )
         if use_submitted_video:
             render_values["video"] = (
                 Path("/run/video/rendered.mp4") if docker else rendered_video
             )
-        render = self.expand(self.render_command(model, topic, baked, rendered_video), render_values)
+        render = self.expand(
+            self.render_command(model, topic, staged_source / "graph.json", rendered_video),
+            render_values,
+        )
         work.mkdir()
         staged_video.parent.mkdir()
         logs = self.directory / "runs" / run_id
@@ -374,8 +377,11 @@ class Benchmark:
         try:
             self._execute(build, self.workspace, logs / "build.log", recipe.get("env", {}), values,
                           docker, staging, staged_source)
-            if not baked.is_file() or baked.stat().st_size == 0:
-                raise BenchmarkError(f"build did not produce a non-empty {baked}")
+            # Nothing is baked to USD: the rendered answer is the graph in the
+            # source, which the build may have (re)written there.
+            graph_file = staged_source / "graph.json"
+            if not graph_file.is_file() or graph_file.stat().st_size == 0:
+                raise BenchmarkError(f"the source has no graph.json to render: {graph_file}")
             self._execute(render, self.workspace, logs / "render.log", {}, values,
                           docker, staging, staged_source)
             if not rendered_video.is_file() or rendered_video.stat().st_size == 0:
@@ -679,11 +685,10 @@ class BenchmarkTests(unittest.TestCase):
         })
         self.benchmark = Benchmark(self.root)
         self.benchmark.create("model-a", "walk")
-        recipe = {
-            "schema": 1,
-            "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b'baked')", "{work}/animation.usdc"],
-        }
-        write_json(self.benchmark.slot("model-a", "walk") / "source" / "build.json", recipe)
+        slot_source = self.benchmark.slot("model-a", "walk") / "source"
+        write_json(slot_source / "graph.json", {"times": {}, "nodes": []})
+        recipe = {"schema": 1, "command": ["echo", "built"]}
+        write_json(slot_source / "build.json", recipe)
 
     def test_run_publishes_and_verifies(self):
         video = self.benchmark.run("model-a", "walk")
@@ -701,10 +706,8 @@ class BenchmarkTests(unittest.TestCase):
         benchmark = Benchmark(self.root)
         self.assertIsNone(benchmark.asset("free"))
         source = benchmark.create("model-a", "free")
-        write_json(source / "build.json", {
-            "schema": 1,
-            "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b'baked')", "{work}/animation.usdc"],
-        })
+        write_json(source / "graph.json", {"times": {}, "nodes": []})
+        write_json(source / "build.json", {"schema": 1, "command": ["echo", "built"]})
         video = benchmark.run("model-a", "free")
         self.assertEqual(video.read_bytes(), b"video")
         self.assertNotIn("input_asset", load_json(benchmark.slot("model-a", "free") / "result.json"))
@@ -724,12 +727,20 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(manifest["video"]["bytes"], len(b"submitted"))
         self.assertIn("rendered_video", manifest)
 
-    def test_render_uses_baked_asset_not_input(self):
+    def test_render_reads_the_graph_from_the_source(self):
+        source = self.benchmark.slot("model-a", "walk") / "source"
+        (source / "graph.json").write_bytes(b"graph")
         self.benchmark.config["render"] = {
-            "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(Path(sys.argv[2]).read_bytes())", "{video}", "{asset}"]
+            "command": [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(Path(sys.argv[2]).read_bytes())", "{video}", "{graph}"]
         }
         video = self.benchmark.run("model-a", "walk")
-        self.assertEqual(video.read_bytes(), b"baked")
+        self.assertEqual(video.read_bytes(), b"graph")
+
+    def test_a_source_without_a_graph_is_not_rendered(self):
+        (self.benchmark.slot("model-a", "walk") / "source" / "graph.json").unlink()
+        with self.assertRaises(BenchmarkError) as caught:
+            self.benchmark.run("model-a", "walk")
+        self.assertIn("graph.json", str(caught.exception))
 
     def test_failed_build_keeps_previous_result(self):
         self.benchmark.run("model-a", "walk")

@@ -13,9 +13,15 @@ use crate::report::{self, json_extreme, json_residual};
 pub fn run_graph(args: &Args) -> Result<Value, String> {
     let graph_value = args.get("graph").ok_or("run_graph wants graph")?;
     let graph = load_graph(graph_value)?;
-    let stack = graph
-        .compose_window(&args.window()?)
-        .map_err(|error| error.to_string())?;
+    let window = args.window()?;
+    // `node` names the node whose clip to answer: only what that node reads is
+    // composed, and with `out` it is that node's clip that is baked.
+    let node = args.string("node");
+    let stack = match node.as_deref() {
+        Some(node) => graph.compose_until(&window, node),
+        None => graph.compose_window(&window),
+    }
+    .map_err(|error| error.to_string())?;
     let times = stack.times();
     let range = stack.animation().range();
     let summaries = report::summarize(&stack, times, None);

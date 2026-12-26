@@ -380,6 +380,25 @@ impl Animation {
         Pose { local, world }
     }
 
+    /// The frame a renderer uploads for `time`: the same skinning evaluation a
+    /// `Character` evaluates its clip into, lifted from this animation — every
+    /// joint's world transform and `world * inverse(bind)`, and the blend shape
+    /// weights in the rig's channel order. No USD is read or written: the
+    /// animation is the clip.
+    pub fn evaluation(&self, rig: &Rig, time: f64) -> agent_animation::Evaluation {
+        let pose = self.pose(rig, time);
+        let frame = agent_usd::skin_pose(rig.skeleton(), &pose.local);
+        let weights = (0..self.channel_tracks().len())
+            .map(|channel| self.channel(channel, time))
+            .collect::<Vec<f32>>();
+        agent_animation::Evaluation {
+            skeletons: vec![frame],
+            weights: vec![weights],
+            time,
+            diagnostics: Vec::new(),
+        }
+    }
+
     /// Author sparse keys directly into parameter-space curves: what manual
     /// authoring does. Existing keys at the same parameter time are replaced,
     /// new ones inserted, and each component keeps its time curve.

@@ -35,7 +35,10 @@ topological order, builds each step node against its input flow's rig, applies i
 flow and records one `Layer` — its delta, its handles and its residuals. The `Stack` it answers
 holds every layer, the final flow, and the times resolved from the final flow's animation; `bake`
 writes that animation into the clip it came from. `Graph::compose_with` lets a caller supply an
-in-memory scene for an `import` node by id instead of opening its asset file.
+in-memory scene for an `import` node by id instead of opening its asset file, and
+`Graph::compose_until` composes one node and what it reads and answers that node's flow instead —
+the final flow is the last node in topological order, so a graph that wants to look at a node in
+the middle cuts the graph down to it.
 
 The animation at a node's boundary is a whole clip, and every curve in it — a joint's
 translation, rotation or scale, or a blend shape channel's weight — is its own curve with its own
@@ -764,6 +767,7 @@ client = agent_animation.connect()
 client.describe(asset="examples/HumanFemale.walk.usdc")
 client.measure(asset="examples/HumanFemale.squat_pick.usdc", height=["Hips:0"], angle=["LLeg:LKnee:LFoot"])
 client.run_graph(graph="squat.json", out="copy.usdc")
+client.run_graph(graph="squat.json", node="leg", out="leg.usdc")
 client.paths(graph="squat.json", layer=14, joint=["LFoot"], out="paths.png")
 client.layers(graph="squat.json", at=131)
 ```
@@ -786,6 +790,69 @@ imported scenes: for `run --out` with one character it picks the skeletal prim t
 camera bone beside a character, say); with several characters it picks which character's asset is
 the base copy, and every character's own skeleton is keyed. `layers`, `run` and `paths` take no
 `<asset>` — the graph imports its own. Each command takes `--json`.
+
+`run`, `layers` and `paths` also take `--node <id>`: the graph is read only as far as that node.
+`Graph::compose_until` composes the node and what it reads and skips every other node, and the
+answer is the flow that node holds — the one the whole graph gives it, bit for bit, since a node
+reads only what its inputs hand it. With `--out`, that node's clip is what is baked; `layers`
+lists the layers it reads and their residuals, and `paths` traces that clip rather than the
+graph's last one. That is how one node is looked at on its own — a limb solve, a `mix` cut, the
+animation before a merge: an unfinished branch after the node does not have to compose at all, and
+what comes out is a clip of its own.
+
+### One time on its own
+
+`layers --at T` does not compose the whole clock: it asks the graph for one time
+(`Graph::compose_at`) and composes only what answering that time needs, pulled back through the
+graph along what each node reads (`NodeConfig::time_reads`):
+
+- a node that reads its input at the times it is given is applied at the one time asked for — a
+  pointwise graph of forty nodes costs forty solves, not forty times the clock;
+- a node whose answer at one sampled time follows from the sampled time before it —
+  `ik_general` with `warm_start` — is applied at every sampled time up to the asked one, in
+  order, and every one of those times pulls its own inputs along: the chain runs in space and
+  time exactly as the solve depends on it. That is what the warm start means. Asking time 131 of
+  the squat example solves its three `ik_general` layers at 101..131 (31 times) and every other
+  layer at 131 alone: 2.3 s instead of 4.0 s over the whole clip, with the same residuals;
+- a `freeze` pulls the one time it holds its input at; an orientation `reference` pulls the clip's
+  first sampled time — `Input::first`, which is how a pin still holds the pose the whole
+  composition holds it at rather than the pose at the asked time; a `mix` pulls the input time
+  each of its cuts reads at the asked output time;
+- a read at a time the input is not sampled at is a spline read of the input's whole clip, so
+  that input is composed on its whole grid: a `freeze` at a time between samples, or a cut whose
+  stretch lands between samples, costs the whole clip of the clip it reads, and the answer stays
+  the one a composition of the whole clock gives.
+
+The demand needs a `step` on the graph's `times` — without one the sampled times are the clip's
+own keys. A graph without a step, or a time its clock does not sample, is answered by the whole
+composition as it always was. Each layer of the `--at` answer carries `solved`: how many sampled
+times it was solved at, which is one for a pointwise node and the length of the chain for a
+warm-started one. `Stack::layer_times` is the same record for a caller of the library.
+
+### Rendering a graph
+
+`render_still` and `render_clip` take a `graph` (and a `node`, `time` for a still) instead of an
+`asset`, and render the graph's composed animation directly: **USD is only what an `import` node
+reads**. `Animation::evaluation` lifts a composed animation into the same `Evaluation` a
+`Character` evaluates its clip into — each joint's world transform and `world * inverse(bind)`,
+and the blend-shape weights — and the renderer uploads that; `Stack::scene` supplies the meshes,
+materials, textures and skin bindings the renderer syncs once.
+
+- a still asked for `time = T` composes on demand (`compose_at`), so only what T needs is
+  solved, warm chain included; the frame is the one a whole composition gives (measured on the
+  squat example: the still rendered from the graph and the still rendered from a baked copy of it
+  are the same PNG, byte for byte; a camera-bone graph differs from its bake in 13 channel samples
+  of 230,400, the USD round-trip's f32 rounding);
+- a clip composes the graph's clock once and evaluates every frame at its time — the frames a
+  bake would have played, without writing the bake;
+- a rig that carries a camera part (`camera_add`'s one-joint `Camera` skeleton, imported and
+  merged in) shoots through it;
+- the `curves` overlay is drawn from an asset's clip editor, so it stays an asset option for now;
+  `skeleton` works for both.
+
+`run_graph --out` still bakes a graph into a copy of its asset's USD when a file is wanted (an
+example, something to import elsewhere); the renderer and the benchmark do not need it — the
+source's `graph.json` is what is rendered.
 
 `paths` traces where something is at every sampled time: a joint (`--joint`), or a handle a node
 emitted (`--controller`). It reads a graph's final flow (`--graph`), or — with `--layer N` — the
@@ -817,46 +884,60 @@ the whole motion otherwise; `render_still` renders one PNG through the same warm
 ### Building a graph in Python
 
 Hand-writing the JSON is fine for a graph of three nodes and painful for one of forty.
-`python/agent_animation_graph.py` builds the same document: `Graph` is that dict — `times` and
-`nodes` — with one method per node kind, and the module names the small vocabulary the nodes are
-written in. Every method returns the node's id, which is what the next node's `input` names; pass
-`id=` to name one yourself.
+`python/agent_animation_graph.py` does not put a class around the document: in Python a graph *is*
+the document — `{"times": {...}, "nodes": [...]}`, a plain `dict` — and nodes are added, patched,
+generated in a loop and cut down with Python's own list and dict operations. What the module holds
+is the vocabulary the fields are written in, and a few functions over the document itself.
 
 ```python
-import agent_animation
 import agent_animation_graph as ag
 
-client = agent_animation.connect()
-graph = ag.Graph(start=101, end=173, step=1)        # or a span, or no times at all
-char = graph.import_asset("examples/HumanFemale.walk.usdc")
-hold = graph.freeze(char, at=101)
-foot = graph.move(hold, "LFoot", to=[6.5, 0.4, 10.5], emit="foot.L")
-planted = graph.pin(foot, "LFoot", orientation="reference", emit="foot.L")
-hips = graph.move(planted, "Hips", by=ag.track((101, [0, 0, 0]), (173, [0, 0, -12])), emit="hips")
-leg = graph.ik_2bone(hips, "LLeg", "LKnee", "LFoot",
-                     target=ag.controller("foot.L"), pole=[-0.7, -0.7, 0.0])
-graph.save("squat.json")
-report = graph.run(client=client, out="baked.usdc")
+graph = ag.graph(start=101, end=173, step=1)        # {"times": {...}, "nodes": []}
+graph["nodes"] += [
+    {"id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc"},
+    {"id": "hold", "type": "freeze", "input": "char", "at": 101},
+    {"id": "foot", "type": "move", "input": "hold", "joint": "LFoot",
+     "to": [6.5, 0.4, 10.5], "emit": "foot.L"},
+    {"id": "planted", "type": "pin", "input": "foot", "joint": "LFoot",
+     "orientation": ag.reference(), "emit": "foot.L"},
+    {"id": "hips", "type": "move", "input": "planted", "joint": "Hips",
+     "by": ag.track((101, [0, 0, 0]), (173, [0, 0, -12])), "emit": "hips"},
+    {"id": "leg", "type": "ik_2bone", "input": "hips",
+     "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+     "target": ag.controller("foot.L"), "pole": ag.direction([-0.7, -0.7, 0.0])},
+]
+ag.check(graph)                 # ids, reads and cycles — the graph's own relations
+ag.save(graph, "squat.json")
+client.run_graph(graph=graph, out="baked.usdc")
 ```
 
-A field takes what its JSON form takes: a `[x, y, z]` anchor is a fixed point and a bare name is a
-joint, a bare number or vector is a track held at that value, and a list of `[time, value]` pairs
-is a track through them. `point`, `path`, `joint`, `frame`, `controller`, `reference`, `world`,
-`local`, `direction`, `toward` and `track` say the same things explicitly; `parameter` and `chain`
-build `ik_general` parameters, `position_target`/`orientation_target` its targets,
-`position_constraint`/`orientation_constraint`/`bone_constraint` its constraints, and
-`axes_limit`/`swing_twist_limit` its limits. A kind the class has no method for goes in with
-`graph.add({...})`, and `Graph.load(path)` reads a graph already written as JSON.
+A node's fields are the JSON ones above — an `import` names its `asset`, a `merge` and a `mix` name
+their `inputs`, every other node takes one `input` — and the daemon validates them, naming the
+node it refused. What the module adds instead is the vocabulary a field's *value* is written in, so
+that a value is built once and cannot be misspelled: `point`, `path`, `joint`, `frame`, `controller`,
+`reference`, `world`, `local`, `direction`, `toward` and `track` for anchors, axes, poles and
+values over time; `clip` for one cut of a `mix`; `parameter` and `chain` for `ik_general`
+parameters, `position_target`/`orientation_target` for its targets,
+`position_constraint`/`orientation_constraint`/`bone_constraint` for its constraints, and
+`axes_limit`/`swing_twist_limit` for its limits. Each returns the JSON value its field takes:
+`ag.point(1, 2, 3)` is `{"point": [1.0, 2.0, 3.0]}`, `ag.track((0, 0.0), (24, 1.0))` is
+`[[0.0, 0.0], [24.0, 1.0]]`.
 
-The `animation` skill carries the same builder as `animation.graph(start, end, step)`, for a
-script that already imports the skill.
+Over the document: `ag.check(graph)` refuses what the graph itself has to hold — an id used twice,
+a read naming no node, a cycle, a `mix` cut that is not one of the mix's inputs, an `import` with
+no asset, a `times` that is not a span. `ag.node(graph, id)` is that node's dict as the graph
+holds it, `ag.ancestors(graph, id)` every id it reads, and `ag.until(graph, id)` the graph cut
+down to them — the same part `run_graph(..., node=id)` composes. `ag.to_json`, `ag.save` and
+`ag.load` are the file form, so what a script builds and what it writes to `graph.json` are the
+same object. The `animation` skill carries `animation.graph(start, end, step)` for that empty
+document, and `animation.run_graph`/`layers`/`paths` take the dict where they take a path.
 
-The graph is a `dict`, so nothing converts it: `client.run_graph(graph=graph, out=...)` and
-`client.layers(graph=graph)` take it where they take a path, and so do the `animation` skill's
-`run_graph`, `layers` and `paths`. Nodes are checked as they are added — an id used twice, an
-`input` that names no earlier node, a pin with neither position nor orientation, a track whose
-keys do not rise — so a slip is an exception in the script that wrote it, not an error from the
-daemon three steps later.
+Because the graph is the document, nothing converts it and nothing hides it: a list index in a
+traceback is that node in the file, `graph["nodes"][-1]` is the node written last, and a graph
+loaded from disk can be patched and run without going through an API that has to know every node
+kind. A vocabulary that mirrors the node kinds instead (a method per kind) is a second schema to
+keep in step with `NodeConfig`; what this module repeats of the daemon is deliberately only what
+the relations are, and the daemon stays the one place a field is defined.
 
 ## The squat and pick example
 

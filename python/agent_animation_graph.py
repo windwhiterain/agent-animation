@@ -1,82 +1,72 @@
-"""Build an animation graph in Python instead of hand-writing its JSON.
+"""The animation graph's document, and the vocabulary its fields are written in.
 
-A graph is ``{"times": {...}, "nodes": [...]}``: what ``run_graph``, ``layers``
-and ``paths`` read. ``Graph`` *is* that object — a ``dict``, so it goes
-straight into the client — with one method per node kind, and this module
-keeps the small vocabulary the nodes are written in (anchors, axes, tracks,
-targets, constraints, limits) as functions that build the JSON objects for
-you::
+A graph is JSON — ``{"times": {...}, "nodes": [...]}`` — and that document is
+the one thing ``run_graph``, ``layers`` and ``paths`` read. In Python a graph
+*is* a plain ``dict``: nodes are written, patched, generated in a loop and cut
+down with Python's own lists and dicts, and there is no class around it. What
+this module holds is the small vocabulary the fields are written in —
+anchors, axes, poles, tracks, mix cuts, targets, constraints, limits — as
+functions that build those JSON values, and a few functions over the document
+itself::
 
     import agent_animation
     import agent_animation_graph as ag
 
-    client = agent_animation.connect()
-    graph = ag.Graph(start=101, end=173, step=1)
-    char = graph.import_asset("examples/HumanFemale.walk.usdc")
-    hold = graph.freeze(char, at=0)
-    foot = graph.move(hold, "LFoot", to=[6.5, 0.4, 10.5], emit="foot.L")
-    planted = graph.pin(foot, "LFoot", orientation="reference", emit="foot.L")
-    leg = graph.ik_2bone(planted, root="LLeg", middle="LKnee", end="LFoot",
-                         target=ag.controller("foot.L"), pole=[-0.7, -0.7, 0.0])
+    graph = ag.graph(start=101, end=173, step=1)     # {"times": ..., "nodes": []}
+    graph["nodes"] += [
+        {"id": "char", "type": "import", "asset": "examples/HumanFemale.walk.usdc"},
+        {"id": "hold", "type": "freeze", "input": "char", "at": 0},
+        {"id": "hips", "type": "move", "input": "hold", "joint": "Hips",
+         "to": [0.0, 8.0, 73.0]},
+        {"id": "leg", "type": "ik_2bone", "input": "hips",
+         "root": "LLeg", "middle": "LKnee", "end": "LFoot",
+         "target": ag.controller("foot.L"), "pole": ag.direction([-0.7, -0.7, 0.0])},
+    ]
+    ag.check(graph)                                  # ids, inputs, cycles
+    ag.save(graph, "squat.json")
     client.run_graph(graph=graph, out="baked.usdc")
-    graph.save("squat.json")
 
-Every node method returns the id of the node it added, which is what the next
-node's ``input`` names. Ids are generated from the node kind unless you pass
-``id=``; a node's input must already be in the graph, so nodes are written in
-the order they run. Joint and channel names are the ones the JSON form takes,
-so `docs/animation-graph.md` stays the reference for what a node means.
+A node's fields are the JSON ones `docs/animation-graph.md` writes: an
+``import`` names its ``asset``, a ``merge`` and a ``mix`` name their
+``inputs``, and every other node takes one ``input`` naming the node it reads.
+What a node means, and which fields it takes, is that document's; this module
+checks only what the graph itself has to hold — ``ag.check(graph)`` refuses a
+duplicate id, an input naming no node, a cycle and a mix cut that is not one of
+the mix's inputs — and answers questions about its shape: ``ag.node(graph,
+id)``, ``ag.ancestors(graph, id)``, and ``ag.until(graph, id)``, the part of
+the graph one node reads. ``run_graph(graph, out=..., node=id)`` composes that
+same part and bakes it, which is how one node's clip is looked at on its own.
 
-What each kind takes is its JSON field, spelled as a Python keyword:
-
-===============  ==========================================================
-``import_asset`` asset, skeleton
-``merge``        the input nodes
-``freeze``       input, at
-``move``         input, joint, to, by, emit
-``turn``         input, joint, axis, angle, emit
-``pivot``        input, joint, about, axis, angle, emit
-``pin``          input, joint, position, orientation, emit
-``aim``          input, joint, direction, emit
-``ik_2bone``     input, root, middle, end, target, pole, twist, emit
-``ik_general``   input, parameters, targets, constraints, limits and the
-                 solver's settings (iterations, tolerance, damping, barrier,
-                 regularization, warm_start, warm_weight, recenter), emit
-``blendshape``   input, channels, from_file
-``mix``          inputs, clips
-===============  ==========================================================
-
-A ``mix`` is the editor: cuts of clips of one rig placed on one clock and
-blended into one clip. ``clip(input, from_, to, at, stretch, duration,
-blend)`` builds one cut; the mix's clip is the stretch its cuts cover (its
-``span`` — a node after it reads only those times), and inside it the first
-input plays where no cut covers.
-
-An anchor is a place in the world: ``point``, ``path``, ``joint``, ``frame``
-or ``controller``; a bare ``[x, y, z]`` is a fixed point and a bare name is a
-joint. A track is a value over clip time: the bare value, or ``track(...)``
-keys. ``world``/``local`` name an axis, ``direction``/``toward`` a pole, and
-``reference``/``joint``/``controller``/world columns an orientation.
+An anchor is a place in the world: ``point``, ``path``, ``joint``, ``frame`` or
+``controller``. A track is a value over clip time: the bare value, or
+``track(...)`` keys. ``world``/``local`` name an axis, ``direction``/``toward``
+a pole, ``reference``/``joint``/``controller``/world columns an orientation,
+and ``clip(...)`` builds one cut of a ``mix``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 __all__ = [
-    "Graph",
+    "ancestors",
     "axes_limit",
     "bone_constraint",
     "chain",
+    "check",
     "clip",
     "controller",
     "direction",
     "frame",
+    "graph",
     "joint",
+    "load",
     "local",
+    "node",
     "orientation_constraint",
     "orientation_target",
     "parameter",
@@ -85,9 +75,12 @@ __all__ = [
     "position_constraint",
     "position_target",
     "reference",
+    "save",
     "swing_twist_limit",
+    "to_json",
     "toward",
     "track",
+    "until",
     "world",
 ]
 
@@ -271,25 +264,6 @@ def _blend(value: Any) -> Any:
     raise ValueError(f"a blend is [from, to] or an object, got {value!r}")
 
 
-def _mix_clip(entry: Any) -> dict:
-    if isinstance(entry, Mapping):
-        known = {"input", "from", "to", "at", "stretch", "duration", "blend"}
-        if not entry or "input" not in entry or not set(entry) <= known:
-            raise ValueError(
-                f"a clip is input, from, to, at, stretch, duration or blend, got {dict(entry)!r}"
-            )
-        return clip(
-            entry["input"],
-            from_=entry.get("from"),
-            to=entry.get("to"),
-            at=entry.get("at"),
-            stretch=entry.get("stretch"),
-            duration=entry.get("duration"),
-            blend=entry.get("blend"),
-        )
-    raise ValueError(f"a clip is an object, got {entry!r}")
-
-
 def _keys(size: int, pairs: Sequence[Any]) -> list:
     if not pairs:
         raise ValueError("a track needs at least one (time, value) key")
@@ -311,26 +285,6 @@ def _anchor(value: Any) -> Any:
     if _keyed(value):
         return {"path": _track(value, 3, "an anchor path")}
     raise ValueError(f"an anchor is a point, a path, a joint, a frame or a controller: {value!r}")
-
-
-def _axis(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        if len(value) != 1 or not (set(value) == {"world"} or set(value) == {"local"}):
-            raise ValueError(f"an axis is world or local, got {dict(value)!r}")
-        return dict(value)
-    return {"world": _vector(value, "an axis")}
-
-
-def _pole(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        if not value or not set(value) <= {"direction", "toward"}:
-            raise ValueError(f"a pole is direction or toward, got {dict(value)!r}")
-        if "toward" in value:
-            return {"toward": _anchor(value["toward"])}
-        return {"direction": _vector(value["direction"], "a pole direction")}
-    if isinstance(value, str):
-        return {"toward": {"joint": value}}
-    return {"direction": _vector(value, "a pole direction")}
 
 
 def _orientation(value: Any) -> Any:
@@ -462,335 +416,183 @@ def swing_twist_limit(
     return entry
 
 
-# --- the graph --------------------------------------------------------------
+# --- the graph ---------------------------------------------------------------
 
 
-class Graph(dict):
-    """A graph as data, with one method per node kind.
+def _reads(entry: Mapping[str, Any]) -> list[str]:
+    """The ids one node reads: `inputs` on a merge or a mix, `input` on a step."""
+    inputs = entry.get("inputs")
+    if isinstance(inputs, (list, tuple)):
+        return [str(name) for name in inputs]
+    name = entry.get("input")
+    return [] if name is None else [str(name)]
 
-    ``Graph(start, end, step)`` samples the graph's times at that grid; without
-    ``step`` it samples the animation's own key times inside ``start..end``;
-    without a span all of them. The graph is a ``dict`` of ``times`` and
-    ``nodes``, so it goes into ``run_graph``/``layers``/``paths`` as it is and
-    ``json.dumps`` it as its file.
+
+def graph(start: float | None = None, end: float | None = None,
+          step: float | None = None) -> dict:
+    """A new graph: ``{"times": {...}, "nodes": []}``.
+
+    ``start``/``end`` are the span the graph samples and ``step`` the gap
+    between two sampled times; a step needs a span, and a span needs both its
+    ends. Without them the graph samples the times the animation's own keys
+    carry.
     """
+    if (start is None) != (end is None):
+        raise ValueError("a span needs both a start and an end")
+    if step is not None and start is None:
+        raise ValueError("a step needs a span to step across")
+    times: dict[str, float] = {}
+    if start is not None:
+        times = {"start": _number(start, "a span start"), "end": _number(end, "a span end")}
+        if step is not None:
+            step = _number(step, "a step")
+            if step <= 0.0:
+                raise ValueError(f"a step is a positive number, got {step}")
+            times["step"] = step
+    return {"times": times, "nodes": []}
 
-    def __init__(self, start: float | None = None, end: float | None = None,
-                 step: float | None = None):
-        if (start is None) != (end is None):
-            raise ValueError("a span needs both a start and an end")
-        if step is not None and start is None:
+
+def to_json(graph: Mapping[str, Any], indent: int = 2) -> str:
+    """The graph's JSON text."""
+    return json.dumps(graph, ensure_ascii=False, indent=indent)
+
+
+def save(graph: Mapping[str, Any], path: str | Path) -> Path:
+    """Write the graph as JSON."""
+    target = Path(path)
+    target.write_text(to_json(graph) + "\n", encoding="utf-8")
+    return target
+
+
+def load(path: str | Path) -> dict:
+    """Read a graph written as JSON."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"a graph is a JSON object, got {type(data).__name__}")
+    return {**data, "nodes": [dict(entry) for entry in data.get("nodes") or []]}
+
+
+def node(graph: Mapping[str, Any], identifier: str) -> dict[str, Any]:
+    """The node `identifier` names: the dict the graph itself holds."""
+    for entry in graph.get("nodes") or []:
+        if entry.get("id") == identifier:
+            return entry
+    known = ", ".join(str(entry.get("id")) for entry in graph.get("nodes") or [])
+    raise ValueError(f"the graph has no node {identifier!r}; its nodes are {known}")
+
+
+def ancestors(graph: Mapping[str, Any], identifier: str) -> list[str]:
+    """Every node id `identifier` reads, its own included, in graph order."""
+    entries = list(graph.get("nodes") or [])
+    by_id = {entry.get("id"): entry for entry in entries}
+    needed: set[str] = set()
+    pending = [identifier]
+    while pending:
+        name = pending.pop()
+        if name in needed:
+            continue
+        entry = by_id.get(name)
+        if entry is None:
+            node(graph, name)  # raises, naming the ids the graph has
+            continue
+        needed.add(name)
+        pending.extend(_reads(entry))
+    return [str(entry.get("id")) for entry in entries if entry.get("id") in needed]
+
+
+def until(graph: Mapping[str, Any], identifier: str) -> dict[str, Any]:
+    """The part of the graph `identifier` reads: the node and its ancestors.
+
+    The graph's ``times`` are carried over as they are, so the answer is the
+    same graph cut down: ``run_graph(graph=ag.until(graph, "reach"), out=...)``
+    bakes that node's clip, as ``run_graph(graph, out=..., node="reach")``
+    does on the whole graph.
+    """
+    keep = set(ancestors(graph, identifier))
+    return {
+        "times": dict(graph.get("times") or {}),
+        "nodes": [
+            copy.deepcopy(entry)
+            for entry in graph.get("nodes") or []
+            if entry.get("id") in keep
+        ],
+    }
+
+
+def check(graph: Mapping[str, Any]) -> None:
+    """Refuse a graph whose nodes do not hold together.
+
+    Only what the graph itself has to hold, not what a node's fields mean: the
+    daemon reads those and names the node it refused. Every node has a unique
+    id; every id a node reads is a node of the graph; the reads form no cycle;
+    a ``mix`` cuts only its own ``inputs`` and an ``import`` names an asset;
+    ``times`` is a span, or a span with a step.
+    """
+    if not isinstance(graph, Mapping):
+        raise ValueError(f"a graph is an object, got {type(graph).__name__}")
+    times = graph.get("times") or {}
+    if not isinstance(times, Mapping):
+        raise ValueError(f"a graph's times are an object, got {type(times).__name__}")
+    start, end, step = times.get("start"), times.get("end"), times.get("step")
+    if (start is None) != (end is None):
+        raise ValueError("a span needs both a start and an end")
+    if step is not None:
+        if start is None:
             raise ValueError("a step needs a span to step across")
-        times: dict[str, float] = {}
-        if start is not None:
-            times = {"start": _number(start, "a span start"), "end": _number(end, "a span end")}
-            if step is not None:
-                step = _number(step, "a step")
-                if step <= 0.0:
-                    raise ValueError(f"a step is a positive number, got {step}")
-                times["step"] = step
-        self._nodes: list[dict[str, Any]] = []
-        self._ids: set[str] = set()
-        super().__init__(times=times, nodes=self._nodes)
-
-    # --- bookkeeping --------------------------------------------------------
-
-    def __repr__(self) -> str:
-        return f"Graph(times={self['times']!r}, nodes={len(self._nodes)})"
-
-    def to_json(self, indent: int = 2) -> str:
-        """The graph's JSON text."""
-        return json.dumps(self, ensure_ascii=False, indent=indent)
-
-    def save(self, path: str | Path) -> Path:
-        """Write the graph as JSON."""
-        target = Path(path)
-        target.write_text(self.to_json() + "\n", encoding="utf-8")
-        return target
-
-    @classmethod
-    def load(cls, path: str | Path) -> "Graph":
-        """Read a graph written as JSON."""
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Graph":
-        """Read a graph from its data: ``{"times": ..., "nodes": [...]}``."""
-        times = dict(data.get("times") or {})
-        graph = cls(start=times.get("start"), end=times.get("end"), step=times.get("step"))
-        for node in data.get("nodes") or []:
-            graph.add(dict(node))
-        return graph
-
-    def add(self, node: Mapping[str, Any]) -> str:
-        """Append one node written as its JSON object and return its id.
-
-        The escape hatch for a node kind this class has no method for, and how
-        `from_dict` puts a printed graph back together.
-        """
-        if not isinstance(node, Mapping):
-            raise TypeError(f"a node is an object, got {type(node).__name__}")
-        kind = node.get("type")
-        if not isinstance(kind, str) or not kind:
-            raise ValueError(f"a node needs a type: {dict(node)!r}")
-        identifier = node.get("id")
-        if identifier is None:
-            identifier = self._fresh_id(kind)
-        elif not isinstance(identifier, str) or not identifier:
-            raise ValueError(f"a node id is a non-empty string, got {identifier!r}")
-        elif identifier in self._ids:
+        if _number(step, "a step") <= 0.0:
+            raise ValueError(f"a step is a positive number, got {step}")
+    entries = graph.get("nodes")
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError(f"a graph's nodes are a list, got {type(entries).__name__}")
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"node {index} is an object, got {type(entry).__name__}")
+        identifier = entry.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            raise ValueError(f"node {index} needs a non-empty id, got {identifier!r}")
+        if identifier in by_id:
             raise ValueError(f"duplicate node id {identifier!r}")
-        clean: dict[str, Any] = {"id": identifier, "type": kind}
-        for key, value in node.items():
-            if key in {"id", "type"} or value is None:
-                continue
-            clean[key] = value
-        self._check_inputs(clean)
-        self._ids.add(identifier)
-        self._nodes.append(clean)
-        return identifier
-
-    def _fresh_id(self, kind: str) -> str:
-        candidate = kind
-        index = 2
-        while candidate in self._ids:
-            candidate = f"{kind}{index}"
-            index += 1
-        return candidate
-
-    def _check_inputs(self, node: Mapping[str, Any]) -> None:
-        identifier = node["id"]
-        if node["type"] == "import":
-            if not node.get("asset"):
+        kind = entry.get("type")
+        if not isinstance(kind, str) or not kind:
+            raise ValueError(f"node {identifier} needs a type")
+        by_id[identifier] = entry
+    for identifier, entry in by_id.items():
+        kind = str(entry["type"])
+        reads = _reads(entry)
+        if kind == "import":
+            if reads:
+                raise ValueError(f"import {identifier} reads no input node")
+            if not entry.get("asset"):
                 raise ValueError(f"import {identifier} needs an asset")
-            return
-        if node["type"] == "merge":
-            inputs = node.get("inputs")
-            if not isinstance(inputs, (list, tuple)) or len(inputs) < 2:
-                raise ValueError(f"merge {identifier} needs at least two input nodes")
-            for name in inputs:
-                self._known(name, identifier)
-            return
-        if node["type"] == "mix":
-            inputs = node.get("inputs")
-            if not isinstance(inputs, (list, tuple)) or not inputs:
-                raise ValueError(f"mix {identifier} needs at least one input clip")
-            for name in inputs:
-                self._known(name, identifier)
-            clips = node.get("clips")
+        elif not reads:
+            raise ValueError(f"node {identifier} ({kind}) reads no input node")
+        for name in reads:
+            if name not in by_id:
+                raise ValueError(
+                    f"node {identifier} reads {name!r}, which is not in the graph"
+                )
+        if "clips" in entry:
+            clips = entry.get("clips")
             if not isinstance(clips, (list, tuple)) or not clips:
                 raise ValueError(f"mix {identifier} needs at least one clip")
-            for entry in clips:
-                if not isinstance(entry, Mapping) or entry.get("input") not in inputs:
+            for cut in clips:
+                if not isinstance(cut, Mapping) or str(cut.get("input")) not in reads:
                     raise ValueError(
-                        f"mix {identifier} cuts {entry!r}, which is not one of its inputs"
+                        f"mix {identifier} cuts {cut!r}, which is not one of its inputs"
                     )
-            return
-        name = node.get("input")
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"node {identifier} ({node['type']}) needs an input node")
-        self._known(name, identifier)
-
-    def _known(self, name: str, identifier: str) -> None:
-        if name not in self._ids:
-            raise ValueError(f"node {identifier} reads {name!r}, which is not in the graph")
-
-    # --- nodes --------------------------------------------------------------
-
-    def import_asset(self, asset: str, skeleton: str | None = None,
-                     id: str | None = None) -> str:
-        """Bring an asset's scene in: the only node that names an asset path."""
-        return self.add({"id": id, "type": "import", "asset": str(asset), "skeleton": skeleton})
-
-    def merge(self, *inputs: str, id: str | None = None) -> str:
-        """Merge two or more scene flows into one rig, in that order."""
-        return self.add({"id": id, "type": "merge", "inputs": [str(name) for name in inputs]})
-
-    def mix(self, *inputs: str, clips: Iterable[Any], id: str | None = None) -> str:
-        """Cut clips and place the cuts on one clock, blended into one clip.
-
-        The inputs are clips of one rig — the first is what plays wherever no
-        cut covers the time. Each entry of ``clips`` is a cut, as ``ag.clip``
-        builds it or as its JSON object: ``input``, and optionally ``from``,
-        ``to`` (the stretch of that clip it takes, the whole clip by default),
-        ``at`` (where it sits on the output clock, the previous cut's end by
-        default), ``stretch``/``duration``, and ``blend`` (the output-time
-        window it eases in across). Cuts are laid over one another in order,
-        so a transition out of a cut is the next cut's ``blend``. The clip the
-        mix makes is the stretch its cuts cover (from the earliest cut's start
-        to the latest one's end); a node after it reads only those times, so a
-        stretch can be cut out, worked on, and cut back in by a second mix.
-        """
-        if not inputs:
-            raise ValueError("a mix needs at least one input clip")
-        return self.add({
-            "id": id, "type": "mix", "inputs": [str(name) for name in inputs],
-            "clips": [_mix_clip(entry) for entry in clips],
-        })
-
-    def freeze(self, input: str, at: float = 0.0, id: str | None = None) -> str:
-        """Hold the input flow still at the pose it has at time ``at``."""
-        return self.add({"id": id, "type": "freeze", "input": str(input), "at": _number(at, "a freeze time")})
-
-    def move(self, input: str, joint: str, to: Any = None, by: Any = None,
-             emit: str | None = None, id: str | None = None) -> str:
-        """Move a joint to a world position, plus an offset over time."""
-        if to is None and by is None:
-            raise ValueError("move needs a position (to) or an offset over time (by)")
-        return self.add({
-            "id": id, "type": "move", "input": str(input), "joint": str(joint),
-            "to": None if to is None else _vector(to, "a move position"),
-            "by": None if by is None else _track(by, 3, "a move offset"),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def turn(self, input: str, joint: str, axis: Any, angle: Any,
-             emit: str | None = None, id: str | None = None) -> str:
-        """Turn a joint about an axis by an angle over time."""
-        return self.add({
-            "id": id, "type": "turn", "input": str(input), "joint": str(joint),
-            "axis": _axis(axis),
-            "angle": _track(angle, 1, "a turn angle"),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def pivot(self, input: str, joint: str, about: Any, axis: Any, angle: Any,
-              emit: str | None = None, id: str | None = None) -> str:
-        """Turn a joint's whole world transform about a point by an angle."""
-        return self.add({
-            "id": id, "type": "pivot", "input": str(input), "joint": str(joint),
-            "about": _anchor(about),
-            "axis": _vector(axis, "a pivot axis"),
-            "angle": _track(angle, 1, "a pivot angle"),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def pin(self, input: str, joint: str, position: Any = None, orientation: Any = None,
-            emit: str | None = None, id: str | None = None) -> str:
-        """Hold a joint's world position, its world orientation, or both."""
-        if position is None and orientation is None:
-            raise ValueError("pin needs a position, an orientation, or both")
-        return self.add({
-            "id": id, "type": "pin", "input": str(input), "joint": str(joint),
-            "position": None if position is None else _anchor(position),
-            "orientation": None if orientation is None else _orientation(orientation),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def aim(self, input: str, joint: str, direction: Any,
-            emit: str | None = None, id: str | None = None) -> str:
-        """Swing a joint's stick toward a direction over time."""
-        return self.add({
-            "id": id, "type": "aim", "input": str(input), "joint": str(joint),
-            "direction": _track(direction, 3, "an aim direction"),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def ik_2bone(self, input: str, root: str, middle: str, end: str, target: Any, pole: Any,
-                 emit: str | None = None, id: str | None = None,
-                 *, twist: Any = None) -> str:
-        """Solve a two-bone limb toward a target, with its middle joint pushed by the pole.
-
-        The solve turns `root` and `middle` only: the end joint rests at the
-        orientation the animation has on it, so a hand's facing is a ``pin``
-        (or ``aim``) after this node. ``twist`` rolls the middle joint about
-        the bone from the middle joint to the end, an angle in radians. A node
-        carries no fade: a limb that comes and goes in time is a branch cut in
-        by a ``mix``.
-        """
-        return self.add({
-            "id": id, "type": "ik_2bone", "input": str(input),
-            "root": str(root), "middle": str(middle), "end": str(end),
-            "target": _anchor(target),
-            "pole": _pole(pole),
-            "twist": None if twist is None else _track(twist, 1, "an ik twist"),
-            "emit": None if emit is None else str(emit),
-        })
-
-    def ik_general(self, input: str, parameters: Iterable[Any], targets: Iterable[Any],
-                   constraints: Iterable[Any] | None = None,
-                   limits: Iterable[Any] | None = None, *,
-                   iterations: int | None = None, tolerance: float | None = None,
-                   damping: float | None = None, barrier: float | None = None,
-                   regularization: float | None = None, warm_start: bool | None = None,
-                   warm_weight: float | None = None, recenter: bool | None = None,
-                   emit: str | None = None, id: str | None = None) -> str:
-        """Optimize the configured parameters against weighted world targets."""
-        return self.add({
-            "id": id, "type": "ik_general", "input": str(input),
-            "parameters": [_parameter(entry) for entry in parameters],
-            "targets": [_target(entry) for entry in targets],
-            "constraints": None if constraints is None else [_constraint(entry) for entry in constraints],
-            "limits": None if limits is None else [_limit(entry) for entry in limits],
-            "iterations": None if iterations is None else int(iterations),
-            "tolerance": None if tolerance is None else _number(tolerance, "a tolerance"),
-            "damping": None if damping is None else _number(damping, "a damping"),
-            "barrier": None if barrier is None else _number(barrier, "a barrier"),
-            "regularization": None if regularization is None else _number(regularization, "a regularization"),
-            "warm_start": warm_start,
-            "warm_weight": None if warm_weight is None else _number(warm_weight, "a warm weight"),
-            "recenter": recenter,
-            "emit": None if emit is None else str(emit),
-        })
-
-    def blendshape(self, input: str, channels: Mapping[str, Any] | None = None,
-                   from_file: str | None = None, id: str | None = None) -> str:
-        """Key blend shape channel weights, by channel path or by face alias."""
-        keyed = None
-        if channels is not None:
-            keyed = {
-                str(name): _track(value, 1, f"a blendshape channel {name}")
-                for name, value in dict(channels).items()
-            }
-        return self.add({
-            "id": id, "type": "blendshape", "input": str(input),
-            "channels": keyed or None,
-            "from": None if from_file is None else str(from_file),
-        })
-
-    # --- using the graph ----------------------------------------------------
-
-    def _call(self, name: str, client: Any = None, **arguments: Any) -> Any:
-        import agent_animation
-
-        client = client or agent_animation.connect()
-        for key in ("out", "out_png"):
-            if isinstance(arguments.get(key), Path):
-                arguments[key] = str(arguments[key])
-        return client.call(name, graph=self, **arguments).raise_for_status().data
-
-    def run(self, client: Any = None, **arguments: Any) -> Any:
-        """Compose the graph; with ``out``, bake it into a copy of its asset."""
-        return self._call("run_graph", client, **arguments)
-
-    def layers(self, client: Any = None, **arguments: Any) -> Any:
-        """What each layer of the graph did, and what its solve missed."""
-        return self._call("layers", client, **arguments)
-
-    def paths(self, client: Any = None, **arguments: Any) -> Any:
-        """Where a joint, or a controller a node emitted, is at every sampled time."""
-        return self._call("paths", client, **arguments)
-
-
-def _parameter(entry: Any) -> Any:
-    if isinstance(entry, (str, Mapping)):
-        return entry
-    raise TypeError(f"a parameter is a joint name, parameter() or chain(), got {entry!r}")
-
-
-def _target(entry: Any) -> Any:
-    if isinstance(entry, Mapping):
-        return dict(entry)
-    raise TypeError(f"a target is position_target() or orientation_target(), got {entry!r}")
-
-
-def _constraint(entry: Any) -> Any:
-    if isinstance(entry, Mapping):
-        return dict(entry)
-    raise TypeError(f"a constraint is position_constraint(), orientation_constraint() or bone_constraint(), got {entry!r}")
-
-
-def _limit(entry: Any) -> Any:
-    if isinstance(entry, Mapping):
-        return dict(entry)
-    raise TypeError(f"a limit is axes_limit() or swing_twist_limit(), got {entry!r}")
+    # No cycle: peel off every node whose inputs are peeled already.
+    remaining = dict(by_id)
+    while remaining:
+        ready = [
+            name
+            for name, entry in remaining.items()
+            if all(read not in remaining for read in _reads(entry))
+        ]
+        if not ready:
+            raise ValueError(
+                "the graph's node inputs form a cycle through "
+                + ", ".join(remaining)
+            )
+        for name in ready:
+            del remaining[name]

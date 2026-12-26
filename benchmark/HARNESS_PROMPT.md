@@ -58,14 +58,25 @@ starts the daemon automatically when needed:
 import agent_animation
 
 client = agent_animation.connect()
-client.run_graph(graph="benchmark/.../graph.json", out=".../animation.usdc")
-client.render_clip(asset=".../animation.usdc", out=".../animation.mp4")
+client.run_graph(graph="benchmark/.../graph.json")
+client.render_clip(graph="benchmark/.../graph.json", out=".../animation.mp4")
 ```
 
-A graph is JSON, and `python/agent_animation_graph.py` builds that same document in Python if you
-would rather not write it by hand: `Graph` has one method per node kind and returns each node's id,
-and it goes straight into `run_graph` (`client.run_graph(graph=graph, out=...)`, or
-`graph.run(out=...)`).
+The video is rendered from the graph itself: `import` nodes read the character assets' USD, and
+the animation the graph composes is what the renderer takes frame by frame — nothing is baked to a
+USD file. `render_still(graph=..., time=t)` / `render_clip(graph=..., start=..., end=...)` render a
+graph, with `node=<id>` to render one node's clip; `render_still(asset=...)` /
+`render_clip(asset=...)` still render an asset's own clip. A still at one time solves only what
+that time needs.
+
+A graph is JSON, and in Python it is that same plain dict — `{"times": ..., "nodes": [...]}` —
+so a graph can be written as a literal, generated in a loop, or loaded, patched and run with
+ordinary dict and list operations: `client.run_graph(graph=graph)`.
+`python/agent_animation_graph.py` holds the vocabulary a node's fields are written in (`point`,
+`track`, `clip`, `controller`, `position_target`, `axes_limit` …) plus `check`, `node`,
+`ancestors`, `until`, `save` and `load` over the document. `layers`, `paths`, `run_graph` and the
+render commands take `node=<id>`: the graph is read only as far as that node, which is how one
+node of the graph is looked at on its own.
 
 From a shell, `python3 python/agent_animation_cli.py '{"name":"describe","args":{"asset":"..."}}'`
 sends one JSON command to the same daemon. The topic's render command is:
@@ -100,10 +111,12 @@ is. Keep the final video at `{video_path}`; do not put the video inside
   (`describe`, `measure`, `jumps`, `layers`, `paths`, `run_graph`, `units`,
   `camera_add`, `camera_info`, `render_still`, `render_clip`) are the library's
   authoring surface.
-- The build command must write a non-empty USD to `{work}/animation.usdc`.
-  Available placeholders are `{workspace}`, `{root}`, `{source}`, `{work}`,
-  `{video}`, `{asset}`, `{model}`, `{topic}`, `{python}`, `{animation_cli}`,
-  and `{run}`.
+- The answer is the graph: `graph.json` in `{source}` is what the harness renders
+  (`render_clip(graph=..., out=...)`), so the build command must succeed and leave
+  it there — nothing is baked to a USD file. Build placeholders are
+  `{workspace}`, `{root}`, `{source}`, `{work}`, `{video}`, `{asset}`, `{model}`,
+  `{topic}`, `{python}`, `{animation_cli}`, and `{run}`; the render command's
+  graph is `{graph}`.
 - The daemon binary is prebuilt and mounted read-only; do not rebuild the
   library with cargo (the Rust source is not part of your answer).
 - Do not run Docker. You may and should run the Python client and renderer
@@ -121,10 +134,10 @@ it through `AGENT_ANIMATION_DAEMON`; outside the container it also looks in
 defaults to `<tempdir>/agent-animation-daemon.json` (override with
 `AGENT_ANIMATION_RENDEZVOUS`).
 
-You may build a temporary USD inside your source directory for inspection, but
-remove temporary outputs before finishing. The final source must contain only
-the authoring files and `build.json` needed to reproduce the answer, while the
-final video lives at `{video_path}`.
+You may put a prepared copy of an asset (a unit-converted one, say) in your
+source directory, but remove temporary outputs before finishing. The final
+source must contain only the authoring files and `build.json` needed to
+reproduce the answer, while the final video lives at `{video_path}`.
 
 ## Media
 

@@ -1,7 +1,7 @@
 //! `paths`: where a joint, a handle, or a bone as a layer left it is at every
 //! time.
 
-use agent_animation_graph::{Animation, Controllers, Rig, Times, world_position};
+use agent_animation_graph::{Animation, Controllers, Rig, Times, Window, world_position};
 use glam::{Mat3, Vec3};
 use serde_json::Value;
 
@@ -30,7 +30,12 @@ pub fn paths(args: &Args) -> Result<Value, String> {
         .get("graph")
         .ok_or("paths wants graph (the graph imports its asset)")?;
     let graph = load_graph(graph_value)?;
-    let stack = graph.compose().map_err(|error| error.to_string())?;
+    let node = args.string("node");
+    let stack = match node.as_deref() {
+        Some(node) => graph.compose_until(&Window::all(), node),
+        None => graph.compose(),
+    }
+    .map_err(|error| error.to_string())?;
 
     let layers = stack.layers();
     let index: usize = args.usize("layer")?.unwrap_or(layers.len());

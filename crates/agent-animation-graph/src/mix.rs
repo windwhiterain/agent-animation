@@ -25,9 +25,12 @@ use crate::node::GraphError;
 use crate::rig::Rig;
 use crate::solve::{quat, usd};
 
-/// One cut, resolved against the clip it takes.
-struct Cut<'a> {
-    flow: &'a Flow,
+/// Where one cut sits on the output clock, resolved against the clip it takes:
+/// everything about a cut that is not its samples.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CutTime {
+    /// The input this cut takes from, one of the mix's `inputs`.
+    pub input: String,
     from: f64,
     to: f64,
     at: f64,
@@ -38,7 +41,7 @@ struct Cut<'a> {
     blend: Option<(f64, f64, Ease)>,
 }
 
-impl Cut<'_> {
+impl CutTime {
     /// The output time the cut ends at.
     fn end(&self) -> f64 {
         self.at + (self.to - self.from) * self.stretch
@@ -46,7 +49,7 @@ impl Cut<'_> {
 
     /// How much of this cut shows at an output time: nothing outside its span,
     /// and eased up from 0 to 1 across its blend window inside it.
-    fn weight(&self, time: f64) -> f64 {
+    pub(crate) fn weight(&self, time: f64) -> f64 {
         if time < self.at - TIME_EPSILON || time > self.end() + TIME_EPSILON {
             return 0.0;
         }
@@ -63,13 +66,124 @@ impl Cut<'_> {
     }
 
     /// The time in the clip this cut came from that an output time reads.
-    fn source_time(&self, time: f64) -> f64 {
+    pub(crate) fn source_time(&self, time: f64) -> f64 {
         self.from + (time - self.at) / self.stretch
     }
 }
 
-/// Mix the cuts of `sources` (parallel to `cuts`) over `base` (the first
-/// input), sampling the output at `times`.
+/// One cut, resolved against the clip it takes.
+struct Cut<'a> {
+    flow: &'a Flow,
+    time: CutTime,
+}
+
+/// Where every cut sits on the clock, against the clip ranges `range_of` names
+/// (a cut that names no `from`/`to` takes the whole stretch of its clip) and
+/// the first time the clock samples at.
+pub(crate) fn cut_times(
+    ids: &[String],
+    clips: &[MixClipConfig],
+    range_of: &mut dyn FnMut(&str) -> Result<(f64, f64), GraphError>,
+    clock_first: f64,
+) -> Result<Vec<CutTime>, GraphError> {
+    let mut times: Vec<CutTime> = Vec::with_capacity(clips.len());
+    for clip in clips {
+        if !ids.iter().any(|id| *id == clip.input) {
+            return Err(GraphError::Config(format!(
+                "a mix cut names input {} which is not one of the mix's inputs",
+                clip.input
+            )));
+        }
+        let range = range_of(&clip.input)?;
+        let from = clip.from.unwrap_or(range.0);
+        let to = clip.to.unwrap_or(range.1);
+        if !(from.is_finite() && to.is_finite()) || to <= from + TIME_EPSILON {
+            return Err(GraphError::Config(format!(
+                "a cut of {} must run forward: from {from} to {to}",
+                clip.input
+            )));
+        }
+        let stretch = match (clip.stretch, clip.duration) {
+            (Some(_), Some(_)) => {
+                return Err(GraphError::Config(format!(
+                    "a cut of {} takes stretch or duration, not both",
+                    clip.input
+                )));
+            }
+            (None, None) => 1.0,
+            (Some(stretch), None) => stretch,
+            (None, Some(duration)) => duration / (to - from),
+        };
+        if !(stretch.is_finite() && stretch > 0.0) {
+            return Err(GraphError::Config(format!(
+                "a cut of {} needs a positive stretch, got {stretch}",
+                clip.input
+            )));
+        }
+        let at = clip.at.unwrap_or_else(|| {
+            times
+                .last()
+                .map(|cut: &CutTime| cut.end())
+                .unwrap_or(clock_first)
+        });
+        if !at.is_finite() {
+            return Err(GraphError::Config(format!(
+                "a cut of {} sits at a non-finite time",
+                clip.input
+            )));
+        }
+        let blend = match &clip.blend {
+            None => None,
+            Some(BlendConfig::Window([w0, w1])) => Some((*w0, *w1, Ease::Smooth)),
+            Some(BlendConfig::Shape { from, to, ease }) => Some((*from, *to, *ease)),
+        };
+        if let Some((w0, w1, _)) = blend {
+            if !(w0.is_finite() && w1.is_finite()) || w1 <= w0 + TIME_EPSILON {
+                return Err(GraphError::Config(format!(
+                    "a blend window of {} must rise: from {w0} to {w1}",
+                    clip.input
+                )));
+            }
+        }
+        times.push(CutTime {
+            input: clip.input.clone(),
+            from,
+            to,
+            at,
+            stretch,
+            blend,
+        });
+    }
+    Ok(times)
+}
+
+/// The stretch the cuts cover: from the earliest one's start to the latest
+/// one's end.
+pub(crate) fn hull(times: &[CutTime]) -> Option<(f64, f64)> {
+    times.iter().fold(None, |span, cut| {
+        let (start, end) = (cut.at, cut.end());
+        Some(match span {
+            Some((first, last)) => (first.min(start), last.max(end)),
+            None => (start, end),
+        })
+    })
+}
+
+/// The stretch a mix covers, from the clip ranges alone: the span it hands on,
+/// worked out without composing it.
+pub(crate) fn mix_span(
+    ids: &[String],
+    clips: &[MixClipConfig],
+    range_of: &mut dyn FnMut(&str) -> Result<(f64, f64), GraphError>,
+    clock_first: f64,
+) -> Result<Option<(f64, f64)>, GraphError> {
+    Ok(hull(&cut_times(ids, clips, range_of, clock_first)?))
+}
+
+/// Mix the cuts of `sources` (parallel to `ids`) over `base` (the first
+/// input), sampling the output at `wanted` — the times asked for, a subset of
+/// the clock `clock` the cuts are laid on when a few times are answered on
+/// their own (`Graph::compose_at`).
 ///
 /// The output is a clip of its own: every joint and every channel keyed at
 /// every sampled time of the stretch its cuts cover — from the earliest cut's
@@ -82,20 +196,40 @@ pub(crate) fn mix(
     ids: &[String],
     clips: &[MixClipConfig],
     sources: &[&Flow],
-    times: &[f64],
+    clock: &[f64],
+    wanted: &[f64],
 ) -> Result<Flow, GraphError> {
     let rig = &base.rig;
     for flow in sources {
         same_rig(rig, &flow.rig).map_err(GraphError::Config)?;
     }
-    let cuts = resolve(ids, clips, sources, times)?;
-    let Some(span) = hull(&cuts) else {
+    let clock_first = clock.first().copied().unwrap_or(0.0);
+    let mut range_of = |name: &str| -> Result<(f64, f64), GraphError> {
+        let index = ids.iter().position(|id| id == name).ok_or_else(|| {
+            GraphError::Config(format!(
+                "a mix cut names input {name} which is not one of the mix's inputs"
+            ))
+        })?;
+        clip_range(name, &sources[index].animation)
+    };
+    let times = cut_times(ids, clips, &mut range_of, clock_first)?;
+    let Some(span) = hull(&times) else {
         return Ok(Flow {
             span: None,
             ..base.clone()
         });
     };
-    let sampled: Vec<f64> = times
+    let cuts: Vec<Cut<'_>> = times
+        .into_iter()
+        .map(|time| {
+            let index = ids.iter().position(|id| *id == time.input).unwrap_or(0);
+            Cut {
+                flow: sources[index],
+                time,
+            }
+        })
+        .collect();
+    let sampled: Vec<f64> = wanted
         .iter()
         .copied()
         .filter(|time| *time >= span.0 - TIME_EPSILON && *time <= span.1 + TIME_EPSILON)
@@ -117,11 +251,11 @@ pub(crate) fn mix(
             .map(|channel| base.animation.channel(channel, time))
             .collect::<Vec<_>>();
         for cut in &cuts {
-            let shown = cut.weight(time);
+            let shown = cut.time.weight(time);
             if shown <= 0.0 {
                 continue;
             }
-            let at = cut.source_time(time);
+            let at = cut.time.source_time(time);
             for (joint, pose) in poses.iter_mut().enumerate() {
                 *pose = blend(*pose, cut.flow.animation.local(rig, joint, at), shown);
             }
@@ -153,101 +287,6 @@ pub(crate) fn mix(
         parts: base.parts.clone(),
         span: Some(span),
     })
-}
-
-/// The stretch the cuts cover: from the earliest one's start to the latest
-/// one's end.
-fn hull(cuts: &[Cut<'_>]) -> Option<(f64, f64)> {
-    cuts.iter()
-        .fold(None, |span: Option<(f64, f64)>, cut| {
-            let (start, end) = (cut.at, cut.end());
-            Some(match span {
-                Some((first, last)) => (first.min(start), last.max(end)),
-                None => (start, end),
-            })
-        })
-}
-
-/// The cuts, resolved against the clips they take and the clock they sit on.
-fn resolve<'a>(
-    ids: &[String],
-    clips: &[MixClipConfig],
-    sources: &[&'a Flow],
-    times: &[f64],
-) -> Result<Vec<Cut<'a>>, GraphError> {
-    let from_clock = times.first().copied().unwrap_or(0.0);
-    let mut cuts: Vec<Cut<'a>> = Vec::with_capacity(clips.len());
-    for clip in clips {
-        let index = ids
-            .iter()
-            .position(|id| *id == clip.input)
-            .ok_or_else(|| {
-                GraphError::Config(format!(
-                    "a mix cut names input {} which is not one of the mix's inputs",
-                    clip.input
-                ))
-            })?;
-        let flow = sources[index];
-        let range = clip_range(&clip.input, &flow.animation)?;
-        let from = clip.from.unwrap_or(range.0);
-        let to = clip.to.unwrap_or(range.1);
-        if !(from.is_finite() && to.is_finite()) || to <= from + TIME_EPSILON {
-            return Err(GraphError::Config(format!(
-                "a cut of {} must run forward: from {from} to {to}",
-                clip.input
-            )));
-        }
-        let stretch = match (clip.stretch, clip.duration) {
-            (Some(_), Some(_)) => {
-                return Err(GraphError::Config(format!(
-                    "a cut of {} takes stretch or duration, not both",
-                    clip.input
-                )));
-            }
-            (None, None) => 1.0,
-            (Some(stretch), None) => stretch,
-            (None, Some(duration)) => duration / (to - from),
-        };
-        if !(stretch.is_finite() && stretch > 0.0) {
-            return Err(GraphError::Config(format!(
-                "a cut of {} needs a positive stretch, got {stretch}",
-                clip.input
-            )));
-        }
-        let at = clip.at.unwrap_or_else(|| {
-            cuts.last()
-                .map(|cut: &Cut<'_>| cut.end())
-                .unwrap_or(from_clock)
-        });
-        if !at.is_finite() {
-            return Err(GraphError::Config(format!(
-                "a cut of {} sits at a non-finite time",
-                clip.input
-            )));
-        }
-        let blend = match &clip.blend {
-            None => None,
-            Some(BlendConfig::Window([w0, w1])) => Some((*w0, *w1, Ease::Smooth)),
-            Some(BlendConfig::Shape { from, to, ease }) => Some((*from, *to, *ease)),
-        };
-        if let Some((w0, w1, _)) = blend {
-            if !(w0.is_finite() && w1.is_finite()) || w1 <= w0 + TIME_EPSILON {
-                return Err(GraphError::Config(format!(
-                    "a blend window of {} must rise: from {w0} to {w1}",
-                    clip.input
-                )));
-            }
-        }
-        cuts.push(Cut {
-            flow,
-            from,
-            to,
-            at,
-            stretch,
-            blend,
-        });
-    }
-    Ok(cuts)
 }
 
 /// The stretch of an input's clip a cut takes when it names no `from`/`to`:
