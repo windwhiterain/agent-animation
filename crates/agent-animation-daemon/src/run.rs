@@ -116,11 +116,20 @@ fn bake_out(
 ) -> Result<agent_animation_graph::BakeReport, Box<dyn std::error::Error>> {
     let flow = stack.flow();
     let parts = flow.parts();
-    if parts.is_empty() {
+    // A `bone` node's part stands for a bone the graph authored itself: it
+    // has no asset file, so it has nowhere to be baked and is left out of the
+    // copy.
+    let real = |part: &agent_animation_graph::Part| !part.asset.is_empty();
+    if !parts.iter().any(real) {
         return Err("run_graph --out wants an import node in the graph to bake into".into());
     }
     let base = skeleton_filter
-        .and_then(|path| parts.iter().position(|part| part.skeleton == path))
+        .and_then(|path| {
+            parts
+                .iter()
+                .position(|part| part.skeleton == path && real(part))
+        })
+        .or_else(|| parts.iter().position(real))
         .unwrap_or(0);
 
     agent_usd::copy_asset(&parts[base].asset, output)?;
@@ -137,7 +146,7 @@ fn bake_out(
     )];
     let mut prefixes: Vec<Option<String>> = vec![None; parts.len()];
     for (index, part) in parts.iter().enumerate() {
-        if index == base {
+        if index == base || !real(part) {
             continue;
         }
         let key = asset_key(&part.asset);
@@ -156,7 +165,8 @@ fn bake_out(
     let stage = Stage::open(output)?;
     let mut scene = CharacterScene::import(&stage)?;
     let mut total = agent_animation_graph::BakeReport::default();
-    let order = std::iter::once(base).chain((0..parts.len()).filter(|index| *index != base));
+    let order = std::iter::once(base)
+        .chain((0..parts.len()).filter(|index| *index != base && real(&parts[*index])));
     for index in order {
         let part = &parts[index];
         let output_path = match &prefixes[index] {

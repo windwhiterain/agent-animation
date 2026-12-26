@@ -62,6 +62,7 @@ def _cache_dir() -> Path:
 if str(_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(_ROOT / "python"))
 import agent_animation as _ipc  # noqa: E402
+import agent_animation_frame as _frame_values  # noqa: E402
 import agent_animation_graph as _graph_document  # noqa: E402
 
 __all__ = [
@@ -74,6 +75,7 @@ __all__ = [
     "graph",
     "layers",
     "paths",
+    "frame",
     "run_graph",
     "render_still",
     "clip_video",
@@ -748,6 +750,56 @@ def paths(
     if output_png:
         return {"out": _display(output_png), "output": result}
     return result
+
+
+def frame(
+    graph: Any = None,
+    asset: str | None = None,
+    time: float | None = None,
+    node: str | None = None,
+    joint: str | Sequence[str] | None = None,
+    channel: str | Sequence[str] | None = None,
+    skeleton: str | None = None,
+    skinning: bool = False,
+    cache: bool | None = None,
+) -> dict[str, Any]:
+    """Evaluate one frame: every joint's local and world pose, every weight.
+
+    `graph` (with `node`, one of its nodes) is composed at `time` — only the
+    times that time reads are solved — and `asset` evaluates the asset's own
+    clip. `joint` and `channel` narrow the answer to those joints / blend shape
+    channels, named the way the rig names them (`hand_r`, `a:hand_r`, a joint's
+    path). `skinning` is off unless asked; `cache: false` composes from scratch.
+
+    The answer is the frame dict with reading helpers, so values are one call
+    away: `f.position("a:hand_r")`, `f.basis("b:hand_r")`, `f.axis("b:hand_r",
+    "y")`, `f.local("b:hand_r")`, `f.weight("JawOpen")`, `f.distance(a, b)`,
+    `f.direction(a, b)` (see `agent_animation_frame`).
+    """
+    if (asset is None) == (graph is None):
+        raise ValueError("frame wants asset or graph, not both")
+    arguments: dict[str, Any] = {}
+    if graph is not None:
+        arguments["graph"] = _graph_value(graph)
+        if node is not None:
+            arguments["node"] = str(node)
+    else:
+        arguments["asset"] = _display(asset)
+    if time is not None:
+        arguments["time"] = time
+    joints = [str(value) for value in _list(joint)]
+    if joints:
+        arguments["joint"] = joints
+    channels = [str(value) for value in _list(channel)]
+    if channels:
+        arguments["channel"] = channels
+    if skeleton:
+        arguments["skeleton"] = skeleton
+    if skinning:
+        arguments["skinning"] = True
+    if cache is not None:
+        arguments["cache"] = bool(cache)
+    return _frame_values.Frame(_call("frame", **arguments))
 
 
 def graph(

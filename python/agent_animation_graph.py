@@ -27,8 +27,10 @@ itself::
     client.run_graph(graph=graph, out="baked.usdc")
 
 A node's fields are the JSON ones `docs/animation-graph.md` writes: an
-``import`` names its ``asset``, a ``merge`` and a ``mix`` name their
-``inputs``, and every other node takes one ``input`` naming the node it reads.
+``import`` names its ``asset``, a ``bone`` names its ``joint`` (``ag.bone``
+spells the node — a joint the graph authors itself, no asset behind it), a
+``merge`` and a ``mix`` name their ``inputs``, and every other node takes one
+``input`` naming the node it reads.
 What a node means, and which fields it takes, is that document's; this module
 checks only what the graph itself has to hold — ``ag.check(graph)`` refuses a
 duplicate id, an input naming no node, a cycle and a mix cut that is not one of
@@ -56,7 +58,9 @@ __all__ = [
     "ancestors",
     "axes_limit",
     "bend_guide",
+    "bone",
     "bone_constraint",
+    "bone_joint",
     "chain",
     "check",
     "clip",
@@ -166,6 +170,134 @@ def path(*keys: tuple[float, Any]) -> dict:
 def joint(name: str) -> dict:
     """Where a joint of the animation the node reads is — or the orientation it has."""
     return {"joint": str(name)}
+
+
+def _columns(value: Any, what: str) -> list[list[float]]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        raise ValueError(f"{what} is three columns, got {value!r}")
+    columns = list(value)
+    if len(columns) != 3:
+        raise ValueError(f"{what} is three columns, got {value!r}")
+    return [_vector(column, what) for column in columns]
+
+
+def _numbers(value: Any, size: int, what: str) -> list[float]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        raise ValueError(f"{what} needs {size} numbers, got {value!r}")
+    parts = list(value)
+    if len(parts) != size:
+        raise ValueError(f"{what} needs {size} numbers, got {value!r}")
+    return [_number(part, what) for part in parts]
+
+
+def _component_keys(pairs: Any, size: int, what: str) -> list[list[Any]]:
+    """`[time, value]` keys whose value has `size` numbers, rising in time."""
+    if isinstance(pairs, (str, bytes)) or not isinstance(pairs, Iterable):
+        raise ValueError(f"{what} keys are [time, value] pairs, got {pairs!r}")
+    entries = list(pairs)
+    if not entries:
+        raise ValueError(f"{what} keys are at least one [time, value] pair")
+    keys: list[list[Any]] = []
+    last: float | None = None
+    for pair in entries:
+        if isinstance(pair, (str, bytes)) or not isinstance(pair, Iterable):
+            raise ValueError(f"{what} keys are [time, value] pairs, got {pair!r}")
+        parts = list(pair)
+        if len(parts) != 2:
+            raise ValueError(f"{what} keys are [time, value] pairs, got {pair!r}")
+        time = _number(parts[0], f"a {what} key time")
+        if last is not None and time <= last:
+            raise ValueError(f"a {what} track's keys must rise in time")
+        last = time
+        keys.append([time, _numbers(parts[1], size, f"a {what} value")])
+    return keys
+
+
+def bone_joint(
+    name: str,
+    at: Any = None,
+    basis: Any = None,
+    *,
+    parent: str | None = None,
+    translation: Any = None,
+    rotation: Any = None,
+    scale: Any = None,
+) -> dict:
+    """One joint of a `bone` node: its name, parent, rest transform and keys.
+
+    `at`/`basis` are the joint's rest transform in its parent's frame (in the
+    world for a root); `basis` is three columns. `translation` / `scale` are
+    `[time, [x, y, z]]` keys and `rotation` is `[time, [w, x, y, z]]` keys, in
+    the joint's own frame — the keys its components move on.
+    """
+    entry: dict[str, Any] = {"joint": str(name)}
+    if parent is not None:
+        entry["parent"] = str(parent)
+    if at is not None:
+        entry["at"] = _vector(at, "a bone joint's position")
+    if basis is not None:
+        entry["basis"] = _columns(basis, "a bone joint's basis")
+    if translation is not None:
+        entry["translation"] = _component_keys(translation, 3, "translation")
+    if rotation is not None:
+        entry["rotation"] = _component_keys(rotation, 4, "rotation")
+    if scale is not None:
+        entry["scale"] = _component_keys(scale, 3, "scale")
+    return entry
+
+
+def bone(
+    name: str | None = None,
+    at: Any = None,
+    basis: Any = None,
+    *,
+    parent: str | None = None,
+    translation: Any = None,
+    rotation: Any = None,
+    scale: Any = None,
+    joints: Iterable[Mapping[str, Any]] | None = None,
+) -> dict:
+    """A skeleton the graph authors itself — no asset behind it.
+
+    The node's fields, without its `id`: `{"id": "t", **ag.bone("Target",
+    at=[0.1, 0.0, 1.2])}` is a source node like `import`. One joint is
+    `name` with `at`/`basis` and optional `translation`/`rotation`/`scale`
+    keys; several are `joints=[ag.bone_joint("Target", at=...),
+    ag.bone_joint("Pole", parent="Target", at=[0, -0.4, 0])]`, each naming a
+    `parent` before it in the list to hang off. `at`/`basis` are the rest
+    transform in the parent's frame (the world for a root). Merge its flow
+    with a character's and its joints are `t:Target`, `t:Pole` — moved,
+    turned, pinned, anchored and oriented like any other joint, with no USD
+    read or written for it.
+    """
+    if joints is not None:
+        if (name is not None or at is not None or basis is not None
+                or parent is not None or translation is not None
+                or rotation is not None or scale is not None):
+            raise ValueError("a bone node is one joint or a joints list, not both")
+        entries = list(joints)
+        if not entries:
+            raise ValueError("a bone node's joints list is at least one joint")
+        node: dict[str, Any] = {"type": "bone", "joints": []}
+        for entry in entries:
+            if not isinstance(entry, Mapping) or not entry.get("joint"):
+                raise ValueError(f"a bone joint is a dict with a joint name, got {entry!r}")
+            node["joints"].append(bone_joint(
+                str(entry["joint"]), entry.get("at"), entry.get("basis"),
+                parent=entry.get("parent"),
+                translation=entry.get("translation"),
+                rotation=entry.get("rotation"),
+                scale=entry.get("scale"),
+            ))
+        return node
+    if name is None:
+        raise ValueError("a bone node needs a joint name or a joints list")
+    node = {"type": "bone"}
+    node.update(bone_joint(
+        name, at, basis,
+        parent=parent, translation=translation, rotation=rotation, scale=scale,
+    ))
+    return node
 
 
 def frame(name: str, offset: Any) -> dict:
@@ -590,6 +722,24 @@ def check(graph: Mapping[str, Any]) -> None:
                 raise ValueError(f"import {identifier} reads no input node")
             if not entry.get("asset"):
                 raise ValueError(f"import {identifier} needs an asset")
+        elif kind == "bone":
+            if reads:
+                raise ValueError(f"bone {identifier} reads no input node")
+            joints = entry.get("joints")
+            if joints is not None:
+                if entry.get("joint") is not None:
+                    raise ValueError(
+                        f"bone {identifier} writes both joint and joints; write one or the other"
+                    )
+                if not isinstance(joints, (list, tuple)) or not joints:
+                    raise ValueError(f"bone {identifier} needs at least one joint")
+                for one in joints:
+                    if not isinstance(one, Mapping) or not one.get("joint"):
+                        raise ValueError(
+                            f"bone {identifier} has a joint with no name: {one!r}"
+                        )
+            elif not entry.get("joint"):
+                raise ValueError(f"bone {identifier} needs a joint")
         elif not reads:
             raise ValueError(f"node {identifier} ({kind}) reads no input node")
         for name in reads:

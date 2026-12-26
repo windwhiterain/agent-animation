@@ -9,7 +9,7 @@ This package is a thin wrapper around the flat Python IPC client
 `python/agent_animation.py`, which talks to the long-lived
 `agent-animation-daemon` and starts it on demand. The daemon owns the animation
 engine, scenes and GPU renderer; the client exposes its commands
-(`describe`, `measure`, `jumps`, `layers`, `paths`, `run_graph`, `units`,
+(`describe`, `measure`, `jumps`, `layers`, `paths`, `frame`, `run_graph`, `units`,
 `camera_add`, `camera_info`, `render_still`, `render_clip`) as Python methods.
 The skill adds catalogue/casting helpers and returns Python data; there is no
 command-line implementation behind it.
@@ -62,7 +62,8 @@ first clip; without `eye`/`target`, frames the skeleton's rest bounds. Returns
 - `paths(graph, joint=None, controller=None, layer=None, view=None, out_png=None, from_time=None, to_time=None, step=None, skeleton=None, node=None, cache=None)` →
   trajectories as JSON, or draws them to `out_png` when given; `node` traces
   that node's clip instead of the graph's last one.
-- `layers`, `paths`, `run_graph`, `render_still` and `clip_video` answer a graph
+- `frame(graph=None, asset=None, time=None, node=None, joint=None, channel=None, skeleton=None, skinning=False, cache=None)` → the whole evaluation of one frame: every joint's local pose and world transform, every blend shape weight, the clip's `range` and the cache counters. `graph` (with `node`) composes at `time` on demand, as a still does; `asset` evaluates the asset's clip; `joint` / `channel` narrow the answer. The answer is a frame dict with reading helpers (below).
+- `layers`, `paths`, `frame`, `run_graph`, `render_still` and `clip_video` answer a graph
   from the daemon's node cache: a node is kept by its configuration, the flows
   it reads and the times it is applied at, so an edited graph reuses every node
   the edit did not touch. Each layer of `layers` / `run_graph` carries `cached`
@@ -75,6 +76,35 @@ first clip; without `eye`/`target`, frames the skeleton's rest bounds. Returns
 - `units(asset, out=None, to=None, meters_per_unit=None)` → report an asset's
   stage units, or convert a copy to `m` / `cm` / `mm` / `km` / `in` / `ft` /
   `yd` (or an explicit `meters_per_unit`). Returns the units report.
+
+### `frame(...)` — reading one evaluated frame
+
+`frame` answers the pose rather than a picture. The frame's `skeleton` holds
+`joints` — each with `name`, `short`, `part` / `qualified` for a merged graph,
+`parent`, `local` (`translation`, `rotation` as `(w, x, y, z)`, `scale`) and
+`world` (`translation`, `rotation`, `scale`, `basis` — its three columns, the
+form an `orientation` target's `world` takes) — and `blend_shapes`, each
+`{name, weight}`. `skinning=True` adds the renderer's `world * inverse(bind)`
+matrices; `joint` and `channel` narrow the answer to what was asked for.
+
+The frame reads its values by any joint name the rig answers to (a path, a
+short name, `<import id>:<short>`):
+
+```python
+f = animation.frame(graph=g, time=84)
+f.position("a:hand_r")            # world position
+f.basis("b:hand_r")               # world basis, three columns
+f.axis("b:hand_r", "y")           # one column of that basis
+f.local("b:hand_r")               # local translation / rotation / scale
+f.weight("JawOpen")               # a blend shape weight
+f.distance("a:hand_r", "b:hand_r")
+f.direction("b:hand_r", "b:middle_01_r")
+```
+
+The same readers are in `agent_animation_frame` (which the skill puts on
+`sys.path`) for a plain dict — `joint`, `parent`, `local`, `position`,
+`rotation`, `basis`, `axis`, `weight`, `weights`, `distance`, `direction` — and
+`agent_animation_frame.Frame(data)` wraps the dict with them as methods.
 
 ### `graph(start=None, end=None, step=None)`
 
@@ -104,8 +134,16 @@ ag.save(g, "graph.json"); g2 = ag.load("graph.json")
 ```
 
 A node's fields are the JSON ones `docs/animation-graph.md` writes: `import` names its `asset`,
-`merge` and `mix` name their `inputs`, every other node takes one `input`. The vocabulary is
-`point`, `path`, `joint`, `frame`, `controller`, `reference`, `world`, `local`, `direction`,
+`merge` and `mix` name their `inputs`, every other node takes one `input`. A `bone` node is a
+skeleton the graph authors itself — no asset behind it: `{"id": "t", "type": "bone", "joint":
+"Target", "at": [0.1, 0.0, 1.2]}` (or `{"id": "t", **ag.bone("Target", at=[0.1, 0.0, 1.2])}`) is a
+source flow like an `import`'s; for several joints write `"joints": [{...}]` (or
+`ag.bone(joints=[ag.bone_joint("Wrist", at=...), ag.bone_joint("Pole", parent="Wrist", at=...)])`),
+each with an optional `parent` and optional `translation`/`rotation`/`scale` key lists — the clip
+curves it moves on. Merge it with a character's and its joints are `t:Wrist`, `t:Pole` — moved,
+turned, pinned, solved toward and named as an `orientation`'s target bone like any other joint.
+The vocabulary is `bone`, `bone_joint`, `point`, `path`, `joint`, `frame`, `controller`,
+`reference`, `world`, `local`, `direction`,
 `toward`, `track`, `clip`, `parameter`, `chain`, `position_target`, `orientation_target`,
 `position_constraint`, `orientation_constraint`, `bone_constraint`, `axes_limit`,
 `swing_twist_limit` — each returns the JSON value its field takes (`ag.point(1, 2, 3)` →

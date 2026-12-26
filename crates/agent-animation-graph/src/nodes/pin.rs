@@ -3,6 +3,7 @@
 use glam::Mat3;
 
 use crate::anchor::{Anchor, controller_basis};
+use crate::animation::Pose;
 use crate::node::{GraphError, Input, Node, Output};
 use crate::nodes::emit;
 use crate::solve::{orient, parent_world, place, usd};
@@ -102,4 +103,29 @@ enum Source<'a> {
     Controller(&'a str),
     Joint(usize),
     Basis(Mat3),
+}
+
+/// The world basis an orientation names at `time`, read for `joint` — the
+/// joint whose facing it decides (`Reference` is that joint's own world basis
+/// at the clip's first sampled time). A target bone's own orientation is
+/// `Orientation::Joint`.
+pub(crate) fn orientation_basis(
+    orientation: &Orientation,
+    joint: usize,
+    input: &Input<'_>,
+    pose: &Pose,
+    time: f64,
+) -> Result<Mat3, GraphError> {
+    match orientation {
+        Orientation::Controller(name) => controller_basis(input, name, time),
+        Orientation::Joint(source) => pose
+            .world
+            .get(*source)
+            .map(|world| Mat3::from_mat4(*world))
+            .ok_or_else(|| GraphError::UnknownJoint(format!("#{source}"))),
+        Orientation::Reference => Ok(Mat3::from_mat4(
+            input.animation.pose(input.rig, input.first).world[joint],
+        )),
+        Orientation::World(basis) => Ok(*basis),
+    }
 }

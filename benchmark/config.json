@@ -38,7 +38,7 @@
     {
       "id": "bro-storyboard",
       "title": "Bro storyboard",
-      "prompt": "Recreate the attached storyboard image as one continuous character animation clip, following the image. The storyboard shows two characters, 甲 (A) and 乙 (B); use a different character asset for each. Shoot it through an animated camera bone — the camera moves with the action, not a fixed frame — and solve the contact poses (the grabbed wrist, the hand on the shoulder, feet planted) with ik_general nodes.",
+      "prompt": "Recreate the attached storyboard image as one continuous character animation clip, following the image. The storyboard shows two characters, 甲 (A) and 乙 (B); use a different character asset for each. Build the animation with ik_general nodes and shoot it through an animated camera bone — the camera moves with the action, not a fixed frame.",
       "storyboard": "storyboards/bro.png"
     }
   ],

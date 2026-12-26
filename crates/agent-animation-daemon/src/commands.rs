@@ -3,6 +3,7 @@
 
 pub use crate::camera::{camera_add, camera_info};
 pub use crate::describe::describe;
+pub use crate::frame::frame;
 pub use crate::jumps::jumps;
 pub use crate::layers::layers;
 pub use crate::measure::measure;
@@ -13,6 +14,7 @@ pub use crate::units::units;
 pub const CATALOG: &[(&str, &str)] = &[
     ("hello", "Published commands and protocol version."),
     ("describe", "Describe a rig: joints, clips, channels, aliases."),
+    ("frame", "Evaluate one frame: every joint's local and world pose, every blend shape weight."),
     ("measure", "Measure distances, heights, angles or blend shape weights over a clip."),
     ("jumps", "Find abrupt changes of speed (corners) in a clip."),
     ("layers", "What each graph layer wrote, moved, turned and missed."),

@@ -24,7 +24,11 @@ program, put it in the same source directory and update `build.json`.
 
 A graph is `{"times": {...}, "nodes": [...]}`. An `import` node brings in an
 asset and names it with `asset`; every other node names its `input` (and a
-`merge` names `inputs`). The build runs with the repository root as its working
+`merge` names `inputs`). A `bone` node authors a skeleton the graph owns itself
+— `{"id": "t", "type": "bone", "joint": "Target", "at": [x, y, z]}` is a
+one-joint skeleton with no asset behind it (or `"joints": [...]` for several,
+each with an optional `parent` and optional `translation`/`rotation`/`scale`
+keys), merged in like a character and addressed as `t:Target`. The build runs with the repository root as its working
 directory, so asset paths in the graph are repository-relative, for example:
 
 ```json
@@ -67,7 +71,11 @@ the animation the graph composes is what the renderer takes frame by frame — n
 USD file. `render_still(graph=..., time=t)` / `render_clip(graph=..., start=..., end=...)` render a
 graph, with `node=<id>` to render one node's clip; `render_still(asset=...)` /
 `render_clip(asset=...)` still render an asset's own clip. A still at one time solves only what
-that time needs.
+that time needs. `frame(graph=..., time=t)` (or `frame(asset=...)`) answers that same frame's
+whole evaluation instead of a picture: every joint's local pose and world transform — translation,
+rotation, scale and `basis`, its three columns — and every blend shape weight, with `joint=` /
+`channel=` to narrow it. `python/agent_animation_frame.py` reads those values by joint name
+(`position`, `basis`, `axis`, `local`, `weight`, `distance`, `direction`).
 
 A graph is JSON, and in Python it is that same plain dict — `{"times": ..., "nodes": [...]}` —
 so a graph can be written as a literal, generated in a loop, or loaded, patched and run with
@@ -111,9 +119,9 @@ is. Keep the final video at `{video_path}`; do not put the video inside
 
 - Write answer files only under `{source}`; the rest of the repository is read-only.
 - Read `SPEC.md`, the docs and the crate APIs; the Python client's commands
-  (`describe`, `measure`, `jumps`, `layers`, `paths`, `run_graph`, `units`,
-  `camera_add`, `camera_info`, `render_still`, `render_clip`) are the library's
-  authoring surface.
+  (`describe`, `measure`, `jumps`, `layers`, `paths`, `frame`, `run_graph`,
+  `units`, `camera_add`, `camera_info`, `render_still`, `render_clip`) are the
+  library's authoring surface.
 - The answer is the graph: `graph.json` in `{source}` is what the harness renders
   (`render_clip(graph=..., out=...)`), so the build command must succeed and leave
   it there — nothing is baked to a USD file. Build placeholders are

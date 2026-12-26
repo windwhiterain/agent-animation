@@ -60,6 +60,37 @@
       "required": ["asset"],
       "harness_control": false
     },
+    "frame": {
+      "type": "object",
+      "properties": {
+        "graph": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "array" },
+            { "type": "string" }
+          ]
+        },
+        "asset": { "type": "string" },
+        "time": { "type": "number" },
+        "node": { "type": "string" },
+        "joint": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "channel": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "skeleton": { "type": "string" },
+        "skinning": { "type": "boolean" },
+        "cache": { "type": "boolean" }
+      },
+      "harness_control": false
+    },
     "measure": {
       "type": "object",
       "properties": {

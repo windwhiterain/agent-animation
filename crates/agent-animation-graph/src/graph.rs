@@ -13,7 +13,7 @@ use agent_usd::{CharacterScene, Stage};
 
 use crate::animation::{Animation, TIME_EPSILON};
 use crate::cache::{Cache, Entry};
-use crate::config::{NodeConfig, Times};
+use crate::config::{BoneJointConfig, NodeConfig, Times};
 use crate::controllers::Controllers;
 use crate::delta::Delta;
 use crate::merge;
@@ -559,6 +559,11 @@ impl Graph {
                     clock.spans.insert(id.to_owned(), None);
                     clock.ranges.insert(id.to_owned(), flow.animation.range());
                 }
+                NodeConfig::Bone { .. } => {
+                    clock.grids.insert(id.to_owned(), clock.grid.clone());
+                    clock.spans.insert(id.to_owned(), None);
+                    clock.ranges.insert(id.to_owned(), None);
+                }
                 NodeConfig::Merge { inputs, .. } => {
                     let mut range: Option<(f64, f64)> = None;
                     for input in inputs {
@@ -679,7 +684,7 @@ impl Graph {
                 needed.insert(id.to_owned(), times.clone());
             }
             match node {
-                NodeConfig::Import { .. } => {}
+                NodeConfig::Import { .. } | NodeConfig::Bone { .. } => {}
                 NodeConfig::Merge { inputs, .. } => {
                     for input in inputs {
                         demand(&clock, &mut needed, input, &times)?;
@@ -885,6 +890,25 @@ impl Graph {
                                 flow
                             }
                         },
+                    };
+                    flows.insert(id.clone(), flow);
+                }
+                NodeConfig::Bone { id, .. } => {
+                    let key = Key::new("bone")
+                        .text(id)
+                        .node(self.config_key(index))
+                        .finish();
+                    keys.insert(id.clone(), key);
+                    let flow = match cache.as_mut().and_then(|cache| cache.get(key)) {
+                        Some(hit) => hit.flow.clone(),
+                        None => {
+                            let joints = node.bone_joints().map_err(|error| error.at(id))?;
+                            let flow = bone_flow(id, &joints).map_err(|error| error.at(id))?;
+                            if let Some(cache) = cache.as_mut() {
+                                cache.put(key, Entry::new(flow.clone(), None));
+                            }
+                            flow
+                        }
                     };
                     flows.insert(id.clone(), flow);
                 }
@@ -1406,6 +1430,200 @@ fn import_flow(
     })
 }
 
+/// Build the flow of a `bone` node: a skeleton the graph authors itself —
+/// every joint's rest transform and the keys its components move on, no file.
+/// A joint hangs off an earlier one of the same list when it names a
+/// `parent`; `at`/`basis` are in that parent's frame, or in the flow's own
+/// frame (the world — its `to_world` is the identity) for a root.
+fn bone_flow(id: &str, joints: &[BoneJointConfig]) -> Result<Flow, GraphError> {
+    if joints.is_empty() {
+        return Err(GraphError::Config(format!("bone node {id} has no joints")));
+    }
+    let skeleton = format!("/Bones/{id}");
+    let clip_path = format!("/Bones/{id}/Anim");
+    let mut names: Vec<String> = Vec::with_capacity(joints.len());
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(joints.len());
+    let mut parents: Vec<i32> = Vec::with_capacity(joints.len());
+    let mut rest_local: Vec<glam::Mat4> = Vec::with_capacity(joints.len());
+    let mut bind: Vec<glam::Mat4> = Vec::with_capacity(joints.len());
+    let mut tracks: Vec<agent_usd::JointTrack> = Vec::with_capacity(joints.len());
+    for (position, entry) in joints.iter().enumerate() {
+        let joint = entry.joint.trim();
+        if joint.is_empty() {
+            return Err(GraphError::Config(format!(
+                "bone node {id}: a joint has no name"
+            )));
+        }
+        if index.contains_key(joint) {
+            return Err(GraphError::Config(format!(
+                "bone node {id}: joint {joint} is named twice"
+            )));
+        }
+        let parent = match &entry.parent {
+            Some(name) => Some(*index.get(name.as_str()).ok_or_else(|| {
+                GraphError::Config(format!(
+                    "bone node {id}: joint {joint} names parent {name}, which is not a \
+                     joint before it in this node"
+                ))
+            })?),
+            None => None,
+        };
+        let columns = entry
+            .basis
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let local = glam::Mat4::from_cols(
+            glam::Vec3::from_array(columns[0]).extend(0.0),
+            glam::Vec3::from_array(columns[1]).extend(0.0),
+            glam::Vec3::from_array(columns[2]).extend(0.0),
+            glam::Vec3::from_array(entry.at.unwrap_or([0.0, 0.0, 0.0])).extend(1.0),
+        );
+        let world = match parent {
+            Some(parent) => bind[parent] * local,
+            None => local,
+        };
+        let rest = agent_usd::JointPose::from_matrix(local);
+        tracks.push(agent_usd::JointTrack {
+            translations: bone_keys3(
+                entry.translation.as_deref(),
+                rest.translation,
+                id,
+                joint,
+                "translation",
+            )?,
+            rotations: bone_keys4(entry.rotation.as_deref(), rest.rotation, id, joint)?,
+            scales: bone_keys3(entry.scale.as_deref(), rest.scale, id, joint, "scale")?,
+        });
+        index.insert(joint, position);
+        names.push(joint.to_owned());
+        parents.push(parent.map_or(-1, |parent| parent as i32));
+        rest_local.push(local);
+        bind.push(world);
+    }
+    let count = names.len();
+    let definition = agent_usd::SkeletonDef {
+        path: skeleton.clone(),
+        joints: names.clone(),
+        parents,
+        bind,
+        rest_local,
+        to_world: glam::Mat4::IDENTITY,
+        clip: Some(clip_path.clone()),
+    };
+    let clip = agent_usd::ClipDef {
+        path: clip_path,
+        joints: names,
+        tracks,
+        channels: Vec::new(),
+        channel_weights: Vec::new(),
+        stage_range: None,
+    };
+    let scene = CharacterScene {
+        skeletons: vec![definition.clone()],
+        clips: vec![clip],
+        meshes: Vec::new(),
+        diagnostics: Vec::new(),
+        clip_maps: vec![Some(agent_usd::ClipJointMap {
+            clip: 0,
+            joints: (0..count).map(Some).collect(),
+        })],
+        authored_layers: Default::default(),
+    };
+    let animation = Animation::of(&scene, 0);
+    let parts = vec![Part {
+        id: id.to_owned(),
+        asset: String::new(),
+        skeleton,
+        joint_offset: 0,
+        joint_count: count,
+        fold: glam::Mat4::IDENTITY,
+        channels: Vec::new(),
+    }];
+    let rig = Rig::new(definition, MainAxes::default()).with_parts(&parts);
+    Ok(Flow {
+        scene: Rc::new(scene),
+        skeleton: 0,
+        rig,
+        animation: animation.clone(),
+        unplaced: animation,
+        controllers: Controllers::new(),
+        span: None,
+        parts,
+    })
+}
+
+/// One component's keys on a `bone` joint: the `[time, value]` keys written,
+/// or the component's rest value when none were given.
+fn bone_keys3(
+    keys: Option<&[(f64, [f32; 3])]>,
+    rest: [f64; 3],
+    id: &str,
+    joint: &str,
+    what: &str,
+) -> Result<agent_usd::Keys<[f64; 3]>, GraphError> {
+    let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
+        return Ok(agent_usd::Keys::constant(rest));
+    };
+    rising(id, joint, what, keys.iter().map(|(time, _)| *time))?;
+    Ok(agent_usd::Keys {
+        times: keys.iter().map(|(time, _)| *time).collect(),
+        values: keys
+            .iter()
+            .map(|(_, value)| [value[0] as f64, value[1] as f64, value[2] as f64])
+            .collect(),
+    })
+}
+
+fn bone_keys4(
+    keys: Option<&[(f64, [f32; 4])]>,
+    rest: [f64; 4],
+    id: &str,
+    joint: &str,
+) -> Result<agent_usd::Keys<[f64; 4]>, GraphError> {
+    let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
+        return Ok(agent_usd::Keys::constant(rest));
+    };
+    rising(id, joint, "rotation", keys.iter().map(|(time, _)| *time))?;
+    Ok(agent_usd::Keys {
+        times: keys.iter().map(|(time, _)| *time).collect(),
+        values: keys
+            .iter()
+            .map(|(_, value)| {
+                [
+                    value[0] as f64,
+                    value[1] as f64,
+                    value[2] as f64,
+                    value[3] as f64,
+                ]
+            })
+            .collect(),
+    })
+}
+
+/// A joint's keyed component times have to rise: a curve keys one value at a
+/// time.
+fn rising(
+    id: &str,
+    joint: &str,
+    what: &str,
+    times: impl Iterator<Item = f64>,
+) -> Result<(), GraphError> {
+    let mut last = f64::NEG_INFINITY;
+    for time in times {
+        if !time.is_finite() {
+            return Err(GraphError::Config(format!(
+                "bone node {id}: joint {joint}'s {what} is keyed at {time}"
+            )));
+        }
+        if time <= last {
+            return Err(GraphError::Config(format!(
+                "bone node {id}: joint {joint}'s {what} keys must rise in time"
+            )));
+        }
+        last = time;
+    }
+    Ok(())
+}
+
 /// Check ids and inputs of a DAG and return its topological order. Ties are
 /// broken by configuration order so composition is deterministic.
 ///
@@ -1441,7 +1659,7 @@ pub(crate) fn topological_order(nodes: &[NodeConfig]) -> Result<Vec<usize>, Grap
 
     for (index, node) in nodes.iter().enumerate() {
         match node {
-            NodeConfig::Import { .. } => {}
+            NodeConfig::Import { .. } | NodeConfig::Bone { .. } => {}
             NodeConfig::Merge { inputs, .. } => {
                 if inputs.len() != 2 {
                     return Err(GraphError::Config(format!(

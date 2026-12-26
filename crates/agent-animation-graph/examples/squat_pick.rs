@@ -391,7 +391,7 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
                 end: foot.clone(),
                 target: AnchorConfig::Controller(handle.clone()),
                 pole: PoleConfig::Direction(stand.heading[side].to_array()),
-                twist: None,
+                orientation: None,
                 emit: Some(format!("ankle.{name}")),
             }
         );
@@ -458,7 +458,7 @@ fn graph(stand: &Stand, source: &str) -> GraphConfig {
             end: "RHand".to_owned(),
             target: AnchorConfig::Point(stand.wrist.to_array()),
             pole: PoleConfig::Direction(stand.pole.to_array()),
-            twist: None,
+            orientation: None,
             emit: Some("wrist.R".to_owned()),
         }
     );

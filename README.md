@@ -129,20 +129,31 @@ client.render_still(asset="examples/HumanFemale.walk.usdc", out=".dev/bones.png"
 cargo run -p agent-animation-graph --example squat_pick
 ```
 
-Agents call the project skill at `.agents/skills/animation` (Python package `animation`): `catalog` and `casting_sheet` for the character survey, `describe`/`measure`/`jumps` for reading a rig and clip, `run_graph`/`layers`/`paths` for authoring, `render_still`/`clip_video`/`thumbnail` for rendering, `camera_add`/`camera_info` for camera bones. The skill calls the flat Python client in `python/agent_animation.py`; from a shell, `python3 python/agent_animation_cli.py '{"name":"describe","args":{"asset":"..."}}'` sends one JSON command to the same daemon:
+Agents call the project skill at `.agents/skills/animation` (Python package `animation`): `catalog` and `casting_sheet` for the character survey, `describe`/`measure`/`jumps` for reading a rig and clip, `run_graph`/`layers`/`paths` for authoring, `frame` for the whole evaluation of one frame, `render_still`/`clip_video`/`thumbnail` for rendering, `camera_add`/`camera_info` for camera bones. The skill calls the flat Python client in `python/agent_animation.py`; from a shell, `python3 python/agent_animation_cli.py '{"name":"describe","args":{"asset":"..."}}'` sends one JSON command to the same daemon:
 
 ```python
 client = agent_animation.connect()
 client.describe(asset="examples/HumanFemale.walk.usdc")
 client.measure(asset="examples/HumanFemale.walk.usdc", height=["Hips:0"], angle=["LLeg:LKnee:LFoot"])
 client.run_graph(graph="squat.json", out="copy.usdc")
+frame = client.frame(graph="graph.json", time=84).data   # that frame's whole evaluation
 ```
+
+`frame` answers the evaluated pose rather than a picture: every joint's local pose and world
+transform (translation, rotation, scale and `basis` — its three columns) and every blend shape
+weight, for an asset's clip or a graph at one time (only the times that time reads are composed,
+as a still is). `joint` / `channel` narrow the answer, `skinning: true` adds the renderer's
+matrices. `python/agent_animation_frame.py` reads the answer by name — `Frame(data).position("a:hand_r")`,
+`.basis("b:hand_r")`, `.axis("b:hand_r", "y")`, `.local(...)`, `.weight("JawOpen")`,
+`.distance(a, b)`, `.direction(a, b)`.
 
 A graph in Python is that document: a plain `dict` of `times` and `nodes`, so nodes are appended,
 patched and generated with ordinary list and dict operations and go straight into the client as
 `client.run_graph(graph=graph, out="copy.usdc")`. `python/agent_animation_graph.py`
-(`import agent_animation_graph as ag`) holds the vocabulary a node's fields are written in — `point`,
-`track`, `clip`, `controller`, `position_target`, `axes_limit` … — and helpers over the document:
+(`import agent_animation_graph as ag`) holds the vocabulary a node's fields are written in — `bone`
+(a joint the graph authors itself: a one-joint skeleton with no asset, merged in and addressed as
+`<id>:<joint>`), `point`, `track`, `clip`, `controller`, `position_target`, `axes_limit` … — and
+helpers over the document:
 `check`, `node`, `ancestors`, `until`, `save`, `load`. `run_graph`, `layers` and `paths` take
 `node=<id>` to read the graph only as far as that node — the way one node's clip is baked and
 rendered on its own (`animation.render_node(graph, node, out)`) (see `docs/animation-graph.md`,

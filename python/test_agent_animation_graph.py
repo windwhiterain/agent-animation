@@ -178,6 +178,65 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(ag.load(written), graph)
             self.assertEqual(json.loads(written.read_text(encoding="utf-8")), graph)
 
+    def test_a_bone_node_is_a_source_the_graph_authors_itself(self):
+        self.assertEqual(
+            ag.bone("Target", at=[0.1, 0.0, 1.2]),
+            {"type": "bone", "joint": "Target", "at": [0.1, 0.0, 1.2]},
+        )
+        self.assertEqual(ag.bone("Target")["joint"], "Target")
+        graph = {
+            "times": {"start": 0.0, "end": 10.0, "step": 5.0},
+            "nodes": [
+                {"id": "a", "type": "import", "asset": "a.usdc"},
+                {"id": "t", **ag.bone("Target", at=[0.0, 0.0, 2.0])},
+                {"id": "rig", "type": "merge", "inputs": ["a", "t"]},
+                {"id": "spin", "type": "turn", "input": "rig", "joint": "t:Target",
+                 "axis": ag.world([0.0, 0.0, 1.0]), "angle": ag.track((0.0, 0.0), (10.0, 1.5))},
+            ],
+        }
+        ag.check(graph)
+        self.assertEqual(ag.ancestors(graph, "spin"), ["a", "t", "rig", "spin"])
+        # A bone reads nothing and needs a joint.
+        with self.assertRaises(ValueError) as caught:
+            ag.check({"nodes": [{"id": "t", "type": "bone", "joint": "Target", "input": "a"},
+                                {"id": "a", "type": "import", "asset": "a.usdc"}]})
+        self.assertIn("reads no input", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            ag.check({"nodes": [{"id": "t", "type": "bone"}]})
+        self.assertIn("needs a joint", str(caught.exception))
+        with self.assertRaises(ValueError):
+            ag.bone("Target", basis=[[1.0, 0.0, 0.0]])
+
+    def test_a_bone_node_holds_several_joints_and_their_curves(self):
+        node = ag.bone(joints=[
+            ag.bone_joint(
+                "Wrist", at=[0.0, 0.0, 2.0],
+                translation=[(0.0, [0.0, 0.0, 2.0]), (10.0, [1.0, 0.0, 2.0])],
+            ),
+            ag.bone_joint(
+                "Pole", parent="Wrist", at=[0.0, -0.5, 0.0],
+                rotation=[(0.0, [1.0, 0.0, 0.0, 0.0]), (10.0, [0.9238795, 0.0, 0.0, 0.3826834])],
+            ),
+        ])
+        self.assertEqual(node["type"], "bone")
+        self.assertEqual([one["joint"] for one in node["joints"]], ["Wrist", "Pole"])
+        self.assertEqual(node["joints"][1]["parent"], "Wrist")
+        self.assertEqual(node["joints"][0]["translation"][1], [10.0, [1.0, 0.0, 2.0]])
+        self.assertEqual(node["joints"][1]["rotation"][0], [0.0, [1.0, 0.0, 0.0, 0.0]])
+        ag.check({"nodes": [{"id": "t", **node}]})
+
+        with self.assertRaises(ValueError):
+            ag.bone(joints=[ag.bone_joint("Wrist")], at=[0.0, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            ag.bone_joint("Wrist", translation=[(1.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 0.0, 0.0])])
+        with self.assertRaises(ValueError):
+            ag.bone_joint("Wrist", rotation=[(0.0, [1.0, 0.0, 0.0])])
+        with self.assertRaises(ValueError):
+            ag.check({"nodes": [{"id": "t", "type": "bone",
+                                 "joints": [{"joint": "A"}, {"joint": ""}]}]})
+        with self.assertRaises(ValueError):
+            ag.check({"nodes": [{"id": "t", "type": "bone", "joint": "A", "joints": [{"joint": "B"}]}]})
+
 
 if __name__ == "__main__":
     unittest.main()

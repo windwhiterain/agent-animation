@@ -1,13 +1,14 @@
 //! Two-bone IK: put the end of a limb where a target says it is.
 
 use agent_usd::JointPose;
-use glam::Quat;
+use glam::{Mat3, Quat, Vec3};
 
 use crate::anchor::{Anchor, Pole};
 use crate::node::{GraphError, Input, Node, Output};
 use crate::nodes::emit;
+use crate::nodes::pin::orientation_basis;
 use crate::solve::{parent_world, same_offset, swing, turn, two_bone, usd, vec3};
-use crate::track::Track;
+use crate::nodes::Orientation;
 
 /// Solve a limb — `root`, `middle`, `end` — so that its end sits at `target`
 /// and its middle joint is pushed toward `pole`. A target the limb cannot
@@ -23,9 +24,13 @@ use crate::track::Track;
 /// twist its parent gives it so a knee stays a hinge. The end joint is a point
 /// the solve aims at and not a joint it turns — what a hand there faces is
 /// whatever the animation already had on it, and a [`Pin`](crate::nodes::Pin)
-/// after this node is what authors that orientation. `twist` is the one roll
-/// the solve offers, because it is a direction the target does not see: the
-/// middle joint about the bone that leads to the end.
+/// after this node is what authors that orientation.
+///
+/// The one roll the two bone directions leave the middle joint free is
+/// [`Ik2Bone::orientation`]: the joint's world basis turns about the bone that
+/// leads to the end until it faces that orientation as closely as it can. An
+/// orientation of a target bone (`{ "joint": "Target" }`) is how an author
+/// says which way the limb faces there, and it carries the end joint with it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ik2Bone {
     pub root: usize,
@@ -33,10 +38,11 @@ pub struct Ik2Bone {
     pub end: usize,
     pub target: Anchor,
     pub pole: Pole,
-    /// How far the middle joint is rolled about the bone from the middle
-    /// joint to the end, in radians, right-handed about that direction.
-    /// Nothing the target asked for moves: the end rides round the bone.
-    pub twist: Option<Track<f32>>,
+    /// Which way the middle joint faces, as far as the solved bones leave its
+    /// roll free: the basis the middle joint's world transform is turned as
+    /// close to as the two bone directions allow. A target bone's own world
+    /// orientation is `Orientation::Joint`.
+    pub orientation: Option<Orientation>,
     pub emit: Option<String>,
 }
 
@@ -118,19 +124,23 @@ impl Node for Ik2Bone {
                 limb.lower,
                 1.0,
             )?;
-            // The roll about the bone, when asked for: a turn of the middle
-            // joint about the direction it now points, which carries the end
-            // joint round the bone without moving it off the target.
-            let middle_rotation = match &self.twist {
-                Some(twist) => {
-                    let angle = twist.at(time);
-                    if angle == 0.0 {
+            // The roll the two directions leave the middle joint free: turn
+            // it about the bone that leads to the end, as far as the
+            // orientation asks, so the limb faces it without moving the end
+            // off its mark.
+            let middle_rotation = match &self.orientation {
+                None => middle_rotation,
+                Some(orientation) => {
+                    let turned = JointPose {
+                        rotation: usd(middle_rotation),
+                        ..middle_local
+                    };
+                    let current = Mat3::from_mat4(root_world * turned.matrix());
+                    let wanted = orientation_basis(orientation, self.middle, &input, &pose, time)?;
+                    let angle = best_roll(current, wanted, limb.lower);
+                    if angle.abs() <= 1.0e-7 {
                         middle_rotation
                     } else {
-                        let turned = JointPose {
-                            rotation: usd(middle_rotation),
-                            ..middle_local
-                        };
                         turn(
                             rig,
                             self.middle,
@@ -140,7 +150,6 @@ impl Node for Ik2Bone {
                         )?
                     }
                 }
-                None => middle_rotation,
             };
             let middle_world = root_world
                 * JointPose {
@@ -174,5 +183,53 @@ impl Node for Ik2Bone {
             );
         }
         Ok(output)
+    }
+}
+
+/// The roll about `axis` that turns `current` closest to `wanted`: the turn
+/// that maximises the sum, over the three columns, of the turned column's dot
+/// with the wanted one. A turn about `axis` leaves each column's component
+/// along the axis alone, so only the spin in the plane across it is in play
+/// and the best angle is one `atan2`.
+fn best_roll(current: Mat3, wanted: Mat3, axis: Vec3) -> f32 {
+    let axis = axis.normalize_or_zero();
+    if axis.length_squared() < 0.5 {
+        return 0.0;
+    }
+    let (mut spin, mut along) = (0.0_f32, 0.0_f32);
+    for (column, goal) in current
+        .to_cols_array_2d()
+        .iter()
+        .zip(wanted.to_cols_array_2d().iter())
+    {
+        let column = Vec3::from_array(*column);
+        let goal = Vec3::from_array(*goal);
+        along += column.dot(goal) - axis.dot(column) * axis.dot(goal);
+        spin += axis.cross(column).dot(goal);
+    }
+    spin.atan2(along)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::best_roll;
+    use glam::{Mat3, Quat, Vec3};
+
+    #[test]
+    fn best_roll_turns_a_basis_onto_the_one_it_matches() {
+        let current = Mat3::IDENTITY;
+        let axis = Vec3::Z;
+        let angle = 0.7_f32;
+        let wanted = Mat3::from_quat(Quat::from_axis_angle(axis, angle)) * current;
+        assert!((best_roll(current, wanted, axis) - angle).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn best_roll_is_nothing_when_no_turn_about_the_axis_would_help() {
+        // A wanted basis tilted about X: no turn about Z brings the two any
+        // closer, so the roll stays where it is.
+        let current = Mat3::IDENTITY;
+        let wanted = Mat3::from_quat(Quat::from_axis_angle(Vec3::X, 0.7));
+        assert!(best_roll(current, wanted, Vec3::Z).abs() < 1.0e-5);
     }
 }

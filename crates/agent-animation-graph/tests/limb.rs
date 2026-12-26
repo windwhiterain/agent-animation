@@ -163,30 +163,34 @@ fn a_pin_reference_keeps_the_hand_where_the_clip_held_it() {
 }
 
 #[test]
-fn twist_rolls_the_middle_about_its_bone_and_moves_nothing() {
+fn an_orientation_rolls_the_middle_about_its_bone_and_moves_nothing() {
     let plain = compose(ARM);
     let quarter = std::f32::consts::FRAC_PI_2;
-    let twisted = compose(&format!(
+    let a = plain.animation().pose(plain.rig(), 0.0);
+    let bone = (a.world[3].w_axis.truncate() - a.world[2].w_axis.truncate()).normalize();
+    // The orientation a quarter turn around the forearm from the solved one:
+    // the roll the two bone directions leave the middle joint free.
+    let turned = Mat3::from_quat(Quat::from_axis_angle(bone, quarter)) * basis(a.world[2]);
+    let columns = turned.to_cols_array_2d();
+    let rolled = compose(&format!(
         r#", {{ "id": "arm", "type": "ik_2bone", "input": "hold",
       "root": "Upper", "middle": "Elbow", "end": "Wrist",
       "target": {{ "point": [0.15, 0.0, 0.88] }},
       "pole": {{ "direction": [0.0, 1.0, 0.0] }},
-      "twist": {quarter} }}"#
+      "orientation": {{ "world": [{:?}, {:?}, {:?}] }} }}"#,
+        columns[0], columns[1], columns[2]
     ));
-    let a = plain.animation().pose(plain.rig(), 0.0);
-    let b = twisted.animation().pose(twisted.rig(), 0.0);
+    let b = rolled.animation().pose(rolled.rig(), 0.0);
     // The wrist did not move: the roll is a direction the target cannot see.
     assert!(
         close(a.world[3].w_axis.truncate(), b.world[3].w_axis.truncate()),
-        "twist moved the wrist from {:?} to {:?}",
+        "the orientation moved the wrist from {:?} to {:?}",
         a.world[3].w_axis.truncate(),
         b.world[3].w_axis.truncate()
     );
     assert!(close(b.world[3].w_axis.truncate(), TARGET));
     // The root is untouched; the forearm is turned a quarter about its bone.
     assert!(close_basis(basis(a.world[1]), basis(b.world[1])));
-    let bone = (b.world[3].w_axis.truncate() - b.world[2].w_axis.truncate()).normalize();
-    let turned = Mat3::from_quat(Quat::from_axis_angle(bone, quarter)) * basis(a.world[2]);
     assert!(
         close_basis(basis(b.world[2]), turned),
         "the forearm faces {:?}, not {:?}",
@@ -196,4 +200,37 @@ fn twist_rolls_the_middle_about_its_bone_and_moves_nothing() {
     // The hand rides round with the forearm: its own local rotation is still
     // the clip's identity.
     assert_eq!(b.local[3].rotation, [1.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn a_target_bone_says_which_way_the_middle_joint_faces() {
+    // `Base` is the target bone: its own world orientation is the identity at
+    // every time, so the elbow is rolled as close to the clip's rest facing
+    // as the two solved directions allow — the trace of the basis, the sum of
+    // its columns' dots with the identity's, is as large as a roll can make it.
+    let plain = compose(ARM);
+    let graph = format!(
+        r#"{ARM},
+            {{ "id": "face", "type": "ik_2bone", "input": "hold",
+               "root": "Upper", "middle": "Elbow", "end": "Wrist",
+               "target": {{ "point": [0.15, 0.0, 0.88] }},
+               "pole": {{ "direction": [0.0, 1.0, 0.0] }},
+               "orientation": {{ "joint": "Base" }} }}"#
+    );
+    let solved = compose(&graph);
+    let a = plain.animation().pose(plain.rig(), 0.0);
+    let b = solved.animation().pose(solved.rig(), 0.0);
+    assert!(close(a.world[3].w_axis.truncate(), b.world[3].w_axis.truncate()));
+    let fit = |matrix: Mat4| {
+        let columns = Mat3::from_mat4(matrix).to_cols_array_2d();
+        columns[0][0] + columns[1][1] + columns[2][2]
+    };
+    assert!(
+        fit(b.world[2]) >= fit(a.world[2]) - 1.0e-4,
+        "the target bone did not turn the elbow closer to its facing: {:?} against {:?}",
+        Mat3::from_mat4(b.world[2]).to_cols_array(),
+        Mat3::from_mat4(a.world[2]).to_cols_array()
+    );
+    // The wrist is still at the target and the hand still rides the forearm.
+    assert!(close(b.world[3].w_axis.truncate(), TARGET));
 }

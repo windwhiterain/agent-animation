@@ -6,6 +6,7 @@ pub mod camera;
 pub mod commands;
 pub mod corner;
 pub mod describe;
+pub mod frame;
 pub mod jumps;
 pub mod layers;
 pub mod measure;

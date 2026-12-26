@@ -55,9 +55,9 @@ pub use animation::{Animation, CurveComponent, CurveOrigin, CurveSummary, Pose};
 pub use bake::{BakeReport, bake};
 pub use cache::{Cache, DEFAULT_CAPACITY, Entry};
 pub use config::{
-    AnchorConfig, AxisConfig, BlendConfig, Ease, GraphConfig, IkBendGuideConfig, IkComponentConfig,
-    IkConstraintConfig, IkLimitConfig, IkParameterConfig, IkTargetConfig, MixClipConfig,
-    NodeConfig, OrientationConfig, PoleConfig, Times,
+    AnchorConfig, AxisConfig, BlendConfig, BoneJointConfig, Ease, GraphConfig,
+    IkBendGuideConfig, IkComponentConfig, IkConstraintConfig, IkLimitConfig, IkParameterConfig,
+    IkTargetConfig, MixClipConfig, NodeConfig, OrientationConfig, PoleConfig, Times,
 };
 pub use controllers::{Controllers, world_basis, world_position};
 pub use delta::{Delta, JointDelta};

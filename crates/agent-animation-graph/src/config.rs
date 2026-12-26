@@ -112,6 +112,39 @@ pub enum NodeConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skeleton: Option<String>,
     },
+    /// A skeleton the graph authors itself — one or more joints and the
+    /// keyed curves they move on — brought in as a flow of its own, the way an
+    /// `import` brings an asset, except that no file is read: it is a value of
+    /// the graph. It can be merged with a character's flow, moved, turned,
+    /// pinned and anchored like any joint, addressed as `<node id>:<joint>`.
+    ///
+    /// One joint is written `joint` with `at`/`basis` (and `translation` /
+    /// `rotation` / `scale` keys); several are written `joints`, each with an
+    /// optional `parent` naming a joint before it in the list. `at`/`basis`
+    /// are the rest transform in the parent's frame — in the world for a root.
+    Bone {
+        id: String,
+        /// One joint's name, with `at`/`basis`/its keyed components.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        joint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<[f32; 3]>,
+        /// Which way the joint faces: its rest linear map as three columns in
+        /// the parent's frame (the identity when left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<[[f32; 3]; 3]>,
+        /// The single joint's keyed components: `[time, value]` keys, in the
+        /// joint's own frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        translation: Option<Vec<(f64, [f32; 3])>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<Vec<(f64, [f32; 4])>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<Vec<(f64, [f32; 3])>>,
+        /// Several joints: names, parents and their rest transforms and keys.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        joints: Vec<BoneJointConfig>,
+    },
     /// Merge two scene flows into one: the first input's joints followed by
     /// the second's, one animation holding both inputs' tracks and the union
     /// of their ranges.
@@ -189,11 +222,12 @@ pub enum NodeConfig {
         end: String,
         target: AnchorConfig,
         pole: PoleConfig,
-        /// How far the middle joint is rolled about the bone leading to the
-        /// end, in radians. The end's own orientation is not the solve's: a
-        /// `pin` after this node authors it.
+        /// Which way the middle joint faces, as far as the solved bones leave
+        /// it free: the roll about the bone leading to the end is chosen to
+        /// match this orientation as closely as it can. A target bone's own
+        /// world orientation is written `{ "joint": "Target" }`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        twist: Option<Track<f32>>,
+        orientation: Option<OrientationConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emit: Option<String>,
     },
@@ -269,6 +303,35 @@ pub enum NodeConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+}
+
+/// One joint of a `bone` node: its name, the joint it hangs off inside the
+/// same node, its rest transform and the keys its components move on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoneJointConfig {
+    /// The joint's name.
+    pub joint: String,
+    /// The joint of the same node this one hangs off; a root when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Where the joint's origin sits in its parent's frame (in the world for
+    /// a root) when no curve moves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f32; 3]>,
+    /// Which way it faces: its rest linear map as three columns, in its
+    /// parent's frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<[[f32; 3]; 3]>,
+    /// Keyed local translation: `[time, [x, y, z]]` keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<Vec<(f64, [f32; 3])>>,
+    /// Keyed local rotation, as `[time, [w, x, y, z]]` keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Vec<(f64, [f32; 4])>>,
+    /// Keyed local scale: `[time, [x, y, z]]` keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Vec<(f64, [f32; 3])>>,
 }
 
 /// A place in the world a node anchors on.
@@ -708,6 +771,7 @@ impl NodeConfig {
     pub fn id(&self) -> &str {
         match self {
             Self::Import { id, .. }
+            | Self::Bone { id, .. }
             | Self::Merge { id, .. }
             | Self::Mix { id, .. }
             | Self::Freeze { id, .. }
@@ -726,7 +790,7 @@ impl NodeConfig {
     /// or `mix` node (whose inputs are its `inputs` list).
     pub fn input(&self) -> Option<&str> {
         match self {
-            Self::Import { .. } | Self::Merge { .. } | Self::Mix { .. } => None,
+            Self::Import { .. } | Self::Bone { .. } | Self::Merge { .. } | Self::Mix { .. } => None,
             Self::Freeze { input, .. }
             | Self::Move { input, .. }
             | Self::Turn { input, .. }
@@ -758,7 +822,7 @@ impl NodeConfig {
                 fixed: Some(*at),
                 ..TimeReads::default()
             },
-            Self::Pin { orientation, .. } => TimeReads {
+            Self::Pin { orientation, .. } | Self::Ik2Bone { orientation, .. } => TimeReads {
                 first: matches!(orientation, Some(OrientationConfig::Reference)),
                 ..TimeReads::default()
             },
@@ -796,7 +860,7 @@ impl NodeConfig {
     /// a `merge` or a `mix`, and the one `input` for a step.
     pub fn inputs(&self) -> Vec<&str> {
         match self {
-            Self::Import { .. } => Vec::new(),
+            Self::Import { .. } | Self::Bone { .. } => Vec::new(),
             Self::Merge { inputs, .. } => inputs.iter().map(String::as_str).collect(),
             Self::Mix { inputs, .. } => inputs.iter().map(String::as_str).collect(),
             _ => self.input().into_iter().collect(),
@@ -807,6 +871,7 @@ impl NodeConfig {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Import { .. } => "import",
+            Self::Bone { .. } => "bone",
             Self::Merge { .. } => "merge",
             Self::Mix { .. } => "mix",
             Self::Freeze { .. } => "freeze",
@@ -821,12 +886,60 @@ impl NodeConfig {
         }
     }
 
+    /// The joints a `bone` node authors: its `joints` list when written, or
+    /// the one `joint` with the node's own `at`/`basis` and keys.
+    pub fn bone_joints(&self) -> Result<Vec<BoneJointConfig>, GraphError> {
+        let Self::Bone {
+            id,
+            joint,
+            at,
+            basis,
+            translation,
+            rotation,
+            scale,
+            joints,
+        } = self
+        else {
+            return Err(GraphError::Config(format!(
+                "{} node {} is not a bone",
+                self.kind(),
+                self.id()
+            )));
+        };
+        if !joints.is_empty() {
+            if joint.is_some()
+                || at.is_some()
+                || basis.is_some()
+                || translation.is_some()
+                || rotation.is_some()
+                || scale.is_some()
+            {
+                return Err(GraphError::Config(format!(
+                    "bone node {id} writes both joint and joints; write one or the other"
+                )));
+            }
+            return Ok(joints.clone());
+        }
+        let name = joint.clone().ok_or_else(|| {
+            GraphError::Config(format!("bone node {id} needs a joint or a joints list"))
+        })?;
+        Ok(vec![BoneJointConfig {
+            joint: name,
+            parent: None,
+            at: *at,
+            basis: *basis,
+            translation: translation.clone(),
+            rotation: rotation.clone(),
+            scale: scale.clone(),
+        }])
+    }
+
     /// Build a step node for `rig`. `import`, `merge` and `mix` change which
     /// flow a step reads rather than writing a delta, so the graph runs them
     /// itself.
     pub fn build(&self, rig: &Rig) -> Result<Box<dyn Node>, GraphError> {
         Ok(match self {
-            Self::Import { .. } | Self::Merge { .. } | Self::Mix { .. } => {
+            Self::Import { .. } | Self::Bone { .. } | Self::Merge { .. } | Self::Mix { .. } => {
                 return Err(GraphError::Config(format!(
                     "{} node {} does not build against one rig",
                     self.kind(),
@@ -909,7 +1022,7 @@ impl NodeConfig {
                 end,
                 target,
                 pole,
-                twist,
+                orientation,
                 emit,
                 ..
             } => Box::new(Ik2Bone {
@@ -918,7 +1031,10 @@ impl NodeConfig {
                 end: joint(rig, end)?,
                 target: target.resolve(rig)?,
                 pole: pole.resolve(rig)?,
-                twist: twist.clone(),
+                orientation: orientation
+                    .as_ref()
+                    .map(|orientation| orientation.resolve(rig))
+                    .transpose()?,
                 emit: emit.clone(),
             }),
             Self::IkGeneral {

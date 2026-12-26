@@ -47,6 +47,7 @@ impl Server {
                 "server": "agent-animation-daemon",
             })),
             "describe" => commands::describe(&args),
+            "frame" => commands::frame(&args, &mut self.cache),
             "measure" => commands::measure(&args),
             "jumps" => commands::jumps(&args),
             "layers" => commands::layers(&args, &mut self.cache),

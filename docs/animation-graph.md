@@ -252,6 +252,7 @@ the limb it solves.
 | Node | What it does |
 |---|---|
 | `import` | Brings one asset's scene into the graph: its skeleton (the named prim path, or the first animated skeleton), its clip animation, and the axis rules beside the asset. The only node that names an asset path. |
+| `bone` | A skeleton the graph authors itself — one joint or several, no asset file. One joint is `joint` with `at` (position) and `basis` (linear map, three columns); several are `joints`, each with an optional `parent` naming a joint before it in the list and its `at`/`basis` in that parent's frame (the world for a root). Each joint's `translation`, `rotation` (`[time, [w, x, y, z]]`) and `scale` carry optional `[time, value]` keys — the clip curves the joint moves on, in its own frame; with no keys a component holds its rest value. A source flow like `import`'s, merged into a rig and addressed as `<node id>:<joint>`; move it, turn it, pin to it, solve toward it, or name it as an `orientation`'s `{ "joint": … }` target bone. A one-joint part whose joint is called `Camera` is also what `graph_camera` shoots through: a camera bone without `camera_add`. |
 | `merge` | Merges two scene flows into one: the first input's joints followed by the second's (the second skeleton's `to_world` folded into its roots), one animation holding both inputs' tracks and the union of their ranges, and the list of imported `Part`s the merged rig is made of. Every part's joints are addressable as `<import id>:<joint>`, which disambiguates two characters with the same joint names. |
 | `mix` | The editor: cuts a stretch of each input clip, places the cuts on one output clock (optionally stretched) and blends them, in the order written, into one clip of its own — the stretch the cuts cover, which the flow carries as its `span` so a node after it reads only those times. The first input is what plays where no cut covers the time inside that stretch; a cut's `blend` window is how it eases in over what is under it. |
 | `freeze` | Keys every joint, at every sampled time, with the pose the animation has at one time. What a motion is built on when it starts from a stand rather than from the clip's own movement. |
@@ -260,7 +261,7 @@ the limb it solves.
 | `pivot` | Turns a joint's whole world transform about a point elsewhere — a heel about the ball of the foot. |
 | `pin` | Holds a joint's world position, its world orientation, or both, whatever its parents do. |
 | `aim` | Swings a joint's stick toward a world direction, keeping the twist its parent gives it. |
-| `ik_2bone` | Solves a two-bone limb so its end sits at a target and its middle joint is pushed toward a pole. It turns the `root` and the `middle`; the end joint keeps the orientation the animation has on it, so a hand's facing is a `pin` (or `aim`) after the node — and `twist` is the roll of the middle joint about its bone. |
+| `ik_2bone` | Solves a two-bone limb so its end sits at a target and its middle joint is pushed toward a pole. It turns the `root` and the `middle`; the end joint keeps the orientation the animation has on it, so a hand's facing is a `pin` (or `aim`) after the node — and the `middle`'s roll about its bone is chosen to match an `orientation` (a target bone's own world orientation is `{ "joint": "Target" }`). |
 | `ik_general` | Optimizes configured joint-local translation, rotation and scale components against weighted world targets, subject to world constraints and joint limits, by an interior-point method. A parameter may be one joint or a chain of adjacent joints moved as one rigid unit. |
 | `blendshape` | Keys blend shape channel weights. A name is a channel of the clip's `blendShapes` list (its full path, whose track is the weight written) or an alias of the asset's sidecar (`jawOpen`), which drives one channel or several, each at a `base` — where the channel sits when the alias is 0, its rest weight — plus the alias's `scale` times the track. Two names that share a channel add their weights on it. `from` names a file of more of the same tracks, for a list too long for the graph file. Every channel it does not name keeps the weight the clip's rest sample carries. |
 
@@ -271,8 +272,8 @@ table has is an error that names the nearest — the way `UnknownJoint` does. `d
 records the face: what the asset carries, the alias table, and what is still to build.
 
 An anchor is a fixed world point, a world point over time, a place in a joint's own frame, a joint of
-the animation the node reads, or a handle a previous node handed on. Every node but `import` writes
-its `input` — `inputs` for `merge` — and every node writes an `id`. A world point over time is
+the animation the node reads, or a handle a previous node handed on. Every node but `import` and
+`bone` writes its `input` — `inputs` for `merge` — and every node writes an `id`. A world point over time is
 `path`, written like any other track: the bare point, or its `[time, point]` keys. A place in a
 joint's frame is `frame` — the joint's world transform applied to an offset — so a target written in
 the pelvis' axes turns with the body through a flip and stays put relative to it. A joint of the
@@ -314,10 +315,12 @@ reach leaves the limb straight, pointing at it. It writes the rotations of its `
 `middle` and no others: the end joint is the point the solve aims at, not a joint it turns, so a
 hand the limb carries still faces whatever the clip's own rotation gave it. Authoring that facing is
 not IK — a `pin` with an `orientation` (or an `aim`) placed after the node sets it, and leaves the
-wrist where the solve put it. `twist` is the one roll the solve does offer, because no target can
-see it: an angle in radians about the bone from the middle joint to the end, which turns the middle
-joint (and the end with it) about that bone without moving the end off its mark. A limb whose roll
-is inherited says 0, the same as leaving `twist` out.
+wrist where the solve put it. The one roll the two bone directions leave the middle joint free is
+the node's `orientation`: the joint's world basis turns about the bone that leads to the end, as
+far as it takes to face that orientation, without moving the end off its mark. A target bone's own
+orientation is `{ "joint": "Target" }`; `{ "world": [...] }` names a basis, `"reference"` the clip's
+first sampled facing, and a controller its handle's basis. A limb whose roll is inherited leaves
+`orientation` out.
 
 `ik_general` is a constraint solver. What it minimizes is the loss: the sum of weighted squared
 residuals. A position target contributes three world-space differences, an orientation target
@@ -952,6 +955,19 @@ The daemon's `render_clip` command is still how a motion is looked at: it render
 H.264 file, through the asset's camera bone when it has one and through a fixed camera framed on
 the whole motion otherwise; `render_still` renders one PNG through the same warm renderer.
 
+### Reading one frame
+
+`frame` answers the evaluated pose a picture is drawn from, without drawing one. For an `asset`'s
+clip or a `graph` at one `time` (composed on demand, as a still is) it gives every joint's
+`local` pose — translation, rotation as `(w, x, y, z)`, scale — and its `world` transform:
+translation, rotation, scale and `basis`, the world linear map as its three columns, the form an
+`orientation` target's `world` takes. It also carries every blend shape weight of the clip, the
+clip's `range`, and the node cache counters. `joint` narrows the answer to the joints named — a
+path, a short name, or `<import id>:<short>` for a merged graph — and `channel` to those blend
+shape channels; `skinning: true` adds the `world * inverse(bind)` matrices the renderer uploads.
+`python/agent_animation_frame.py` reads the answer by name: `position`, `basis`, `axis`, `local`,
+`weight`, `distance`, `direction`.
+
 ### Building a graph in Python
 
 Hand-writing the JSON is fine for a graph of three nodes and painful for one of forty.
@@ -982,10 +998,15 @@ ag.save(graph, "squat.json")
 client.run_graph(graph=graph, out="baked.usdc")
 ```
 
-A node's fields are the JSON ones above — an `import` names its `asset`, a `merge` and a `mix` name
-their `inputs`, every other node takes one `input` — and the daemon validates them, naming the
-node it refused. What the module adds instead is the vocabulary a field's *value* is written in, so
-that a value is built once and cannot be misspelled: `point`, `path`, `joint`, `frame`, `controller`,
+A node's fields are the JSON ones above — an `import` names its `asset`, a `bone` names its `joint`
+or `joints` (and their `at`/`basis` and keys), a `merge` and a `mix` name their `inputs`, every
+other node takes one `input` — and the daemon validates them, naming the node it refused. What the
+module adds instead is the vocabulary a field's *value* is written in, so that a value is built
+once and cannot be misspelled: `bone` and `bone_joint` for the node's own fields (a source node
+the graph authors a skeleton with: no asset, merged in and addressed as `<id>:<joint>` — a target
+bone, or a camera bone for a graph that shoots through it; `bone_joint` is one of its joints, with
+its `parent` and its keyed `translation`/`rotation`/`scale`); `point`, `path`, `joint`, `frame`,
+`controller`,
 `reference`, `world`, `local`, `direction`, `toward` and `track` for anchors, axes, poles and
 values over time; `clip` for one cut of a `mix`; `parameter` and `chain` for `ik_general`
 parameters, `position_target`/`orientation_target` for its targets,
@@ -996,7 +1017,7 @@ parameters, `position_target`/`orientation_target` for its targets,
 
 Over the document: `ag.check(graph)` refuses what the graph itself has to hold — an id used twice,
 a read naming no node, a cycle, a `mix` cut that is not one of the mix's inputs, an `import` with
-no asset, a `times` that is not a span. `ag.node(graph, id)` is that node's dict as the graph
+no asset, a `bone` with no joint (or both `joint` and `joints`), a `times` that is not a span. `ag.node(graph, id)` is that node's dict as the graph
 holds it, `ag.ancestors(graph, id)` every id it reads, and `ag.until(graph, id)` the graph cut
 down to them — the same part `run_graph(..., node=id)` composes. `ag.to_json`, `ag.save` and
 `ag.load` are the file form, so what a script builds and what it writes to `graph.json` are the
