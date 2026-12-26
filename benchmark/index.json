@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-26T10:03:16.205411+00:00",
+  "generated_at": "2026-12-26T13:41:20.345429+00:00",
   "entries": [
     {
       "model": "current-system",
@@ -56,10 +56,10 @@
       "video": "models/deepseek-flash/topics/bro-storyboard/video/animation.mp4",
       "manifest": "models/deepseek-flash/topics/bro-storyboard/result.json",
       "status": "complete",
-      "run_id": "20261226T100300.252207Z",
-      "created_at": "2026-12-26T10:03:16.020598+00:00",
-      "video_bytes": 812441,
-      "video_sha256": "6b161971de70f6eb9f0fc2868b86a94d7e81a50756d85ae0cd4c678274b7b51b"
+      "run_id": "20261226T134101.809001Z",
+      "created_at": "2026-12-26T13:41:20.229179+00:00",
+      "video_bytes": 856148,
+      "video_sha256": "085d3f8e04a38b7393384f560cc602a8f67ff8570fadda9e71df8d3019b61c61"
     },
     {
       "model": "legacy-import",

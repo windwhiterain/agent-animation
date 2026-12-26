@@ -13,7 +13,7 @@ use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_animation::{Character, Evaluation};
-use agent_animation_graph::{Graph as Composed, Stack, Window};
+use agent_animation_graph::{Cache, Graph as Composed, Stack, Window};
 use agent_animation_render::{
     BoneLines, BoneStyle, CurveLines, SkinRenderer, name_matches,
 };
@@ -120,6 +120,9 @@ struct Loaded {
     curves: CurveLines,
     resources: Resources,
     diagnostics: Vec<String>,
+    /// What the node cache answered and what this composition had to solve.
+    cache_hits: usize,
+    cache_misses: usize,
 }
 
 impl Loaded {
@@ -243,7 +246,7 @@ impl RenderService {
         }
     }
 
-    pub fn render_still(&mut self, args: &Args) -> Result<Value, String> {
+    pub fn render_still(&mut self, args: &Args, cache: &mut Cache) -> Result<Value, String> {
         let out = args.required_string("out", "render_still")?;
         let shot = shot(args, 960, 720)?;
         let asked = args.f64("time")?;
@@ -251,7 +254,8 @@ impl RenderService {
         // (`compose_at` pulls the chain an `ik_general` warm start depends on);
         // without a time the whole clock is composed to find the clip's middle.
         let target = Target::parse(args, "render_still", asked.map(|time| vec![time]))?;
-        self.load(&target, shot.width, shot.height)?;
+        self.load(&target, shot.width, shot.height, cache, args.cache_enabled())?;
+        let (hits, misses) = self.cache_counters();
         let time = match asked {
             Some(time) => time,
             None => self
@@ -270,6 +274,7 @@ impl RenderService {
             "height": shot.height,
             "camera_bone": result.camera_bone,
             "diagnostics": result.diagnostics,
+            "cache": {"hits": hits, "misses": misses},
         });
         if let Some(skeleton) = result.skeleton {
             value["skeleton"] = skeleton;
@@ -280,11 +285,12 @@ impl RenderService {
         Ok(value)
     }
 
-    pub fn render_clip(&mut self, args: &Args) -> Result<Value, String> {
+    pub fn render_clip(&mut self, args: &Args, cache: &mut Cache) -> Result<Value, String> {
         let out = args.required_string("out", "render_clip")?;
         let shot = shot(args, 960, 720)?;
         let target = Target::parse(args, "render_clip", None)?;
-        self.load(&target, shot.width, shot.height)?;
+        self.load(&target, shot.width, shot.height, cache, args.cache_enabled())?;
+        let (hits, misses) = self.cache_counters();
         let loaded = self.loaded.as_ref().ok_or("the renderer loaded nothing")?;
         let (default_start, default_end) = loaded.range().ok_or("the clip has no stretch to play")?;
         let rate = loaded.rate;
@@ -333,6 +339,7 @@ impl RenderService {
             "step": step,
             "camera_bone": result.camera_bone,
             "diagnostics": result.diagnostics,
+            "cache": {"hits": hits, "misses": misses},
         });
         if let Some(skeleton) = result.skeleton {
             value["skeleton"] = skeleton;
@@ -341,6 +348,14 @@ impl RenderService {
             value["curves"] = curves;
         }
         Ok(value)
+    }
+
+    /// What the node cache answered and what it had to solve for the render
+    /// most recently loaded.
+    fn cache_counters(&self) -> (usize, usize) {
+        self.loaded
+            .as_ref()
+            .map_or((0, 0), |loaded| (loaded.cache_hits, loaded.cache_misses))
     }
 
     fn render_frames(
@@ -426,7 +441,14 @@ impl RenderService {
 
     /// Open what the command renders: an asset from its USD, or a graph
     /// composed into its animation (no USD is written for it).
-    fn load(&mut self, target: &Target, width: u32, height: u32) -> Result<(), String> {
+    fn load(
+        &mut self,
+        target: &Target,
+        width: u32,
+        height: u32,
+        cache: &mut Cache,
+        cached: bool,
+    ) -> Result<(), String> {
         let (modified, length) = match target {
             Target::Asset(asset) => {
                 let metadata = std::fs::metadata(asset).ok();
@@ -447,10 +469,12 @@ impl RenderService {
         if same {
             return Ok(());
         }
-        let playing = match target {
-            Target::Asset(asset) => {
-                Playing::Asset(Character::open(asset).map_err(|error| error.to_string())?)
-            }
+        let (playing, cache_hits, cache_misses) = match target {
+            Target::Asset(asset) => (
+                Playing::Asset(Character::open(asset).map_err(|error| error.to_string())?),
+                0,
+                0,
+            ),
             Target::Graph {
                 graph,
                 node,
@@ -458,25 +482,31 @@ impl RenderService {
                 ..
             } => {
                 // A still asked for one time composes only what that time
-                // needs when the graph's clock can answer it on its own; a
-                // clip, or a time its clock does not sample, composes the
-                // whole clock and is sampled through its curves.
-                let on_clock = demand.as_ref().is_some_and(|times| {
-                    graph.clock_times(&Window::all()).is_ok_and(|clock| {
-                        times
-                            .iter()
-                            .all(|time| clock.iter().any(|sample| (sample - time).abs() <= 1.0e-6))
-                    })
-                });
-                let composed = match (demand.as_ref(), on_clock) {
-                    (Some(times), true) => graph.compose_at(&Window::all(), node.as_deref(), times),
-                    _ => match node.as_deref() {
+                // needs — the keys around it, and the warm chain up to them —
+                // whenever the graph's clock can plan that (its times carry a
+                // step). A clip composes the whole clock once and is sampled
+                // through its curves.
+                let planned =
+                    demand.is_some() && graph.clock_times(&Window::all()).is_ok();
+                let composed = match (demand.as_ref(), planned, cached) {
+                    (Some(times), true, true) => {
+                        graph.compose_at_cached(&Window::all(), node.as_deref(), times, cache)
+                    }
+                    (Some(times), true, false) => {
+                        graph.compose_at(&Window::all(), node.as_deref(), times)
+                    }
+                    (_, _, true) => match node.as_deref() {
+                        Some(node) => graph.compose_until_cached(&Window::all(), node, cache),
+                        None => graph.compose_window_cached(&Window::all(), cache),
+                    },
+                    (_, _, false) => match node.as_deref() {
                         Some(node) => graph.compose_until(&Window::all(), node),
                         None => graph.compose_window(&Window::all()),
                     },
                 };
                 let stack = composed.map_err(|error| error.to_string())?;
-                Playing::Graph { stack }
+                let (hits, misses) = (stack.cache_hits(), stack.cache_misses());
+                (Playing::Graph { stack }, hits, misses)
             }
         };
         let mut skin = SkinRenderer::new();
@@ -519,6 +549,8 @@ impl RenderService {
             curves: CurveLines::new(4),
             resources,
             diagnostics,
+            cache_hits,
+            cache_misses,
         });
         Ok(())
     }

@@ -133,6 +133,15 @@ impl Args {
         }
     }
 
+    /// Whether a command may answer nodes from the daemon's node cache: on
+    /// unless the call said `"cache": false`.
+    pub fn cache_enabled(&self) -> bool {
+        match self.get("cache") {
+            None => true,
+            Some(_) => self.flag("cache"),
+        }
+    }
+
     /// The window over sampled times: `from`, `to`, `step`; `at` is shorthand
     /// for ending the run at that time.
     pub fn window(&self) -> Result<agent_animation_graph::Window, String> {

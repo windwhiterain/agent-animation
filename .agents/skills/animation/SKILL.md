@@ -53,15 +53,22 @@ first clip; without `eye`/`target`, frames the skeleton's rest bounds. Returns
   measurements. Each entry is in the tool's own text form, e.g.
   `height=["Hips:0"]`, `angle=["LLeg:LKnee:LFoot"]`, `channel=["AK_25_JawOpen"]`.
 - `jumps(asset, skeleton=None, from_time=None, to_time=None, step=None, threshold=None)` → joints whose speed changes abruptly.
-- `run_graph(graph, out=None, skeleton=None, node=None, from_time=None, to_time=None, step=None)` → compose a graph and, with `out`, bake it into a copy of its imported
+- `run_graph(graph, out=None, skeleton=None, node=None, from_time=None, to_time=None, step=None, cache=None)` → compose a graph and, with `out`, bake it into a copy of its imported
   asset. `graph` is a dict, JSON text or a path; `node` names the node to read
   the graph only as far as — only the nodes it reads are composed, and with
   `out` it is that node's clip that is baked. Returns the `run --json` report
-  (`times`, `range`, `layers`, `controllers`, `bake`).
+  (`times`, `range`, `layers`, `controllers`, `bake`, `cache`).
 - `layers(graph, layer=None, at_time=None, from_time=None, to_time=None, step=None, skeleton=None, node=None)` → per-layer summary and residuals; `node` reads the graph only as far as that node. `at_time` answers one time on its own: only the nodes and sampled times that time needs are solved — a pointwise node once, an `ik_general` with `warm_start` over the chain of sampled times up to it — and each layer of the answer carries `solved`, how many sampled times it was solved at. (Needs `step` on the graph's `times`; without it the whole clock is composed.)
-- `paths(graph, joint=None, controller=None, layer=None, view=None, out_png=None, from_time=None, to_time=None, step=None, skeleton=None, node=None)` →
+- `paths(graph, joint=None, controller=None, layer=None, view=None, out_png=None, from_time=None, to_time=None, step=None, skeleton=None, node=None, cache=None)` →
   trajectories as JSON, or draws them to `out_png` when given; `node` traces
-  that node's clip instead of the graph's last one.- `camera_add(asset, out, eye=None, target=None, yaw=None, pitch=None, distance=None, start=None, end=None)` → seed a camera bone into a copy; returns a
+  that node's clip instead of the graph's last one.
+- `layers`, `paths`, `run_graph`, `render_still` and `clip_video` answer a graph
+  from the daemon's node cache: a node is kept by its configuration, the flows
+  it reads and the times it is applied at, so an edited graph reuses every node
+  the edit did not touch. Each layer of `layers` / `run_graph` carries `cached`
+  and each answer a `cache: {hits, misses}`; pass `cache=False` to compose from
+  scratch.
+- `camera_add(asset, out, eye=None, target=None, yaw=None, pitch=None, distance=None, start=None, end=None)` → seed a camera bone into a copy; returns a
   report with `skeleton`, `clip`, `keyed_at`, `eye`.
 - `camera_info(asset)` → a report of the camera bone an asset has
   (`has_camera`, and its `skeleton`, `joint`, `clip`, `key_times`, `plays`).

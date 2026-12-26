@@ -76,7 +76,10 @@ ordinary dict and list operations: `client.run_graph(graph=graph)`.
 `track`, `clip`, `controller`, `position_target`, `axes_limit` …) plus `check`, `node`,
 `ancestors`, `until`, `save` and `load` over the document. `layers`, `paths`, `run_graph` and the
 render commands take `node=<id>`: the graph is read only as far as that node, which is how one
-node of the graph is looked at on its own.
+node of the graph is looked at on its own. The daemon also caches each node's answer by its
+configuration, its inputs and the times it is applied at, so a graph edited near its end composes
+only what changed: `layers` and `run_graph` mark each layer `cached` and count `cache: {hits,
+misses}` (`cache: false` composes from scratch).
 
 From a shell, `python3 python/agent_animation_cli.py '{"name":"describe","args":{"asset":"..."}}'`
 sends one JSON command to the same daemon. The topic's render command is:

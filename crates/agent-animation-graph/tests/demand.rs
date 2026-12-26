@@ -201,10 +201,9 @@ fn a_solve_that_carries_nothing_between_times_is_answered_at_one_time() {
 }
 
 #[test]
-fn a_freeze_off_the_grid_pulls_its_input_whole() {
+fn a_freeze_off_the_grid_reads_the_keys_around_it() {
     // `freeze` at 0.5 reads a pose the animation has between two sampled
-    // times: a spline read of the dense clip, so the node it reads is
-    // composed on its whole grid.
+    // times: a spline read, which reads the keys 0, 1 and 2 and nothing else.
     let graph = graph(&format!(
         r#"{HOLD},
             {{ "id": "up", "type": "move", "input": "hold", "joint": "J0",
@@ -215,8 +214,8 @@ fn a_freeze_off_the_grid_pulls_its_input_whole() {
     assert_eq!(
         applied(&demand),
         vec![
-            ("hold", vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
-            ("up", vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            ("hold", vec![0.0, 1.0, 2.0]),
+            ("up", vec![0.0, 1.0, 2.0]),
             ("still", vec![4.0]),
         ]
     );
@@ -286,9 +285,9 @@ fn a_mix_pulls_the_times_its_cuts_read() {
 }
 
 #[test]
-fn a_stretched_cut_off_the_grid_pulls_the_whole_clip_it_cuts() {
+fn a_stretched_cut_off_the_grid_reads_the_keys_around_the_cut() {
     // Stretch 2 maps output 4 to the branch's 3.5 — between sampled times, so
-    // the branch it cuts is composed whole.
+    // the branch is composed at the keys 3.5 is read out of: 2, 3, 4 and 5.
     let graph = graph(&format!(
         r#"{HOLD},
             {{ "id": "up", "type": "move", "input": "hold", "joint": "J0",
@@ -297,21 +296,43 @@ fn a_stretched_cut_off_the_grid_pulls_the_whole_clip_it_cuts() {
                "clips": [ {{ "input": "up", "from": 2.0, "to": 4.0, "at": 1.0, "stretch": 2.0 }} ] }}"#
     ));
     let demand = at(&graph, 4.0);
-    let times = applied(&demand);
-    assert_eq!(times[1], ("up", vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+    assert_eq!(
+        applied(&demand),
+        vec![
+            ("hold", vec![2.0, 3.0, 4.0, 5.0]),
+            ("up", vec![2.0, 3.0, 4.0, 5.0]),
+        ]
+    );
     let all = whole(&graph);
     assert!(same_pose(&demand, &all, 4.0));
 }
 
 #[test]
-fn a_time_the_clock_does_not_sample_is_an_error() {
-    let graph = graph(HOLD);
-    let error = graph
-        .compose_at_with(&Window::all(), None, &[4.5], sources())
-        .expect_err("the clock steps by 1");
-    let said = error.to_string();
-    assert!(said.contains("4.5"), "the error says {said}");
-    assert!(said.contains("0..6 by 1"), "the error says {said}");
+fn a_time_between_samples_is_answered_from_the_keys_around_it() {
+    // The clock steps by 1; 4.5 falls between 4 and 5, so the target is
+    // composed at 3, 4, 5 and 6 — the keys a curve reads 4.5 out of — and the
+    // pose at 4.5 is the one the whole composition gives there.
+    let graph = graph(&format!(
+        r#"{HOLD},
+            {{ "id": "up", "type": "move", "input": "hold", "joint": "J0",
+               "by": [[0.0, [0.0, 0.0, 0.0]], [6.0, [0.0, 5.0, 0.0]]] }}"#
+    ));
+    let demand = at(&graph, 4.5);
+    assert_eq!(demand.times(), &[4.5]);
+    assert_eq!(
+        applied(&demand),
+        vec![
+            ("hold", vec![3.0, 4.0, 5.0, 6.0]),
+            ("up", vec![3.0, 4.0, 5.0, 6.0]),
+        ]
+    );
+    let all = whole(&graph);
+    assert!(same_pose(&demand, &all, 4.5));
+    // Before the first key or after the last the clip is held, so the one key
+    // is the whole answer.
+    let after = at(&graph, 6.5);
+    assert_eq!(applied(&after).first(), Some(&("hold", vec![6.0])));
+    assert!(same_pose(&after, &all, 6.5));
 }
 
 #[test]

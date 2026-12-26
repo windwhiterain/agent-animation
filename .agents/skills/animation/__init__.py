@@ -673,6 +673,7 @@ def layers(
     step: float | None = None,
     skeleton: str | None = None,
     node: str | None = None,
+    cache: bool | None = None,
 ) -> dict[str, Any]:
     """What each layer of a graph wrote, moved, turned and asked for.
 
@@ -692,6 +693,8 @@ def layers(
         arguments["skeleton"] = skeleton
     if node is not None:
         arguments["node"] = str(node)
+    if cache is not None:
+        arguments["cache"] = bool(cache)
     return _call("layers", **arguments)
 
 
@@ -707,6 +710,7 @@ def paths(
     step: float | None = None,
     skeleton: str | None = None,
     node: str | None = None,
+    cache: bool | None = None,
 ) -> Any:
     """Where a joint or controller is at every sampled time; optionally a PNG.
 
@@ -734,6 +738,8 @@ def paths(
         arguments["joint"] = joints
     if controllers:
         arguments["controller"] = controllers
+    if cache is not None:
+        arguments["cache"] = bool(cache)
     output_png = _resolve(out_png) if out_png else None
     if output_png:
         output_png.parent.mkdir(parents=True, exist_ok=True)
@@ -771,6 +777,7 @@ def run_graph(
     from_time: float | None = None,
     to_time: float | None = None,
     step: float | None = None,
+    cache: bool | None = None,
 ) -> dict[str, Any]:
     """Compose a graph (a dict, JSON text, or file path) and optionally bake a copy.
 
@@ -790,6 +797,8 @@ def run_graph(
         arguments["out"] = str(output)
     if skeleton:
         arguments["skeleton"] = skeleton
+    if cache is not None:
+        arguments["cache"] = bool(cache)
     return _call("run_graph", **arguments)
 
 
@@ -834,6 +843,7 @@ def render_still(
     curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
     graph: Any = None,
     node: str | None = None,
+    cache: bool | None = None,
 ) -> dict[str, Any]:
     """Render one frame to a PNG at `out`: of `asset`, or of `graph`.
 
@@ -888,6 +898,8 @@ def render_still(
         arguments["skeleton"] = skeleton
     if curves is not None and curves is not False:
         arguments["curves"] = curves if isinstance(curves, (dict, str, bool)) else list(curves)
+    if cache is not None:
+        arguments["cache"] = bool(cache)
     result = _call("render_still", **arguments)
     result["out"] = _display(output)
     return result
@@ -911,6 +923,7 @@ def clip_video(
     curves: bool | str | Sequence[str] | dict[str, Any] | None = None,
     graph: Any = None,
     node: str | None = None,
+    cache: bool | None = None,
 ) -> dict[str, Any]:
     """Render a clip to an H.264 mp4: of `asset`, or of `graph`.
 
@@ -963,6 +976,8 @@ def clip_video(
         arguments["skeleton"] = skeleton
     if curves is not None and curves is not False:
         arguments["curves"] = curves if isinstance(curves, (dict, str, bool)) else list(curves)
+    if cache is not None:
+        arguments["cache"] = bool(cache)
     result = _call("render_clip", **arguments)
     result["out"] = _display(output)
     result["output"] = json.dumps(result, ensure_ascii=False)

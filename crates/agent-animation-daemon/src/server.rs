@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use agent_animation_graph::{Cache, DEFAULT_CAPACITY};
+
 use crate::args::Args;
 use crate::commands;
 use crate::render::RenderService;
@@ -19,12 +21,17 @@ pub const PROTOCOL: u32 = 1;
 
 pub struct Server {
     render: RenderService,
+    /// The node cache: what each node of a graph answered, kept by the
+    /// configuration, inputs and sampled times it answered from. Every
+    /// command that composes a graph reads it and adds to it.
+    cache: Cache,
 }
 
 impl Server {
     pub fn new() -> Self {
         Self {
             render: RenderService::new(),
+            cache: Cache::new(cache_capacity()),
         }
     }
 
@@ -42,17 +49,26 @@ impl Server {
             "describe" => commands::describe(&args),
             "measure" => commands::measure(&args),
             "jumps" => commands::jumps(&args),
-            "layers" => commands::layers(&args),
-            "paths" => commands::paths(&args),
-            "run_graph" | "run" => commands::run_graph(&args),
+            "layers" => commands::layers(&args, &mut self.cache),
+            "paths" => commands::paths(&args, &mut self.cache),
+            "run_graph" | "run" => commands::run_graph(&args, &mut self.cache),
             "units" | "convert-units" => commands::units(&args),
             "camera_add" | "camera" => commands::camera_add(&args),
             "camera_info" => commands::camera_info(&args),
-            "render_still" => self.render.render_still(&args),
-            "render_clip" => self.render.render_clip(&args),
+            "render_still" => self.render.render_still(&args, &mut self.cache),
+            "render_clip" => self.render.render_clip(&args, &mut self.cache),
             "shutdown" => Ok(json!({"stopping": true})),
             other => Err(format!("the daemon publishes no command {other:?}")),
         }
+    }
+}
+
+/// How many node answers the daemon's cache holds: `DEFAULT_CAPACITY`,
+/// unless `AGENT_ANIMATION_GRAPH_CACHE` names a count (`0` turns it off).
+fn cache_capacity() -> usize {
+    match std::env::var("AGENT_ANIMATION_GRAPH_CACHE") {
+        Ok(text) => text.trim().parse().unwrap_or(DEFAULT_CAPACITY),
+        Err(_) => DEFAULT_CAPACITY,
     }
 }
 

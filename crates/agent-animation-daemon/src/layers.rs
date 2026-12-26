@@ -1,14 +1,14 @@
 //! `layers`: what each layer of a graph did, and what it asked for and did not
 //! get.
 
-use agent_animation_graph::{Rig, Stack};
+use agent_animation_graph::{Cache, Rig, Stack};
 use serde_json::Value;
 
 use crate::args::Args;
 use crate::asset::load_graph;
 use crate::report::{self, json_extreme, json_residual, short};
 
-pub fn layers(args: &Args) -> Result<Value, String> {
+pub fn layers(args: &Args, cache: &mut Cache) -> Result<Value, String> {
     let graph_value = args
         .get("graph")
         .ok_or("layers wants graph")?;
@@ -25,16 +25,24 @@ pub fn layers(args: &Args) -> Result<Value, String> {
         Some(at) => match graph.clock_times(&window) {
             Ok(clock) if clock.iter().any(|time| (time - at).abs() <= 1.0e-6) => Some(at),
             Ok(_) => {
-                return Ok(serde_json::json!({ "time": at, "layers": [] }));
+                return Ok(serde_json::json!({
+                    "time": at,
+                    "cache": {"hits": 0, "misses": 0},
+                    "layers": [],
+                }));
             }
             Err(_) => None,
         },
         None => None,
     };
-    let stack = match (demand, node.as_deref()) {
-        (Some(at), node) => graph.compose_at(&window, node, &[at]),
-        (None, Some(node)) => graph.compose_until(&window, node),
-        (None, None) => graph.compose_window(&window),
+    let cached = args.cache_enabled();
+    let stack = match (demand, node.as_deref(), cached) {
+        (Some(at), node, true) => graph.compose_at_cached(&window, node, &[at], cache),
+        (Some(at), node, false) => graph.compose_at(&window, node, &[at]),
+        (None, Some(node), true) => graph.compose_until_cached(&window, node, cache),
+        (None, Some(node), false) => graph.compose_until(&window, node),
+        (None, None, true) => graph.compose_window_cached(&window, cache),
+        (None, None, false) => graph.compose_window(&window),
     }
     .map_err(|error| error.to_string())?;
     let times = stack.times();
@@ -60,6 +68,7 @@ pub fn layers(args: &Args) -> Result<Value, String> {
     let summaries = report::summarize(&stack, times, selected);
     Ok(serde_json::json!({
         "times": {"first": first, "last": last, "count": times.len()},
+        "cache": {"hits": stack.cache_hits(), "misses": stack.cache_misses()},
         "layers": summaries.iter().map(|summary| {
             let rig = stack.layer_rig(summary.index);
             serde_json::json!({
@@ -70,6 +79,7 @@ pub fn layers(args: &Args) -> Result<Value, String> {
                     .layer_durations()
                     .get(summary.index)
                     .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3),
+                "cached": stack.layer_cached(summary.index),
                 "keys": summary.keys,
                 "written": summary.written.iter().map(|&joint| short(rig, joint)).collect::<Vec<_>>(),
                 "moved": summary.moved.map(|extreme| json_extreme(rig, extreme)),
@@ -107,12 +117,14 @@ fn at_time(stack: &Stack, selected: Option<usize>, at: f64) -> Result<Value, Str
     }
     Ok(serde_json::json!({
         "time": at,
+        "cache": {"hits": stack.cache_hits(), "misses": stack.cache_misses()},
         "layers": reports.iter().map(|(index, kind, residuals)| {
             let rig: &Rig = stack.layer_rig(*index);
             serde_json::json!({
                 "id": stack.ids().get(*index),
                 "index": index,
                 "kind": kind,
+                "cached": stack.layer_cached(*index),
                 // How many sampled times this layer was solved at: one for a
                 // pointwise node, and the chain up to the asked time for a
                 // warm-started solve.

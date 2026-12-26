@@ -1,8 +1,45 @@
-"""Author the bro-storyboard animation graph: two characters and an animated camera.
+"""Author the bro-storyboard animation graph.
 
-The choreography is written here as key tracks (pelvis, yaw, footfalls, arm
-targets, camera eye/target).  ``build()`` turns it into the graph document that
-``graph.json`` holds; ``build.py`` runs it against the daemon.
+The storyboard is four beats: 甲乙相见互相招手 (they meet and wave), 甲乙击掌
+擦肩而过 (right palms slap and they pass shoulder to shoulder), 乙趁势把甲拽住
+(B catches his wrist and drags him back), 乙将手搭在甲的肩上 (her hand comes to
+rest on his shoulder).
+
+Two characters (甲 = A = Superhero_Male, 乙 = B = Superhero_Female) and an
+animated camera bone share one graph, and this file is the choreography: where
+each body stands, which way it faces, when each foot steps, where each hand is,
+where the camera looks.  `build()` turns that into the graph document
+`graph.json` holds:
+
+* **where the two characters stand** - `move` on each pelvis (a `by` track of the
+  body's placement) and `turn` about world +Z for the yaw.  A leans back about
+  his own left-right axis (`turn` on `spine_01`) while he is dragged.
+* **feet planted** - one `ik_general` per character over the six leg joints.
+  Every ankle is *constrained* to a path track the footstep planner lays down:
+  flat where the foot stands, a lifted arc between marks.  The foot's
+  orientation is constrained to the orientation its own trend gives it, so it
+  stays flat and turns with the body.  A knee target (weight 0.25) puts each
+  knee on the circle its two bones leave it on, toward the way the character
+  faces.
+* **the grabbed wrist and the hand on the shoulder** - one `ik_general` over
+  B's right arm (upper arm, forearm, hand).  Her wrist follows an authored
+  track and, over the grab (frames 142-176) and the shoulder rest (206-228),
+  her palm is weighed onto A's own joints - `a:hand_r` and then `a:upperarm_l`
+  - at weight 300, so the solve meets the contact to a fraction of a
+  millimetre (see README.md for the residual `layers` reports).
+* **the other arms** - `ik_2bone` chains with targets that follow the body and
+  a pole in the pelvis' own frame.
+* **the camera** - the seeded `/CameraRig/Camera` bone moved and turned on
+  tracks of its own; it pushes in, follows the pass, swings round the drag and
+  settles on the final two-shot.
+
+    python3 authoring.py graph.json              # write the graph
+    python3 authoring.py graph.json --diagnose   # limb reach and body gap
+    python3 authoring.py graph.json --seed       # re-seed cam_base.usdc first
+
+`cam_base.usdc` beside the graph is a copy of 甲's asset with the camera bone
+`camera_add` seeded into it at the graph's first eye position; the graph
+imports it twice - once for the character, once for the camera.
 """
 
 import json
@@ -10,835 +47,706 @@ import math
 import os
 import sys
 
-REST = {'a': {'pelvis': [-0.043, 0.0, 0.9491],
-       'spine_01': [-0.0069, 0.0, 1.072],
-       'spine_02': [0.0039, -0.0, 1.1778],
-       'spine_03': [0.0069, -0.0, 1.3109],
-       'neck_01': [-0.0414, 0.0, 1.5205],
-       'Head': [-0.0174, 0.0, 1.5998],
-       'clavicle_l': [0.0335, 0.0314, 1.4953],
-       'clavicle_r': [0.0335, -0.0314, 1.4953],
-       'upperarm_l': [-0.0654, 0.212012, 1.4555],
-       'upperarm_r': [-0.0654, -0.212011, 1.4555],
-       'lowerarm_l': [-0.073, 0.463011, 1.4555],
-       'lowerarm_r': [-0.073, -0.463011, 1.4555],
-       'hand_l': [-0.0654, 0.706487, 1.4555],
-       'hand_r': [-0.0654, -0.706487, 1.4555],
-       'middle_01_l': [-0.050286, 0.821926, 1.450818],
-       'middle_01_r': [-0.050287, -0.821926, 1.450818],
-       'index_01_l': [-0.024757, 0.823889, 1.448341],
-       'index_01_r': [-0.024757, -0.823889, 1.448341],
-       'thigh_l': [-0.036, 0.114305, 0.9712],
-       'thigh_r': [-0.036, -0.114305, 0.9712],
-       'calf_l': [-0.0361, 0.114305, 0.5424],
-       'calf_r': [-0.0361, -0.114305, 0.5424],
-       'foot_l': [-0.0875, 0.114305, 0.0865],
-       'foot_r': [-0.0875, -0.114305, 0.0865],
-       'ball_l': [0.0547, 0.114305, 0.0152],
-       'ball_r': [0.0547, -0.114305, 0.0152],
-       'ball_leaf_l': [0.1336, 0.114305, 0.0152],
-       'ball_leaf_r': [0.1336, -0.114305, 0.0152]},
- 'a_len': {'pelvis': 0.950074,
-           'spine_01': 0.128092,
-           'spine_02': 0.10635,
-           'spine_03': 0.133134,
-           'neck_01': 0.215093,
-           'Head': 0.082852,
-           'clavicle_l': 0.188936,
-           'clavicle_r': 0.188936,
-           'upperarm_l': 0.209728,
-           'upperarm_r': 0.209728,
-           'lowerarm_l': 0.251115,
-           'lowerarm_r': 0.251115,
-           'hand_l': 0.243594,
-           'hand_r': 0.243594,
-           'middle_01_l': 0.116518,
-           'middle_01_r': 0.116518,
-           'index_01_l': 0.124445,
-           'index_01_r': 0.124445,
-           'thigh_l': 0.116632,
-           'thigh_r': 0.116632,
-           'calf_l': 0.4288,
-           'calf_r': 0.4288,
-           'foot_l': 0.458788,
-           'foot_r': 0.458788,
-           'ball_l': 0.159074,
-           'ball_r': 0.159074,
-           'ball_leaf_l': 0.0789,
-           'ball_leaf_r': 0.0789},
- 'b': {'pelvis': [-0.0457, 0.0, 0.9318],
-       'spine_01': [-0.0151, 0.0, 1.0546],
-       'spine_02': [-0.0023, 0.0, 1.1642],
-       'spine_03': [-0.0017, 0.0, 1.2906],
-       'neck_01': [-0.0406, 0.0, 1.4849],
-       'Head': [-0.0109, 0.0, 1.5496],
-       'clavicle_l': [0.016, 0.0293, 1.4305],
-       'clavicle_r': [0.016, -0.0293, 1.4305],
-       'upperarm_l': [-0.0543, 0.1516, 1.4181],
-       'upperarm_r': [-0.0543, -0.1516, 1.4181],
-       'lowerarm_l': [-0.0588, 0.3919, 1.4181],
-       'lowerarm_r': [-0.0588, -0.3919, 1.4181],
-       'hand_l': [-0.0516, 0.6411, 1.4181],
-       'hand_r': [-0.0516, -0.6411, 1.4181],
-       'middle_01_l': [-0.0423, 0.7276, 1.4162],
-       'middle_01_r': [-0.0423, -0.7276, 1.4162],
-       'index_01_l': [-0.0168, 0.7299, 1.4139],
-       'index_01_r': [-0.0168, -0.7299, 1.4139],
-       'thigh_l': [-0.0518, 0.1114, 0.9441],
-       'thigh_r': [-0.0518, -0.1114, 0.9441],
-       'calf_l': [-0.0323, 0.1114, 0.5347],
-       'calf_r': [-0.0323, -0.1114, 0.5347],
-       'foot_l': [-0.076501, 0.1114, 0.0707],
-       'foot_r': [-0.076501, -0.1114, 0.0707],
-       'ball_l': [0.061799, 0.1114, 0.0148],
-       'ball_r': [0.061799, -0.1114, 0.0148],
-       'ball_leaf_l': [0.129899, 0.1114, 0.0148],
-       'ball_leaf_r': [0.129899, -0.1114, 0.0148]},
- 'b_len': {'pelvis': 0.93292,
-           'spine_01': 0.126555,
-           'spine_02': 0.110345,
-           'spine_03': 0.126401,
-           'neck_01': 0.198156,
-           'Head': 0.071191,
-           'clavicle_l': 0.144027,
-           'clavicle_r': 0.144027,
-           'upperarm_l': 0.141609,
-           'upperarm_r': 0.141609,
-           'lowerarm_l': 0.240342,
-           'lowerarm_r': 0.240342,
-           'hand_l': 0.249304,
-           'hand_r': 0.249304,
-           'middle_01_l': 0.087019,
-           'middle_01_r': 0.087019,
-           'index_01_l': 0.095468,
-           'index_01_r': 0.095468,
-           'thigh_l': 0.112243,
-           'thigh_r': 0.112243,
-           'calf_l': 0.409864,
-           'calf_r': 0.409864,
-           'foot_l': 0.4661,
-           'foot_r': 0.4661,
-           'ball_l': 0.14917,
-           'ball_r': 0.14917,
-           'ball_leaf_l': 0.0681,
-           'ball_leaf_r': 0.0681}}
+REST = {"a":{"pelvis":{"rest":[-0.043,0.0,0.9491],"basis":[[0.0,1.0,0.0],[0.281828,-0.0,0.959465],[0.959465,-0.0,-0.281828]],"len":0.9500735402107239,"parent":"root"},"spine_01":{"rest":[-0.0069,0.0,1.072],"basis":[[0.0,1.0,0.0],[0.101552,-0.0,0.99483],[0.99483,-0.0,-0.101552]],"len":0.12809228897094727,"parent":"root/pelvis"},"spine_02":{"rest":[0.0039,-0.0,1.1778],"basis":[[-0.0,1.0,0.0],[0.022534,-0.0,0.999746],[0.999746,0.0,-0.022534]],"len":0.10634983330965042,"parent":"root/pelvis/spine_01"},"spine_03":{"rest":[0.0069,-0.0,1.3109],"basis":[[0.0,1.0,-0.0],[-0.224554,0.0,0.974462],[0.974462,-0.0,0.224554]],"len":0.13313384354114532,"parent":"root/pelvis/spine_01/spine_02"},"neck_01":{"rest":[-0.0414,0.0,1.5205],"basis":[[0.0,1.0,0.0],[0.289672,-0.0,0.957126],[0.957126,-0.0,-0.289672]],"len":0.2150929719209671,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"Head":{"rest":[-0.0174,0.0,1.5998],"basis":[[0.0,1.0,0.0],[0.028966,-0.0,0.99958],[0.999581,-0.0,-0.028966]],"len":0.08285238593816757,"parent":"root/pelvis/spine_01/spine_02/spine_03/neck_01"},"clavicle_l":{"rest":[0.0335,0.0314,1.4953],"basis":[[0.897552,0.440909,3.2e-05],[-0.440909,0.897551,-0.000625],[-0.000305,0.000546,1.0]],"len":0.1889362633228302,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"clavicle_r":{"rest":[0.0335,-0.0314,1.4953],"basis":[[-0.897552,0.44091,-3.2e-05],[-0.44091,-0.897551,-0.000625],[-0.000304,-0.000547,1.0]],"len":0.1889362633228302,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"upperarm_l":{"rest":[-0.0654,0.212012,1.4555],"basis":[[8.2e-05,3e-06,-1.0],[-0.030265,0.999541,0.0],[0.999542,0.030265,8.2e-05]],"len":0.209727942943573,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l"},"upperarm_r":{"rest":[-0.0654,-0.212011,1.4555],"basis":[[-8.2e-05,3e-06,1.0],[-0.030265,-0.999541,0.0],[0.999542,-0.030265,8.2e-05]],"len":0.20972788333892822,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r"},"lowerarm_l":{"rest":[-0.073,0.463011,1.4555],"basis":[[-1e-06,-0.0,-1.0],[0.0312,0.999512,-0.0],[0.999513,-0.0312,-1e-06]],"len":0.25111499428749084,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l"},"lowerarm_r":{"rest":[-0.073,-0.463011,1.4555],"basis":[[1e-06,-0.0,1.0],[0.031199,-0.999512,-0.0],[0.999513,0.031199,-1e-06]],"len":0.25111496448516846,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r"},"hand_l":{"rest":[-0.0654,0.706487,1.4555],"basis":[[-0.0,-0.0,-1.0],[0.0,0.999999,-0.0],[1.0,-0.0,-0.0]],"len":0.2435941994190216,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l/lowerarm_l"},"hand_r":{"rest":[-0.0654,-0.706487,1.4555],"basis":[[-0.0,-0.0,1.0],[-0.0,-0.999999,-0.0],[1.0,-0.0,0.0]],"len":0.2435941994190216,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r/lowerarm_r"},"middle_01_l":{"rest":[-0.050286,0.821926,1.450818],"basis":[[-0.999715,-0.02389,-8e-06],[-0.023872,0.998983,-0.038216],[0.000921,-0.038205,-0.99927]],"len":0.11651808023452759,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l/lowerarm_l/hand_l"},"middle_01_r":{"rest":[-0.050287,-0.821926,1.450818],"basis":[[0.999715,-0.02389,8e-06],[-0.023872,-0.998983,-0.038216],[0.000921,0.038205,-0.999269]],"len":0.11651813238859177,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r/lowerarm_r/hand_r"},"thigh_l":{"rest":[-0.036,0.114305,0.9712],"basis":[[0.0,1.0,-0.0],[-0.000234,-0.0,-1.0],[-1.000003,0.0,0.000234]],"len":0.11663220822811127,"parent":"root/pelvis"},"thigh_r":{"rest":[-0.036,-0.114305,0.9712],"basis":[[0.0,1.0,-0.0],[-0.000234,-0.0,-1.0],[-1.000003,0.0,0.000234]],"len":0.11663220822811127,"parent":"root/pelvis"},"calf_l":{"rest":[-0.0361,0.114305,0.5424],"basis":[[0.0,1.0,-0.0],[-0.112035,0.0,-0.993705],[-0.993707,0.0,0.112034]],"len":0.42880019545555115,"parent":"root/pelvis/thigh_l"},"calf_r":{"rest":[-0.0361,-0.114305,0.5424],"basis":[[0.0,1.0,-0.0],[-0.112035,0.0,-0.993705],[-0.993707,0.0,0.112034]],"len":0.42880019545555115,"parent":"root/pelvis/thigh_r"},"foot_l":{"rest":[-0.0875,0.114305,0.0865],"basis":[[0.0,1.0,1e-06],[0.893926,-0.0,-0.44822],[-0.448221,1e-06,-0.893924]],"len":0.4587884545326233,"parent":"root/pelvis/thigh_l/calf_l"},"foot_r":{"rest":[-0.0875,-0.114305,0.0865],"basis":[[-0.0,1.0,-1e-06],[0.893926,-0.0,-0.44822],[-0.448221,-1e-06,-0.893924]],"len":0.4587884545326233,"parent":"root/pelvis/thigh_r/calf_r"},"ball_l":{"rest":[0.0547,0.114305,0.0152],"basis":[[-0.0,-1.0,-0.0],[1.000003,-0.0,0.0],[-0.0,-0.0,1.0]],"len":0.15907371044158936,"parent":"root/pelvis/thigh_l/calf_l/foot_l"},"ball_r":{"rest":[0.0547,-0.114305,0.0152],"basis":[[-0.0,-1.0,0.0],[1.000003,-0.0,0.0],[-0.0,0.0,1.0]],"len":0.15907371044158936,"parent":"root/pelvis/thigh_r/calf_r/foot_r"},"ball_leaf_l":{"rest":[0.1336,0.114305,0.0152],"basis":[[-0.0,-1.0,0.0],[1.000003,-0.0,0.0],[-0.0,0.0,1.0]],"len":0.07889983803033829,"parent":"root/pelvis/thigh_l/calf_l/foot_l/ball_l"},"ball_leaf_r":{"rest":[0.1336,-0.114305,0.0152],"basis":[[-0.0,-1.0,0.0],[1.000003,-0.0,0.0],[-0.0,0.0,1.0]],"len":0.0788998231291771,"parent":"root/pelvis/thigh_r/calf_r/foot_r/ball_r"}},"b":{"pelvis":{"rest":[-0.0457,0.0,0.9318],"basis":[[-0.0,1.0,0.0],[0.241792,-0.0,0.970328],[0.970328,0.0,-0.241792]],"len":0.9329198598861694,"parent":"root"},"spine_01":{"rest":[-0.0151,0.0,1.0546],"basis":[[-9.9e-05,1.0,1.2e-05],[0.116,-0.0,0.993249],[0.993249,0.0001,-0.116]],"len":0.12655523419380188,"parent":"root/pelvis"},"spine_02":{"rest":[-0.0023,0.0,1.1642],"basis":[[0.0,1.0,0.0],[0.004747,-0.0,0.999988],[0.999989,-0.0,-0.004747]],"len":0.11034486442804337,"parent":"root/pelvis/spine_01"},"spine_03":{"rest":[-0.0017,0.0,1.2906],"basis":[[0.0,1.0,-0.0],[-0.19631,0.0,0.980542],[0.980542,-0.0,0.19631]],"len":0.1264014095067978,"parent":"root/pelvis/spine_01/spine_02"},"neck_01":{"rest":[-0.0406,0.0,1.4849],"basis":[[0.0,1.0,0.0],[0.417186,-0.0,0.908821],[0.908821,-0.0,-0.417186]],"len":0.19815580546855927,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"Head":{"rest":[-0.0109,0.0,1.5496],"basis":[[0.0,1.0,0.0],[0.018084,-0.0,0.999836],[0.999836,-0.0,-0.018084]],"len":0.07119105011224747,"parent":"root/pelvis/spine_01/spine_02/spine_03/neck_01"},"clavicle_l":{"rest":[0.016,0.0293,1.4305],"basis":[[0.872589,0.488455,-2.6e-05],[-0.488455,0.872589,-0.000809],[-0.000373,0.000718,1.0]],"len":0.14402702450752258,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"clavicle_r":{"rest":[0.016,-0.0293,1.4305],"basis":[[-0.872589,0.488456,2.6e-05],[-0.488456,-0.872588,-0.000809],[-0.000373,-0.000719,1.0]],"len":0.14402702450752258,"parent":"root/pelvis/spine_01/spine_02/spine_03"},"upperarm_l":{"rest":[-0.0543,0.1516,1.4181],"basis":[[0.000161,3e-06,-1.0],[-0.018723,0.999825,-0.0],[0.999825,0.018723,0.000161]],"len":0.14160913228988647,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l"},"upperarm_r":{"rest":[-0.0543,-0.1516,1.4181],"basis":[[-0.000161,3e-06,1.0],[-0.018723,-0.999825,-0.0],[0.999825,-0.018723,0.000161]],"len":0.14160913228988647,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r"},"lowerarm_l":{"rest":[-0.0588,0.3919,1.4181],"basis":[[-3e-06,0.0,-1.0],[0.028881,0.999583,-0.0],[0.999583,-0.028881,-4e-06]],"len":0.2403421401977539,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l"},"lowerarm_r":{"rest":[-0.0588,-0.3919,1.4181],"basis":[[3e-06,0.0,1.0],[0.02888,-0.999583,-0.0],[0.999583,0.02888,-3e-06]],"len":0.24034211039543152,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r"},"hand_l":{"rest":[-0.0516,0.6411,1.4181],"basis":[[1e-06,0.0,-1.0],[-0.01587,0.999874,-0.0],[0.999874,0.01587,1e-06]],"len":0.24930401146411896,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l/lowerarm_l"},"hand_r":{"rest":[-0.0516,-0.6411,1.4181],"basis":[[-1e-06,-0.0,1.0],[-0.015871,-0.999874,-0.0],[0.999874,-0.015871,1e-06]],"len":0.24930399656295776,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r/lowerarm_r"},"middle_01_l":{"rest":[-0.0423,0.7276,1.4162],"basis":[[-0.999261,-0.038433,7e-06],[-0.038433,0.999261,-0.0],[-7e-06,-0.0,-1.0]],"len":0.087019182741642,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_l/upperarm_l/lowerarm_l/hand_l"},"middle_01_r":{"rest":[-0.0423,-0.7276,1.4162],"basis":[[0.999261,-0.038433,-7e-06],[-0.038433,-0.999261,-0.0],[-7e-06,0.0,-1.0]],"len":0.08701923489570618,"parent":"root/pelvis/spine_01/spine_02/spine_03/clavicle_r/upperarm_r/lowerarm_r/hand_r"},"thigh_l":{"rest":[-0.0518,0.1114,0.9441],"basis":[[0.0,1.0,0.0],[0.047576,0.0,-0.998868],[-0.998872,0.0,-0.047576]],"len":0.11224282532930374,"parent":"root/pelvis"},"thigh_r":{"rest":[-0.0518,-0.1114,0.9441],"basis":[[0.0,1.0,0.0],[0.047576,0.0,-0.998868],[-0.998872,0.0,-0.047576]],"len":0.11224284023046494,"parent":"root/pelvis"},"calf_l":{"rest":[-0.0323,0.1114,0.5347],"basis":[[0.0,1.0,-0.0],[-0.09483,0.0,-0.995494],[-0.995498,0.0,0.09483]],"len":0.4098643660545349,"parent":"root/pelvis/thigh_l"},"calf_r":{"rest":[-0.0323,-0.1114,0.5347],"basis":[[0.0,1.0,-0.0],[-0.09483,0.0,-0.995494],[-0.995498,0.0,0.09483]],"len":0.4098643660545349,"parent":"root/pelvis/thigh_r"},"foot_l":{"rest":[-0.076501,0.1114,0.0707],"basis":[[0.0,1.0,0.0],[0.927133,-0.0,-0.374741],[-0.374743,0.0,-0.92713]],"len":0.4661003649234772,"parent":"root/pelvis/thigh_l/calf_l"},"foot_r":{"rest":[-0.076501,-0.1114,0.0707],"basis":[[0.0,1.0,0.0],[0.927133,-0.0,-0.374741],[-0.374743,0.0,-0.92713]],"len":0.4661003649234772,"parent":"root/pelvis/thigh_r/calf_r"},"ball_l":{"rest":[0.061799,0.1114,0.0148],"basis":[[-0.0,-1.0,0.000345],[1.000004,-0.0,-0.0],[0.0,0.000345,1.0]],"len":0.14916978776454926,"parent":"root/pelvis/thigh_l/calf_l/foot_l"},"ball_r":{"rest":[0.061799,-0.1114,0.0148],"basis":[[-0.0,-1.0,0.000345],[1.000004,-0.0,0.0],[0.0,0.000345,1.0]],"len":0.14916978776454926,"parent":"root/pelvis/thigh_r/calf_r/foot_r"},"ball_leaf_l":{"rest":[0.129899,0.1114,0.0148],"basis":[[-0.0,-1.0,-0.0],[1.000005,-0.0,0.0],[0.0,-0.0,1.0]],"len":0.06809990108013153,"parent":"root/pelvis/thigh_l/calf_l/foot_l/ball_l"},"ball_leaf_r":{"rest":[0.129899,-0.1114,0.0148],"basis":[[-0.0,-1.0,-0.0],[1.000004,-0.0,0.0],[0.0,-0.0,1.0]],"len":0.06809987127780914,"parent":"root/pelvis/thigh_r/calf_r/foot_r/ball_r"}}}
 
-TOTAL = 196
-STEP = 2
-
-CAM_BASE = os.environ.get("CAM_BASE", "{work}/cam_base.usdc")
-FEMALE = "assets/quaternius/Superhero_Female/Superhero_Female.usdc"
-PI = math.pi
-
-# contact timing
-T_GRAB = 140.0       # B's palm takes A's wrist
-T_RELEASE = 168.0    # the wrist is let go
-T_SHOULDER = 180.0   # the palm settles on A's shoulder
+V = tuple
 
 
-# ------------------------------------------------------------------ vector math
+def vadd(a, b):
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 
 
-def rotz(p, ang):
-    c, s = math.cos(ang), math.sin(ang)
-    return (c * p[0] - s * p[1], s * p[0] + c * p[1], p[2])
+def vsub(a, b):
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 
 
-def add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def vmul(a, k):
+    return [a[0] * k, a[1] * k, a[2] * k]
 
 
-def sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+def vlen(a):
+    return math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
 
 
-def mul(a, k):
-    return (a[0] * k, a[1] * k, a[2] * k)
-
-
-def norm(a):
-    n = math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
-    return (a[0] / n, a[1] / n, a[2] / n) if n > 1e-12 else (0.0, 0.0, 0.0)
+def vnorm(a):
+    n = vlen(a)
+    return [a[0] / n, a[1] / n, a[2] / n] if n > 1e-12 else [0.0, 0.0, 0.0]
 
 
 def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def lerp(a, b, u):
-    return (a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u)
+def rotz(deg, v):
+    a = math.radians(deg)
+    c, s = math.cos(a), math.sin(a)
+    return [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
 
 
-def curve(keys, t):
-    """Cubic Hermite through (time, value) keys, one component at a time."""
-    if t <= keys[0][0]:
-        return tuple(keys[0][1])
-    if t >= keys[-1][0]:
-        return tuple(keys[-1][1])
-    n = len(keys)
-    i = 0
-    while i < n - 2 and t > keys[i + 1][0]:
-        i += 1
-    t0, v0 = keys[i]
-    t1, v1 = keys[i + 1]
-
-    def slope(j):
-        if j <= 0:
-            a, b = keys[0], keys[1]
-        elif j >= n - 1:
-            a, b = keys[-2], keys[-1]
-        else:
-            a, b = keys[j - 1], keys[j + 1]
-        k = 1.0 / (b[0] - a[0])
-        return tuple((b[1][m] - a[1][m]) * k for m in range(len(b[1])))
-
-    h = t1 - t0
-    u = (t - t0) / h
-    m0, m1 = slope(i), slope(i + 1)
-    h00 = 2 * u ** 3 - 3 * u ** 2 + 1
-    h10 = u ** 3 - 2 * u ** 2 + u
-    h01 = -2 * u ** 3 + 3 * u ** 2
-    h11 = u ** 3 - u ** 2
-    return tuple(
-        h00 * v0[k] + h10 * h * m0[k] + h01 * v1[k] + h11 * h * m1[k] for k in range(len(v0))
-    )
+def matT_vec(cols, v):
+    """Apply the transpose of a map stored as columns."""
+    return [dot(cols[j], v) for j in range(3)]
 
 
-def key1(keys, t):
-    return curve([(k, (v,)) for k, v in keys], t)[0]
-
-
-def sstep(u):
+def smooth(u):
     u = max(0.0, min(1.0, u))
-    return u * u * (3 - 2 * u)
+    return u * u * (3.0 - 2.0 * u)
 
 
-def samples():
-    return [float(t) for t in range(0, int(TOTAL) + 1, int(STEP))]
+def hermite(keys, t):
+    """The curve of `crates/agent-animation-graph/src/track.rs`: a cubic Hermite
+    whose slopes are zero at the ends and where the secants disagree or one is
+    flat, so a hold stays flat and nothing overshoots."""
+    if t <= keys[0][0]:
+        return keys[0][1]
+    if t >= keys[-1][0]:
+        return keys[-1][1]
+    i = 1
+    while keys[i][0] < t:
+        i += 1
+    t0, v0 = keys[i - 1]
+    t1, v1 = keys[i]
+
+    def slope(k):
+        if k == 0 or k + 1 >= len(keys):
+            return 0.0
+        left = (keys[k][1] - keys[k - 1][1]) / (keys[k][0] - keys[k - 1][0])
+        right = (keys[k + 1][1] - keys[k][1]) / (keys[k + 1][0] - keys[k][0])
+        if left * right <= 0.0:
+            return 0.0
+        sb = keys[k][0] - keys[k - 1][0]
+        sa = keys[k + 1][0] - keys[k][0]
+        lb, la = 2.0 * sa + sb, sa + 2.0 * sb
+        return (lb + la) / (lb / left + la / right)
+
+    span = t1 - t0
+    x = (t - t0) / span
+    x2, x3 = x * x, x * x * x
+    h00 = 2 * x3 - 3 * x2 + 1
+    h10 = x3 - 2 * x2 + x
+    h01 = -2 * x3 + 3 * x2
+    h11 = x3 - x2
+    return h00 * v0 + h10 * span * slope(i - 1) + h01 * v1 + h11 * span * slope(i)
 
 
-# ------------------------------------------------------------------ characters
+def sample(keys, times):
+    return [[float(t), round(hermite(keys, t), 6)] for t in times]
 
 
-class Char:
-    def __init__(self, cid, rest_key):
-        self.id = cid
-        self.rest = REST[rest_key]
-        hip, knee, ankle = self.rest["thigh_l"], self.rest["calf_l"], self.rest["foot_l"]
-        self.l1 = math.dist(hip, knee)
-        self.l2 = math.dist(knee, ankle)
-
-    def restof(self, name):
-        return tuple(self.rest[name])
-
-    def pelvis_rest(self):
-        return self.restof("pelvis")
-
-    def world(self, name, pelvis_pos, yaw):
-        return add(pelvis_pos, rotz(sub(self.restof(name), self.pelvis_rest()), yaw))
-
-    def stance(self, foot, pelvis_pos, yaw):
-        p = self.world("foot_" + foot, pelvis_pos, yaw)
-        return (p[0], p[1])
+def sample3(keys, times):
+    """A track of 3-vectors: `keys` is [(t, [x,y,z])]."""
+    return [[float(t), [round(hermite([(k[0], k[1][i]) for k in keys], t), 6) for i in range(3)]]
+            for t in times]
 
 
-A = Char("a", "a")
-B = Char("b", "b")
+class Body:
+    """A character's placement over time: the world point its root stands on,
+    the yaw it faces, and how far its pelvis sits below its rest height."""
+
+    def __init__(self, name, keys):
+        # keys: [(time, x, y, yaw_deg, dz)] - one list per component
+        self.name = name
+        self.rest = REST[name]
+        self.keys = keys
+        self._x = [(k[0], k[1]) for k in keys]
+        self._y = [(k[0], k[2]) for k in keys]
+        self._yaw = [(k[0], k[3]) for k in keys]
+        self._dz = [(k[0], k[4]) for k in keys]
+
+    def state(self, t):
+        return (hermite(self._x, t), hermite(self._y, t),
+                hermite(self._yaw, t), hermite(self._dz, t))
+
+    def world(self, t, local):
+        """A character-local point (as it sits in the asset's rest pose) in the
+        world, carrying the body's yaw and pelvis drop."""
+        x, y, yaw, dz = self.state(t)
+        p = rotz(yaw, local)
+        return [x + p[0], y + p[1], local[2] + dz]
+
+    def joint(self, t, short):
+        """A joint's world position in the input animation this body's own
+        placement nodes produce."""
+        x, y, yaw, dz = self.state(t)
+        p = rotz(yaw, self.rest[short]['rest'])
+        return [x + p[0], y + p[1], p[2] + dz]
+
+    def pelvis_target(self, t):
+        x, y, yaw, dz = self.state(t)
+        p = rotz(yaw, self.rest['pelvis']['rest'])
+        return [x + p[0], y + p[1], p[2] + dz]
+
+    def pelvis_offset(self, t):
+        """The `by` a `move` node needs to put the pelvis where the body is."""
+        return vsub(self.pelvis_target(t), self.rest['pelvis']['rest'])
+
+    def stance(self, t, foot):
+        """Where a foot is planted when the body stands as it does at `t`."""
+        x, y, yaw, _ = self.state(t)
+        p = rotz(yaw, self.rest['foot_' + foot]['rest'])
+        return [x + p[0], y + p[1], self.rest['foot_' + foot]['rest'][2]]
+
+    def leg_lengths(self, side):
+        return (vlen(vsub(self.rest['calf_' + side]['rest'], self.rest['thigh_' + side]['rest'])),
+                vlen(vsub(self.rest['foot_' + side]['rest'], self.rest['calf_' + side]['rest'])))
+
+    def hip(self, t, side):
+        return self.joint(t, 'thigh_' + side)
+
+    def foot_frame_offset(self, local_point):
+        """The offset in the pelvis' own frame that names a character-local
+        point, for a `frame` anchor."""
+        basis = self.rest['pelvis']['basis']
+        rel = vsub(local_point, self.rest['pelvis']['rest'])
+        return matT_vec(basis, rel)
 
 
-def _pelvis_keys(xs, ys, dzs):
-    times = sorted(set([k[0] for k in xs] + [k[0] for k in ys] + [k[0] for k in dzs]))
-    return [(t, (key1(xs, t), key1(ys, t), key1(dzs, t))) for t in times]
+def knee_target(body, t, side, ankle):
+    """The knee's place on the circle its two bones leave it, nearest the
+    direction the character faces."""
+    hip = body.hip(t, side)
+    l1, l2 = body.leg_lengths(side)
+    d = vsub(ankle, hip)
+    length = vlen(d)
+    length = min(length, l1 + l2 - 1e-6)
+    axis = vnorm(d)
+    a = (l1 * l1 - l2 * l2 + length * length) / (2 * length)
+    r = math.sqrt(max(0.0, l1 * l1 - a * a))
+    x, y, yaw, _ = body.state(t)
+    fwd = rotz(yaw, [1.0, 0.0, 0.0])
+    u = vsub(fwd, vmul(axis, dot(fwd, axis)))
+    if vlen(u) < 1e-6:
+        u = [0.0, 0.0, 1.0]
+        u = vsub(u, vmul(axis, dot(u, axis)))
+    u = vnorm(u)
+    return vadd(vadd(hip, vmul(axis, a)), vmul(u, r))
 
 
-# --- A (male): starts left at x = -1.30 facing +X
+def plan_steps(body, t_start, t_end, grid=2.0, swing=6.0, slack=0.018, cooldown=0.0):
+    """Footstep events for a body, driven by how nearly straight its planted
+    leg would be: a foot steps when the leg would come within `slack` of its
+    full length.  Returns {'l': [(t_lift, t_land), ...], 'r': [...]}."""
+    events = {'l': [], 'r': []}
+    planted = {s: body.stance(t_start, s) for s in 'lr'}
+    lengths = {s: sum(body.leg_lengths(s)) for s in 'lr'}
+    t = t_start
+    while t < t_end - 1e-9:
+        ahead = min(t + swing, t_end)
+        errs = {}
+        for s in 'lr':
+            hip = body.hip(ahead, s)
+            flat = [planted[s][0] - hip[0], planted[s][1] - hip[1],
+                    planted[s][2] - hip[2]]
+            errs[s] = math.sqrt(sum(x * x for x in flat)) - (lengths[s] - slack)
+        side = max(errs, key=lambda s: errs[s])
+        if errs[side] > 0.0:
+            land = min(t + swing, t_end)
+            events[side].append((t, land))
+            planted[side] = body.stance(land, side)
+            t = land + cooldown
+            continue
+        t += grid
+    return events
 
-A_X = [
-    (0, -1.05), (24, -1.05), (36, -0.85), (48, -0.65), (60, -0.45), (76, -0.45),
-    (84, -0.2375), (92, -0.025), (100, 0.1875), (108, 0.40), (140, 0.40),
-    (148, 0.20), (156, -0.01), (164, -0.07), (TOTAL, -0.07),
+
+def foot_path(body, foot, events, times, lift=0.075):
+    """The ankle's world position at every sampled time: planted where the
+    stance put it, and a lifted arc between."""
+    track = []
+    planted = body.stance(times[0], foot)
+    idx = 0
+    events = list(events)
+    for t in times:
+        while idx < len(events) and t >= events[idx][1]:
+            planted = body.stance(events[idx][1], foot)
+            idx += 1
+        if idx < len(events) and events[idx][0] < t < events[idx][1]:
+            t0, t1 = events[idx]
+            target = body.stance(t1, foot)
+            u = (t - t0) / (t1 - t0)
+            s = smooth(u)
+            p = [planted[i] + (target[i] - planted[i]) * s for i in range(3)]
+            p[2] = planted[2] + (target[2] - planted[2]) * s + lift * math.sin(math.pi * u)
+            track.append([float(t), [round(v, 6) for v in p]])
+        else:
+            track.append([float(t), [round(v, 6) for v in planted]])
+    return track
+
+START, END, STEP = 0.0, 228.0, 2.0
+TIMES = [START + i * STEP for i in range(int((END - START) / STEP) + 1)]
+
+ASSET_A = "assets/quaternius/Superhero_Male/Superhero_Male.usdc"
+ASSET_B = "assets/quaternius/Superhero_Female/Superhero_Female.usdc"
+CAM_BASE = "cam_base.usdc"
+
+SOLVE = {"iterations": 2048, "tolerance": 0.001, "regularization": 0.005,
+         "damping": 0.0001}
+
+# ---------------------------------------------------------------- the beats
+#
+#   0 -  38  甲乙相见，互相招手       standing face to face, each waves
+#  38 -  78  approach                 two steps each
+#  78 -  92  甲乙击掌                 right palms meet between them
+#  92 - 146 擦肩而过                  A walks on past B, B steps aside
+# 142 - 176 乙趁势把甲拽住            B's right palm on A's right wrist; she
+#                                     backs off and he is dragged after her,
+#                                     leaning back and turning to face the camera
+# 176 - 206 hand travels              she steps round behind him; her hand
+#                                     slides from his wrist up to his shoulder
+# 206 - 228 乙将手搭在甲的肩上        her palm rests on his left shoulder
+
+A_KEYS = [
+    # t,      x,      y,    yaw,     dz
+    (0.0,   -1.00, -0.05,   0.0, -0.035),
+    (38.0,  -1.00, -0.05,   0.0, -0.035),
+    (78.0,  -0.36,  0.00,   0.0, -0.080),
+    (92.0,  -0.36,  0.00,   0.0, -0.045),
+    (146.0,  0.95,  0.17,   0.0, -0.080),
+    (160.0,  0.82,  0.10, -14.0, -0.065),
+    (176.0,  0.52,  0.02, -42.0, -0.060),
+    (194.0,  0.02, -0.15, -75.0, -0.045),
+    (228.0, -0.10, -0.15, -80.0, -0.035),
 ]
-A_Y = [(0, 0.18), (140, 0.18), (148, 0.14), (156, 0.08), (164, 0.04), (TOTAL, 0.04)]
-A_DZ = [
-    (0, -0.03), (12, -0.035), (24, -0.03),
-    (30, -0.065), (36, -0.045), (42, -0.065), (48, -0.045), (54, -0.065), (60, -0.035),
-    (76, -0.035), (80, -0.065), (84, -0.045), (88, -0.065), (92, -0.045),
-    (96, -0.065), (100, -0.045), (104, -0.065), (108, -0.04), (140, -0.04),
-    (144, -0.07), (148, -0.05), (152, -0.07), (156, -0.05), (160, -0.07),
-    (164, -0.04), (TOTAL, -0.04),
+
+B_KEYS = [
+    (0.0,    1.00,  0.05,  180.0, -0.035),
+    (38.0,   1.00,  0.05,  180.0, -0.035),
+    (78.0,   0.42,  0.00,  180.0, -0.080),
+    (92.0,   0.42,  0.00,  180.0, -0.045),
+    (118.0,  0.46, -0.38,  180.0, -0.080),
+    (146.0,  0.46, -0.38,  180.0, -0.045),
+    (164.0,  0.22, -0.30,  180.0, -0.055),
+    (176.0,  0.06, -0.22,  180.0, -0.055),
+    (186.0,  0.00,  0.12,  190.0, -0.070),
+    (200.0,  0.26,  0.24,  230.0, -0.060),
+    (214.0,  0.40,  0.14,  258.0, -0.045),
+    (228.0,  0.42,  0.12,  265.0, -0.035),
 ]
-A_YAW = [(0, 0.0), (140, 0.0), (148, -0.50), (156, -1.10), (164, -PI / 2), (TOTAL, -PI / 2)]
-A_PELVIS = _pelvis_keys(A_X, A_Y, A_DZ)
 
-# --- B (female): starts right at x = +1.30 facing -X
+A = Body("a", A_KEYS)
+B = Body("b", B_KEYS)
 
-B_X = [
-    (0, 1.05), (24, 1.05), (36, 0.85), (48, 0.65), (60, 0.45), (76, 0.45),
-    (84, 0.27), (92, 0.09), (100, -0.09), (108, -0.09), (132, -0.09),
-    (136, 0.025), (140, 0.14), (148, -0.06), (156, -0.26), (164, -0.35), (TOTAL, -0.35),
-]
-B_Y = [
-    (0, -0.18), (108, -0.18), (132, -0.20), (140, -0.22), (148, -0.16), (156, -0.09),
-    (164, -0.04), (TOTAL, -0.04),
-]
-B_DZ = [
-    (0, -0.03), (12, -0.035), (24, -0.03),
-    (30, -0.065), (36, -0.045), (42, -0.065), (48, -0.045), (54, -0.065), (60, -0.035),
-    (76, -0.035), (80, -0.065), (84, -0.045), (88, -0.065), (92, -0.045),
-    (96, -0.065), (100, -0.035),
-    (104, -0.06), (108, -0.045), (112, -0.06), (116, -0.045), (120, -0.06), (124, -0.04),
-    (128, -0.065), (132, -0.045), (136, -0.065), (140, -0.045), (144, -0.07), (148, -0.05), (152, -0.07),
-    (156, -0.05), (160, -0.07), (164, -0.04), (TOTAL, -0.04),
-]
-B_YAW = [
-    (0, PI), (100, PI), (108, 2.30), (116, 1.20), (124, 0.0), (140, 0.0),
-    (148, -0.50), (156, -1.10), (164, -PI / 2), (TOTAL, -PI / 2),
-]
-B_PELVIS = _pelvis_keys(B_X, B_Y, B_DZ)
+A_STEPS = plan_steps(A, START, END, swing=6.0)
+B_STEPS = plan_steps(B, START, END, swing=6.0)
+
+A_FEET = {s: foot_path(A, s, A_STEPS[s], TIMES, lift=0.07) for s in "lr"}
+B_FEET = {s: foot_path(B, s, B_STEPS[s], TIMES, lift=0.07) for s in "lr"}
+
+# ------------------------------------------------------------------ contacts
+GRAB_IN, GRAB_OUT = 142.0, 176.0      # B's palm holds A's right wrist
+SHOULDER_IN = 206.0                   # B's palm rests on A's left shoulder
+
+# where the two right arms meet while she holds his wrist: most of the way
+# from A's right shoulder to B's, but never past what A's arm can reach
+def grip_point(t):
+    sa = shoulder(A, t, "r")
+    sb = shoulder(B, t, "r")
+    d = vsub(sb, sa)
+    reach = min(0.42, 0.58 * vlen(d))
+    return vadd(sa, vmul(vnorm(d), reach))
 
 
-def pelvis_fn(char, keys):
-    rest = char.pelvis_rest()
-
-    def at(t):
-        x, y, dz = curve(keys, t)
-        return (x, y, rest[2] + dz)
-
-    return at
-
-
-def yaw_fn(keys):
-    def at(t):
-        return key1(keys, t)
-
-    return at
+def within_reach(body, t, side, point, reach):
+    """`point`, pulled back toward the shoulder when it is further out than the
+    arm goes."""
+    base = shoulder(body, t, side)
+    d = vsub(point, base)
+    length = vlen(d)
+    if length <= reach:
+        return point
+    return vadd(base, vmul(d, reach / length))
 
 
-A_POS = pelvis_fn(A, A_PELVIS)
-A_YAWAT = yaw_fn(A_YAW)
-B_POS = pelvis_fn(B, B_PELVIS)
-B_YAWAT = yaw_fn(B_YAW)
-
-# ------------------------------------------------------------------ foot plans
-
-LIFT = 0.055
+def local_point(body, t, local):
+    return body.world(t, local)
 
 
-def ankle_at(char, plan, foot, t):
-    z_ankle = char.restof("foot_" + foot)[2]
-    spans = plan[foot]
-    for t0, t1, x, y, yaw in spans:
-        if t0 - 1e-9 <= t <= t1 + 1e-9:
-            return (x, y, z_ankle), yaw
-    for i in range(len(spans) - 1):
-        a, b = spans[i], spans[i + 1]
-        if a[1] < t < b[0]:
-            u = (t - a[1]) / (b[0] - a[1])
-            s = sstep(u)
-            x = a[2] + (b[2] - a[2]) * s
-            y = a[3] + (b[3] - a[3]) * s
-            yaw = a[4] + (b[4] - a[4]) * s
-            return (x, y, z_ankle + LIFT * math.sin(math.pi * u)), yaw
-    raise ValueError("time outside the foot plan")
+def shoulder(body, t, side):
+    return body.joint(t, "upperarm_" + side)
 
 
-def foot_points(char, foot, ankle, yaw):
-    r_ankle = char.restof("foot_" + foot)
-    out = [ankle]
-    for name in ("ball_" + foot, "ball_leaf_" + foot):
-        off = rotz(sub(char.restof(name), r_ankle), yaw)
-        out.append(add(ankle, off))
-    return out
+def lerp(t, t0, t1, a, b):
+    u = smooth((t - t0) / (t1 - t0))
+    return [a[i] + (b[i] - a[i]) * u for i in range(3)]
 
 
-def knee_point(char, hip, ankle, forward):
-    d = sub(ankle, hip)
-    dist = math.sqrt(dot(d, d))
-    reach = char.l1 + char.l2
-    if dist >= reach - 1e-4:
-        u = norm(d)
-        return add(hip, mul(u, dist * char.l1 / reach))
-    u = norm(d)
-    d1 = (char.l1 ** 2 - char.l2 ** 2 + dist * dist) / (2 * dist)
-    r = math.sqrt(max(char.l1 ** 2 - d1 ** 2, 0.0))
-    centre = add(hip, mul(u, d1))
-    v = norm(sub(forward, mul(u, dot(forward, u))))
-    return add(centre, mul(v, r))
+def wrist_back_from(point, body, t, side, back=0.09):
+    """The wrist that holds a palm at `point`: `back` metres up the forearm,
+    never so far that the wrist would sit on the shoulder itself."""
+    d = vsub(point, shoulder(body, t, side))
+    back = min(back, 0.45 * vlen(d))
+    return vadd(point, vmul(vnorm(d), -back))
 
 
-def make_plan(char, pos_fn, yaw_fn, steps):
-    """steps: (t_lift, t_land, foot, rule, amount, follow)
+def b_grip_wrist(t):
+    """B's wrist while her palm holds A's right wrist."""
+    return within_reach(B, t, "r",
+                        wrist_back_from(grip_point(t), B, t, "r"), 0.46)
 
-    ``fwd`` lands under the pelvis as it is at ``follow``; ``pivot`` lands under
-    the pelvis at the landing yaw; ``back`` lands ``amount`` behind the pelvis;
-    ``at`` lands on an explicit ``(x, y, yaw)``.
-    """
-    plan = {"l": [], "r": []}
-    start_pos = pos_fn(0.0)
-    pending = {
-        f: (0.0, char.stance(f, start_pos, yaw_fn(0.0)) + (yaw_fn(0.0),)) for f in ("l", "r")
+
+def b_shoulder_wrist(t):
+    """B's wrist while her palm rests on A's left shoulder."""
+    return within_reach(B, t, "r",
+                        wrist_back_from(shoulder(A, t, "l"), B, t, "r"), 0.46)
+
+
+def key_track(body, keys):
+    """A track from keys that are either body-local ('L') or world ('W')."""
+    points = []
+    for (t, mode, point) in keys:
+        points.append((t, body.world(t, point) if mode == "L" else list(point)))
+    return lambda t: [hermite([(k[0], k[1][i]) for k in points], t) for i in range(3)]
+
+
+def wave_keys(body, up_a, up_b, down):
+    """The opening wave: the right hand up by the head, swinging side to side,
+    then down to the side."""
+    return [(0.0, "L", down), (6.0, "L", down),
+            (20.0, "L", up_a), (28.0, "L", up_b), (36.0, "L", up_a),
+            (44.0, "L", up_b)]
+
+
+def local_track(body, keys):
+    """A body-relative arm target over time, as a world point."""
+    return lambda t: local_point(body, t, [hermite([(k[0], k[1][i]) for k in keys], t)
+                                           for i in range(3)])
+
+
+HIGH_FIVE_A = [-0.06, -0.03, 1.39]
+HIGH_FIVE_B = [0.06, 0.03, 1.36]
+
+A_WAVE_UP_A = [0.14, -0.30, 1.70]
+A_WAVE_UP_B = [0.08, -0.38, 1.68]
+B_WAVE_UP_A = [0.14, -0.30, 1.68]
+B_WAVE_UP_B = [0.08, -0.38, 1.66]
+
+
+a_right_wrist = key_track(A, wave_keys(A, A_WAVE_UP_A, A_WAVE_UP_B, [0.02, -0.34, 0.96]) + [
+    (56.0, "L", [0.02, -0.34, 0.98]),
+    (70.0, "L", [0.02, -0.34, 1.02]),
+    (78.0, "W", HIGH_FIVE_A),
+    (90.0, "W", HIGH_FIVE_A),
+    (104.0, "L", [0.02, -0.34, 1.00]),
+    (124.0, "L", [0.02, -0.34, 1.00]),
+    (142.0, "W", grip_point(142.0)),
+    (150.0, "W", grip_point(150.0)),
+    (158.0, "W", grip_point(158.0)),
+    (166.0, "W", grip_point(166.0)),
+    (176.0, "W", grip_point(176.0)),
+    (206.0, "L", [0.15, -0.11, 1.16]),
+    (228.0, "L", [0.15, -0.11, 1.16]),
+])
+
+b_right_wrist = key_track(B, wave_keys(B, B_WAVE_UP_A, B_WAVE_UP_B, [0.02, -0.34, 0.94]) + [
+    (56.0, "L", [0.02, -0.34, 0.96]),
+    (70.0, "L", [0.02, -0.34, 1.00]),
+    (78.0, "W", HIGH_FIVE_B),
+    (90.0, "W", HIGH_FIVE_B),
+    (104.0, "L", [0.02, -0.34, 0.98]),
+    (124.0, "L", [0.02, -0.34, 0.98]),
+    (142.0, "W", b_grip_wrist(142.0)),
+    (150.0, "W", b_grip_wrist(150.0)),
+    (158.0, "W", b_grip_wrist(158.0)),
+    (166.0, "W", b_grip_wrist(166.0)),
+    (176.0, "W", b_grip_wrist(176.0)),
+    (190.0, "W", lerp(190.0, 176.0, 206.0, b_grip_wrist(176.0), b_shoulder_wrist(206.0))),
+    (206.0, "W", b_shoulder_wrist(206.0)),
+    (228.0, "W", b_shoulder_wrist(228.0)),
+])
+
+a_left_wrist = local_track(A, [
+    (0.0,   [0.02, 0.34, 0.95]),
+    (38.0,  [0.02, 0.34, 0.95]),
+    (50.0,  [-0.02, 0.32, 1.00]),
+    (100.0, [0.02, 0.32, 1.00]),
+    (124.0, [0.00, 0.34, 1.06]),
+    (150.0, [0.06, 0.30, 1.18]),
+    (184.0, [0.10, 0.16, 1.12]),
+    (204.0, [0.16, 0.01, 1.21]),
+    (228.0, [0.17, -0.04, 1.20]),
+])
+
+b_left_wrist = local_track(B, [
+    (0.0,   [0.02, 0.34, 0.92]),
+    (38.0,  [0.02, 0.34, 0.92]),
+    (50.0,  [-0.02, 0.32, 0.98]),
+    (118.0, [0.02, 0.32, 0.98]),
+    (150.0, [0.02, 0.32, 1.02]),
+    (190.0, [0.02, 0.32, 1.00]),
+    (228.0, [0.02, 0.32, 1.00]),
+])
+
+# ---------------------------------------------------------------- the graph
+
+
+def path_of(fn):
+    return {"path": sample3([(t, fn(t)) for t in TIMES], TIMES)}
+
+
+def pole(body, local_point_at_rest):
+    return {"toward": {"frame": {"joint": body.name + ":pelvis",
+                                 "offset": [round(v, 5) for v in
+                                            body.foot_frame_offset(local_point_at_rest)]}}}
+
+
+def leg_node(body, name, feet, previous):
+    params, constraints, targets = [], [], []
+    for side in ("l", "r"):
+        params += [{"joint": f"{name}:thigh_{side}", "components": ["rotation"]},
+                   {"joint": f"{name}:calf_{side}", "components": ["rotation"]},
+                   {"joint": f"{name}:foot_{side}", "components": ["rotation"]}]
+        constraints += [
+            {"joint": f"{name}:foot_{side}", "position": {"path": feet[side]}},
+            {"joint": f"{name}:foot_{side}",
+             "orientation": {"joint": f"{name}:foot_{side}"}},
+        ]
+        knee = [[float(t), [round(v, 5) for v in knee_target(body, t, side, feet[side][i][1])]]
+                for i, t in enumerate(TIMES)]
+        targets.append({"joint": f"{name}:calf_{side}", "position": {"path": knee},
+                        "weight": 0.25})
+    node = {"id": f"legs_{name}", "type": "ik_general", "input": previous,
+            "parameters": params, "constraints": constraints, "targets": targets}
+    node.update(SOLVE)
+    return node
+
+
+def elbow_target(body, t, side, palm, pole_local):
+    """The elbow's place on the circle its two bones leave it, nearest the
+    direction `pole_local` (in the body's own frame)."""
+    shoulder_p = shoulder(body, t, side)
+    l1 = vlen(vsub(body.rest["lowerarm_" + side]["rest"], body.rest["upperarm_" + side]["rest"]))
+    l2 = vlen(vsub(body.rest["hand_" + side]["rest"], body.rest["lowerarm_" + side]["rest"]))
+    # the palm sits a little past the wrist, along the same bones
+    d = vsub(palm, shoulder_p)
+    length = max(abs(l1 - l2) + 1e-3, min(vlen(d), l1 + l2 - 1e-4))
+    axis = vnorm(d)
+    a = (l1 * l1 - l2 * l2 + length * length) / (2 * length)
+    r = math.sqrt(max(0.0, l1 * l1 - a * a))
+    x, y, yaw, _ = body.state(t)
+    pole = rotz(yaw, pole_local)
+    u = vsub(pole, vmul(axis, sum(pole[i] * axis[i] for i in range(3))))
+    if vlen(u) < 1e-6:
+        u = [0.0, 0.0, -1.0]
+        u = vsub(u, vmul(axis, sum(u[i] * axis[i] for i in range(3))))
+    u = vnorm(u)
+    return vadd(vadd(shoulder_p, vmul(axis, a)), vmul(u, r))
+
+
+def weight_track(keys):
+    return sample(keys, TIMES)
+
+
+def b_elbow(t):
+    """Where B's right elbow should fold: the point of the circle her two arm
+    bones leave it on, nearest the pole her arm folds toward."""
+    # the pole swings from "out and down" while she reaches back for him to
+    # "down" while her hand rests on his shoulder
+    u = smooth((t - 176.0) / 24.0)
+    pole_dir = [(-0.10 + 0.05 * u), (-0.55 + 0.10 * u), (-0.80 - 0.08 * u)]
+    if GRAB_IN - 2.0 <= t <= GRAB_OUT:
+        end = b_grip_wrist(t)
+    elif t > GRAB_OUT:
+        end = b_right_wrist(t)
+    else:
+        end = b_right_wrist(t)
+    return elbow_target(B, t, "r", end, pole_dir)
+
+
+def b_right_arm(previous):
+    """B's right arm: an `ik_general` over the three joints of the limb, with
+    the wrist on its authored track and, where she holds him, her palm
+    weighed onto A's wrist and then onto his left shoulder."""
+    g0, g1 = GRAB_IN, GRAB_OUT
+    grab_weight = weight_track([(0.0, 0.0), (g0 - 12.0, 0.0), (g0 - 2.0, 300.0),
+                                (g1 - 6.0, 300.0), (g1 + 6.0, 0.0), (END, 0.0)])
+    wrist_weight = weight_track([(0.0, 1.0), (g0 - 12.0, 1.0), (g0 - 2.0, 0.0),
+                                 (g1 - 6.0, 0.0), (g1 + 6.0, 1.0),
+                                 (SHOULDER_IN - 10.0, 1.0), (SHOULDER_IN, 0.0),
+                                 (END, 0.0)])
+    shoulder_weight = weight_track([(0.0, 0.0), (SHOULDER_IN - 12.0, 0.0),
+                                    (SHOULDER_IN - 2.0, 300.0), (END, 300.0)])
+    elbow = [[float(t), [round(v, 5) for v in b_elbow(t)]] for t in TIMES]
+    node = {
+        "id": "arm_b_r", "type": "ik_general", "input": previous,
+        "parameters": [
+            {"joint": "b:upperarm_r", "components": ["rotation"]},
+            {"joint": "b:lowerarm_r", "components": ["rotation"]},
+            {"joint": "b:hand_r", "components": ["rotation"]},
+        ],
+        "targets": [
+            {"joint": "b:hand_r", "position": {"path": sample3([(t, b_right_wrist(t)) for t in TIMES], TIMES)},
+             "weight": wrist_weight},
+            {"joint": "b:middle_01_r", "position": {"joint": "a:hand_r"},
+             "weight": grab_weight},
+            {"joint": "b:middle_01_r", "position": {"joint": "a:upperarm_l"},
+             "weight": shoulder_weight},
+            {"joint": "b:lowerarm_r", "position": {"path": elbow}, "weight": 0.05},
+        ],
     }
-    for t_lift, t_land, foot, rule, amount, follow in steps:
-        t0, (sx, sy, syaw) = pending[foot]
-        plan[foot].append((t0, t_lift, sx, sy, syaw))
-        if rule == "at":
-            px, py, yaw = amount
-        elif rule == "pivot":
-            px, py = char.stance(foot, pos_fn(t_land), yaw_fn(t_land))
-            yaw = yaw_fn(t_land)
-        elif rule == "fwd":
-            px, py = char.stance(foot, pos_fn(follow), yaw_fn(t_land))
-            yaw = yaw_fn(t_land)
-        else:  # back
-            px, py = char.stance(foot, pos_fn(t_land), yaw_fn(t_land))
-            fx, fy = math.cos(yaw_fn(t_land)), math.sin(yaw_fn(t_land))
-            px -= amount * fx
-            py -= amount * fy
-            yaw = yaw_fn(t_land)
-        pending[foot] = (t_land, (px, py, yaw))
-    for foot in ("l", "r"):
-        t0, (sx, sy, syaw) = pending[foot]
-        plan[foot].append((t0, TOTAL, sx, sy, syaw))
-    return plan
-
-
-A_STEPS = [
-    (24, 36, "r", "fwd", 0.0, 48),
-    (36, 48, "l", "fwd", 0.0, 60),
-    (48, 60, "r", "fwd", 0.0, 72),
-    (76, 84, "r", "fwd", 0.0, 92),
-    (84, 92, "l", "fwd", 0.0, 100),
-    (92, 100, "r", "fwd", 0.0, 108),
-    (100, 108, "l", "fwd", 0.0, 116),
-    (140, 148, "r", "at", (-0.10, 0.06, -0.55), 0),
-    (148, 156, "l", "at", (0.10, 0.07, -1.15), 0),
-    (156, 164, "r", "at", (-0.1843, 0.0845, -PI / 2), 0),
-]
-B_STEPS = [
-    (24, 36, "l", "fwd", 0.0, 48),
-    (36, 48, "r", "fwd", 0.0, 60),
-    (48, 60, "l", "fwd", 0.0, 72),
-    (76, 84, "l", "fwd", 0.0, 92),
-    (84, 92, "r", "fwd", 0.0, 100),
-    (92, 100, "l", "fwd", 0.0, 108),
-    (100, 108, "r", "pivot", 0.0, 0),
-    (108, 116, "l", "pivot", 0.0, 0),
-    (116, 124, "r", "pivot", 0.0, 0),
-    (124, 132, "r", "fwd", 0.0, 140),
-    (132, 140, "l", "fwd", 0.0, 140),
-    (140, 148, "r", "at", (-0.18, -0.16, -0.55), 0),
-    (148, 156, "l", "at", (-0.16, -0.02, -1.15), 0),
-    (156, 164, "r", "at", (-0.461, -0.009, -PI / 2), 0),
-]
-
-A_PLAN = make_plan(A, A_POS, A_YAWAT, A_STEPS)
-B_PLAN = make_plan(B, B_POS, B_YAWAT, B_STEPS)
-
-# ------------------------------------------------------------------ arm keys
-# Arm targets and elbow-pole points are written in the body's own frame: x
-# forward, y to the character's left, z up from the pelvis.  They become world
-# paths at each sampled time, so a keyed reach travels with the body.
-
-A_ARM_R = [
-    (0, (0.03, -0.235, 0.06)),
-    (8, (0.10, -0.34, 0.66)), (12, (0.12, -0.46, 0.68)), (17, (0.10, -0.26, 0.64)),
-    (22, (0.12, -0.46, 0.68)), (27, (0.10, -0.28, 0.64)),
-    (34, (0.03, -0.24, 0.07)), (40, (0.10, -0.235, 0.06)), (48, (-0.02, -0.235, 0.06)),
-    (56, (0.10, -0.235, 0.06)), (60, (0.02, -0.24, 0.07)),
-    (64, (0.12, -0.24, 0.36)), (68, (0.37, -0.21, 0.61)), (72, (0.37, -0.21, 0.61)),
-    (78, (0.30, -0.23, 0.50)), (84, (0.04, -0.24, 0.08)),
-    (88, (0.10, -0.235, 0.06)), (96, (-0.02, -0.235, 0.06)), (104, (0.10, -0.235, 0.06)),
-    (112, (0.02, -0.24, 0.07)), (140, (0.00, -0.32, 0.18)), (148, (0.00, -0.34, 0.18)),
-    (156, (0.08, -0.40, 0.22)), (164, (0.10, -0.40, 0.25)), (176, (0.08, -0.40, 0.24)),
-    (186, (0.00, -0.32, 0.13)), (TOTAL, (0.03, -0.235, 0.07)),
-]
-A_POLE_R = [
-    (0, (-0.55, -0.30, 0.42)), (8, (-0.10, -0.85, 0.15)), (30, (-0.10, -0.85, 0.15)),
-    (40, (-0.55, -0.30, 0.42)), (60, (-0.55, -0.30, 0.42)), (66, (0.0, -0.70, 0.05)),
-    (74, (0.0, -0.70, 0.05)), (84, (-0.55, -0.30, 0.42)), (138, (-0.55, -0.30, 0.42)),
-    (156, (-0.60, -0.20, 0.35)), (TOTAL, (-0.60, -0.25, 0.38)),
-]
-A_ARM_L = [
-    (0, (0.03, 0.235, 0.06)), (24, (0.03, 0.235, 0.06)), (40, (-0.04, 0.235, 0.06)),
-    (48, (0.10, 0.235, 0.06)), (56, (-0.04, 0.235, 0.06)), (64, (0.10, 0.235, 0.06)),
-    (76, (0.03, 0.235, 0.06)), (88, (-0.04, 0.235, 0.06)), (96, (0.10, 0.235, 0.06)),
-    (104, (-0.04, 0.235, 0.06)), (112, (0.10, 0.235, 0.06)), (140, (0.10, 0.235, 0.07)),
-    (148, (0.00, 0.23, 0.10)), (156, (-0.14, 0.22, 0.12)), (164, (-0.20, 0.21, 0.12)),
-    (TOTAL, (-0.12, 0.23, 0.09)),
-]
-A_POLE_L = [
-    (0, (-0.55, 0.30, 0.42)), (156, (-0.60, 0.20, 0.35)), (TOTAL, (-0.55, 0.25, 0.38)),
-]
-
-B_ARM_R = [
-    (0, (0.03, -0.185, 0.115)),
-    (8, (0.10, -0.26, 0.60)), (12, (0.12, -0.38, 0.62)), (17, (0.10, -0.18, 0.58)),
-    (22, (0.12, -0.38, 0.62)), (27, (0.10, -0.20, 0.58)),
-    (34, (0.03, -0.19, 0.12)), (40, (0.10, -0.185, 0.115)), (48, (-0.02, -0.185, 0.115)),
-    (56, (0.10, -0.185, 0.115)), (60, (0.02, -0.19, 0.12)),
-    (64, (0.12, -0.19, 0.34)), (68, (0.37, -0.17, 0.58)), (72, (0.37, -0.17, 0.58)),
-    (78, (0.30, -0.21, 0.48)), (84, (0.04, -0.19, 0.12)),
-    (88, (0.10, -0.185, 0.115)), (96, (-0.02, -0.185, 0.115)), (104, (0.10, -0.185, 0.115)),
-    (112, (0.02, -0.19, 0.12)), (126, (0.05, -0.20, 0.13)), (134, (0.16, -0.18, 0.24)),
-    (140, (0.22, -0.14, 0.30)), (TOTAL, (0.22, -0.14, 0.30)),
-]
-B_POLE_R = [
-    (0, (-0.55, -0.30, 0.40)), (8, (-0.10, -0.80, 0.15)), (30, (-0.10, -0.80, 0.15)),
-    (40, (-0.55, -0.30, 0.40)), (60, (-0.55, -0.30, 0.40)), (66, (0.0, -0.65, 0.05)),
-    (74, (0.0, -0.65, 0.05)), (84, (-0.55, -0.30, 0.40)), (128, (-0.55, -0.30, 0.40)),
-    (140, (0.20, -0.55, 0.20)), (TOTAL, (0.20, -0.55, 0.20)),
-]
-B_ARM_L = [
-    (0, (0.03, 0.185, 0.115)), (24, (0.03, 0.185, 0.115)), (40, (-0.04, 0.185, 0.115)),
-    (48, (0.10, 0.185, 0.115)), (56, (-0.04, 0.185, 0.115)), (64, (0.10, 0.185, 0.115)),
-    (76, (0.03, 0.185, 0.115)), (88, (-0.04, 0.185, 0.115)), (96, (0.10, 0.185, 0.115)),
-    (104, (-0.04, 0.185, 0.115)), (112, (0.10, 0.185, 0.115)), (132, (0.02, 0.19, 0.12)),
-    (140, (0.02, 0.19, 0.12)), (150, (-0.12, 0.19, 0.14)), (164, (-0.22, 0.185, 0.17)),
-    (TOTAL, (-0.12, 0.19, 0.12)),
-]
-B_POLE_L = [(0, (-0.55, 0.30, 0.40)), (TOTAL, (-0.55, 0.30, 0.40))]
-
-def drag_wrist(t):
-    """Where A's right wrist is while B has hold of it: between the two bodies."""
-    a, b = A_POS(t), B_POS(t)
-    return (a[0] + 0.55 * (b[0] - a[0]), a[1] + 0.55 * (b[1] - a[1]), a[2] + 0.17)
-
-
-# splice the world-space drag keys into A's right-arm table, in body terms
-A_ARM_R = [(t, v) for t, v in A_ARM_R if not (140 <= t <= 186)] + [
-    (
-        t,
-        tuple(
-            round(v, 4)
-            for v in rotz(sub(drag_wrist(t), A_POS(t)), -A_YAWAT(t))
-        ),
-    )
-    for t in (140, 148, 156, 164, 172, 178, 186)
-]
-A_ARM_R.sort(key=lambda k: k[0])
-
-# ------------------------------------------------------------------ camera
-
-CAM_EYE = [
-    (0, (-0.05, -4.20, 1.70)), (24, (0.00, -3.90, 1.65)), (48, (0.00, -3.30, 1.55)),
-    (68, (0.00, -2.80, 1.50)), (92, (0.25, -2.75, 1.48)), (116, (0.10, -2.75, 1.48)),
-    (140, (0.12, -2.70, 1.46)), (164, (-0.20, -2.55, 1.46)), (TOTAL, (-0.21, -2.42, 1.45)),
-]
-CAM_TARGET = [
-    (0, (0.00, 0.00, 1.10)), (24, (0.00, 0.00, 1.10)), (48, (0.00, 0.00, 1.12)),
-    (68, (0.00, 0.00, 1.15)), (92, (0.05, 0.00, 1.12)), (116, (0.08, 0.00, 1.12)),
-    (140, (0.14, 0.00, 1.10)), (164, (-0.20, 0.00, 1.05)), (TOTAL, (-0.21, 0.04, 0.98)),
-]
-
-
-# ------------------------------------------------------------------ graph
-
-
-def arm_path(keys, pos_fn, yaw_fn, times):
-    """Body-relative keys -> a world path over the sampled times."""
-    return [[t, [round(v, 5) for v in add(pos_fn(t), rotz(curve(keys, t), yaw_fn(t)))]] for t in times]
-
-
-def arm_node(cid, char, side, prev, arm_keys, pole_keys, pos_fn, yaw_fn, times):
-    return {
-        "id": cid,
-        "type": "ik_2bone",
-        "input": prev,
-        "root": f"{char.id}:upperarm_{side}",
-        "middle": f"{char.id}:lowerarm_{side}",
-        "end": f"{char.id}:hand_{side}",
-        "target": {"path": arm_path(arm_keys, pos_fn, yaw_fn, times)},
-        "pole": {"toward": {"path": arm_path(pole_keys, pos_fn, yaw_fn, times)}},
-    }
-
-
-def leg_node(cid, char, plan, pos_fn, yaw_fn, times, prev):
-    constraints = []
-    for foot in ("l", "r"):
-        for t0, t1, x, y, yaw in plan[foot]:
-            ankle = (x, y, char.restof("foot_" + foot)[2])
-            pts = foot_points(char, foot, ankle, yaw)
-            for suffix, pt in zip(("foot_", "ball_", "ball_leaf_"), pts):
-                constraints.append(
-                    {
-                        "joint": f"{char.id}:{suffix}{foot}",
-                        "position": {"point": [round(v, 5) for v in pt]},
-                        "active": [[t0, t1]],
-                    }
-                )
-    targets = []
-    for foot in ("l", "r"):
-        spans = plan[foot]
-        for i in range(len(spans) - 1):
-            a, b = spans[i], spans[i + 1]
-            if b[0] - a[1] < 2 * STEP:
-                continue
-            keys_ankle, keys_ball = [], []
-            for t in times:
-                if a[1] - 1e-9 <= t <= b[0] + 1e-9:
-                    ankle, yaw = ankle_at(char, plan, foot, t)
-                    pts = foot_points(char, foot, ankle, yaw)
-                    keys_ankle.append([t, [round(v, 5) for v in pts[0]]])
-                    keys_ball.append([t, [round(v, 5) for v in pts[1]]])
-            weight = [[a[1], 0.0]] + [[t, 1.0] for t in times if a[1] < t < b[0]] + [[b[0], 0.0]]
-            targets.append(
-                {"joint": f"{char.id}:foot_{foot}", "position": {"path": keys_ankle}, "weight": weight}
-            )
-            targets.append(
-                {"joint": f"{char.id}:ball_{foot}", "position": {"path": keys_ball}, "weight": weight}
-            )
-    for foot in ("l", "r"):
-        keys = []
-        for t in times:
-            ankle, fyaw = ankle_at(char, plan, foot, t)
-            p, yaw = pos_fn(t), yaw_fn(t)
-            hip = char.world("thigh_" + foot, p, yaw)
-            fwd = rotz((1.0, 0.22 if foot == "l" else -0.22, 0.0), yaw)
-            keys.append([t, [round(v, 5) for v in knee_point(char, hip, ankle, fwd)]])
-        targets.append(
-            {"joint": f"{char.id}:calf_{foot}", "position": {"path": keys}, "weight": 0.25}
-        )
-    parameters = [
-        {"joint": f"{char.id}:{name}", "components": ["rotation"]}
-        for name in ("thigh_l", "calf_l", "foot_l", "thigh_r", "calf_r", "foot_r")
-    ]
-    return {
-        "id": cid,
-        "type": "ik_general",
-        "input": prev,
-        "parameters": parameters,
-        "targets": targets,
-        "constraints": constraints,
-        "iterations": 256,
-        "tolerance": 1e-3,
-        "regularization": 0.02,
-    }
-
-
-A_LEAN = [(0, 0.0), (138, 0.0), (150, -0.28), (160, -0.20), (170, 0.0), (TOTAL, 0.0)]
-
-
-def lean_at(t):
-    return key1(A_LEAN, t)
+    node.update(SOLVE)
+    return node
 
 
 def build():
-    times = samples()
-    a_start = A_POS(0.0)
-    b_start = B_POS(0.0)
-    a_track = [[t, [round(v, 5) for v in sub(A_POS(t), a_start)]] for t in times]
-    b_track = [[t, [round(v, 5) for v in sub(B_POS(t), b_start)]] for t in times]
-    a_yaw = [[t, round(A_YAWAT(t), 5)] for t in times]
-    b_yaw = [[t, round(B_YAWAT(t), 5)] for t in times]
+    nodes = []
 
-    nodes = [
-        {"id": "a", "type": "import", "asset": CAM_BASE},
-        {"id": "cam", "type": "import", "asset": CAM_BASE, "skeleton": "/CameraRig/Camera"},
-        {"id": "b", "type": "import", "asset": FEMALE},
-        {"id": "m1", "type": "merge", "inputs": ["a", "cam"]},
-        {"id": "rig", "type": "merge", "inputs": ["m1", "b"]},
-        {"id": "hold", "type": "freeze", "input": "rig", "at": 0},
-        {
-            "id": "place_a",
-            "type": "move",
-            "input": "hold",
-            "joint": "a:pelvis",
-            "to": [round(v, 5) for v in a_start],
-            "by": a_track,
-        },
-        {
-            "id": "face_a",
-            "type": "turn",
-            "input": "place_a",
-            "joint": "a:pelvis",
-            "axis": {"world": [0, 0, 1]},
-            "angle": a_yaw,
-        },
-        {
-            "id": "place_b",
-            "type": "move",
-            "input": "face_a",
-            "joint": "b:pelvis",
-            "to": [round(v, 5) for v in b_start],
-            "by": b_track,
-        },
-        {
-            "id": "face_b",
-            "type": "turn",
-            "input": "place_b",
-            "joint": "b:pelvis",
-            "axis": {"world": [0, 0, 1]},
-            "angle": b_yaw,
-        },
-    ]
-    prev = "face_b"
-    nodes.append(leg_node("legs_a", A, A_PLAN, A_POS, A_YAWAT, times, prev))
-    nodes.append(leg_node("legs_b", B, B_PLAN, B_POS, B_YAWAT, times, "legs_a"))
-    prev = "legs_b"
+    def add(node):
+        nodes.append(node)
+        return node["id"]
 
-    arms = [
-        ("arm_a_r", A, "r", A_ARM_R, A_POLE_R, A_POS, A_YAWAT),
-        ("arm_a_l", A, "l", A_ARM_L, A_POLE_L, A_POS, A_YAWAT),
-        ("arm_b_r", B, "r", B_ARM_R, B_POLE_R, B_POS, B_YAWAT),
-        ("arm_b_l", B, "l", B_ARM_L, B_POLE_L, B_POS, B_YAWAT),
-    ]
-    for cid, char, side, keys, pole, pos_fn, yaw_fn in arms:
-        nodes.append(arm_node(cid, char, side, prev, keys, pole, pos_fn, yaw_fn, times))
-        prev = cid
+    nodes.append({"id": "a", "type": "import", "asset": ASSET_A})
+    nodes.append({"id": "cam", "type": "import", "asset": CAM_BASE,
+                  "skeleton": "/CameraRig/Camera"})
+    nodes.append({"id": "b", "type": "import", "asset": ASSET_B})
+    add({"id": "m1", "type": "merge", "inputs": ["a", "cam"]})
+    add({"id": "rig", "type": "merge", "inputs": ["m1", "b"]})
+    add({"id": "hold", "type": "freeze", "input": "rig", "at": START})
 
-    def a_wrist_at(t):
-        return add(A_POS(t), rotz(curve(A_ARM_R, t), A_YAWAT(t)))
+    # --- where the two characters stand -----------------------------------
+    add({"id": "place_a", "type": "move", "input": "hold", "joint": "a:pelvis",
+         "by": sample3([(t, A.pelvis_offset(t)) for t in TIMES], TIMES)})
+    add({"id": "face_a", "type": "turn", "input": "place_a", "joint": "a:pelvis",
+         "axis": {"world": [0.0, 0.0, 1.0]},
+         "angle": sample([(t, math.radians(A.state(t)[2])) for t in TIMES], TIMES)})
+    add({"id": "place_b", "type": "move", "input": "face_a", "joint": "b:pelvis",
+         "by": sample3([(t, B.pelvis_offset(t)) for t in TIMES], TIMES)})
+    add({"id": "face_b", "type": "turn", "input": "place_b", "joint": "b:pelvis",
+         "axis": {"world": [0.0, 0.0, 1.0]},
+         "angle": sample([(t, math.radians(B.state(t)[2])) for t in TIMES], TIMES)})
 
-    transition = []
-    for t in times:
-        if T_RELEASE - 1e-9 <= t <= T_SHOULDER + 1e-9:
-            u = sstep((t - T_RELEASE) / (T_SHOULDER - T_RELEASE))
-            point = lerp(a_wrist_at(t), A.world("clavicle_r", A_POS(t), A_YAWAT(t)), u)
-            transition.append([t, [round(v, 5) for v in point]])
-    transition_weight = [
-        [T_RELEASE, 0.0],
-        [T_RELEASE + STEP, 1.0],
-        [T_SHOULDER - STEP, 1.0],
-        [T_SHOULDER, 0.0],
-    ]
-    nodes.append(
-        {
-            "id": "grab",
-            "type": "ik_general",
-            "input": prev,
-            "parameters": [
-                {"joint": "b:upperarm_r", "components": ["rotation"]},
-                {"joint": "b:lowerarm_r", "components": ["rotation"]},
-                {"joint": "b:hand_r", "components": ["rotation"]},
-            ],
-            "constraints": [
-                {
-                    "joint": "b:middle_01_r",
-                    "position": {"joint": "a:hand_r"},
-                    "active": [[T_GRAB, T_RELEASE]],
-                },
-                {
-                    "joint": "b:middle_01_r",
-                    "position": {"joint": "a:clavicle_r"},
-                    "active": [[T_SHOULDER, TOTAL]],
-                },
-            ],
-            "targets": [
-                {
-                    "joint": "b:middle_01_r",
-                    "position": {"path": transition},
-                    "weight": transition_weight,
-                }
-            ],
-            "iterations": 256,
-            "tolerance": 1e-3,
-            "regularization": 0.02,
-        }
-    )
-    prev = "grab"
+    # A leans back against the pull, about his own left-right axis
+    spine_axis = [round(v, 6) for v in matT_vec(REST["a"]["spine_01"]["basis"], [0.0, 1.0, 0.0])]
+    add({"id": "lean_a", "type": "turn", "input": "face_b", "joint": "a:spine_01",
+         "axis": {"local": spine_axis},
+         "angle": [[0.0, 0.0], [138.0, 0.0], [154.0, -0.14], [174.0, -0.20],
+                   [190.0, -0.06], [216.0, -0.04]]})
 
-    # A's body gives a little when he is yanked: a backward lean at the waist.
-    nodes.append(
-        {
-            "id": "lean_a",
-            "type": "turn",
-            "input": prev,
-            "joint": "a:spine_01",
-            "axis": {"world": [0, 1, 0]},
-            "angle": [[t, round(lean_at(t), 5)] for t in times],
-        }
-    )
-    prev = "lean_a"
+    # --- feet planted ------------------------------------------------------
+    add(leg_node(A, "a", A_FEET, "lean_a"))
+    add(leg_node(B, "b", B_FEET, "legs_a"))
 
-    seed = CAM_EYE[0][1]
-    cam_offsets, cam_pitch, cam_yaw = [], [], []
-    for t in times:
-        eye = curve(CAM_EYE, t)
-        aim = curve(CAM_TARGET, t)
-        d = sub(aim, eye)
-        yaw = math.atan2(d[1], d[0])
-        pitch = math.atan2(d[2], math.hypot(d[0], d[1]))
-        cam_offsets.append([t, [round(v, 5) for v in sub(eye, seed)]])
-        cam_pitch.append([t, round(-pitch, 6)])
-        cam_yaw.append([t, round(yaw, 6)])
-    nodes.append(
-        {
-            "id": "cam_move",
-            "type": "move",
-            "input": prev,
-            "joint": "cam:Camera",
-            "to": [round(v, 5) for v in seed],
-            "by": cam_offsets,
-        }
-    )
-    nodes.append(
-        {
-            "id": "cam_pitch",
-            "type": "turn",
-            "input": "cam_move",
-            "joint": "cam:Camera",
-            "axis": {"world": [0, 1, 0]},
-            "angle": cam_pitch,
-        }
-    )
-    nodes.append(
-        {
-            "id": "cam_yaw",
-            "type": "turn",
-            "input": "cam_pitch",
-            "joint": "cam:Camera",
-            "axis": {"world": [0, 0, 1]},
-            "angle": cam_yaw,
-        }
-    )
-    return {"times": {"start": 0, "end": TOTAL, "step": STEP}, "nodes": nodes}
+    # --- the arms that are not holding anything ---------------------------
+    add({"id": "arm_a_r", "type": "ik_2bone", "input": "legs_b",
+         "root": "a:upperarm_r", "middle": "a:lowerarm_r", "end": "a:hand_r",
+         "target": path_of(a_right_wrist), "pole": pole(A, [-0.12, -0.44, 0.92])})
+    add({"id": "arm_a_l", "type": "ik_2bone", "input": "arm_a_r",
+         "root": "a:upperarm_l", "middle": "a:lowerarm_l", "end": "a:hand_l",
+         "target": path_of(a_left_wrist), "pole": pole(A, [-0.12, 0.44, 0.92])})
+    add(b_right_arm("arm_a_l"))
+    add({"id": "arm_b_l", "type": "ik_2bone", "input": "arm_b_r",
+         "root": "b:upperarm_l", "middle": "b:lowerarm_l", "end": "b:hand_l",
+         "target": path_of(b_left_wrist), "pole": pole(B, [-0.12, 0.44, 0.92])})
 
+    # --- camera -----------------------------------------------------------
+    add({"id": "cam_move", "type": "move", "input": "arm_b_l", "joint": "cam:Camera",
+         "by": cam_offset_track()})
+    yaw, pitch = cam_angle_tracks()
+    add({"id": "cam_pitch", "type": "turn", "input": "cam_move", "joint": "cam:Camera",
+         "axis": {"world": [1.0, 0.0, 0.0]}, "angle": pitch})
+    add({"id": "cam_yaw", "type": "turn", "input": "cam_pitch", "joint": "cam:Camera",
+         "axis": {"world": [0.0, 0.0, 1.0]}, "angle": yaw})
+
+    return {"times": {"start": START, "end": END, "step": STEP}, "nodes": nodes}
+
+
+# -------------------------------------------------------------------- camera
+CAM_KEYS = [
+    # t,      eye,                    target
+    (0.0,   [0.00, -4.35, 1.55], [0.00, 0.00, 1.25]),
+    (38.0,  [-0.25, -3.60, 1.50], [-0.40, 0.00, 1.28]),
+    (84.0,  [-0.05, -2.80, 1.45], [0.00, 0.00, 1.33]),
+    (112.0, [0.05, -2.95, 1.50], [0.15, 0.05, 1.28]),
+    (146.0, [0.45, -3.05, 1.55], [0.62, 0.00, 1.24]),
+    (170.0, [0.35, -2.85, 1.50], [0.30, -0.10, 1.18]),
+    (196.0, [0.35, -2.65, 1.52], [0.10, -0.05, 1.20]),
+    (228.0, [0.16, -2.40, 1.48], [0.16, 0.00, 1.31]),
+]
+
+
+def cam_eye(t):
+    return [hermite([(k[0], k[1][i]) for k in CAM_KEYS], t) for i in range(3)]
+
+
+def cam_target(t):
+    return [hermite([(k[0], k[2][i]) for k in CAM_KEYS], t) for i in range(3)]
+
+
+CAM_SEED_EYE = cam_eye(START)
+
+
+def cam_yaw_pitch(t):
+    f = vnorm(vsub(cam_target(t), cam_eye(t)))
+    return math.atan2(-f[0], f[1]), math.asin(max(-1.0, min(1.0, f[2])))
+
+
+def cam_offset_track():
+    return sample3([(t, vsub(cam_eye(t), CAM_SEED_EYE)) for t in TIMES], TIMES)
+
+
+def cam_angle_tracks():
+    yaw = [(t, cam_yaw_pitch(t)[0]) for t in TIMES]
+    pitch = [(t, cam_yaw_pitch(t)[1]) for t in TIMES]
+    return sample(yaw, TIMES), sample(pitch, TIMES)
+
+
+# ------------------------------------------------------------------ diagnose
 
 def diagnose():
-    worst = 0.0
-    for t in samples():
-        for char, plan, pos_fn, yaw_fn in ((A, A_PLAN, A_POS, A_YAWAT), (B, B_PLAN, B_POS, B_YAWAT)):
-            p, yaw = pos_fn(t), yaw_fn(t)
-            for foot in ("l", "r"):
-                ankle, fyaw = ankle_at(char, plan, foot, t)
-                hip = char.world("thigh_" + foot, p, yaw)
-                ratio = math.dist(hip, ankle) / (char.l1 + char.l2)
-                if ratio > 0.995:
-                    print(f"  leg {char.id}{foot} over-extended at {t}: {ratio:.3f}")
-                worst = max(worst, ratio)
-    print(f"  worst leg extension: {worst:.4f} of the limb")
-    peak = 0.0
-    low = 0.0
-    for t in samples():
-        if T_GRAB <= t <= T_RELEASE:
-            shoulder = B.world("upperarm_r", B_POS(t), B_YAWAT(t))
-            wrist = add(A_POS(t), rotz(curve(A_ARM_R, t), A_YAWAT(t)))
-            d = math.dist(shoulder, wrist) - 0.088
-            peak = max(peak, d)
-            if d > 0.382:
-                print(f"  grab reach short at {t}: {d:.3f} of 0.382")
-        if t >= T_SHOULDER:
-            shoulder = B.world("upperarm_r", B_POS(t), B_YAWAT(t))
-            target = A.world("clavicle_r", A_POS(t), A_YAWAT(t))
-            d = math.dist(shoulder, target) - 0.088
-            peak = max(peak, d)
-            if d > 0.382:
-                print(f"  shoulder reach short at {t}: {d:.3f} of 0.382")
-        # the two bodies must not stand inside each other
-        if t >= 142:
-            gap = math.hypot(A_POS(t)[0] - B_POS(t)[0], A_POS(t)[1] - B_POS(t)[1])
-            low = min(low, gap) if low else gap
-            if gap < 0.30:
-                print(f"  bodies close at {t}: {gap:.2f} m apart")
-    print(f"  worst palm reach: {peak:.3f} of 0.382, closest bodies {low:.2f} m")
+    """Print what the choreography asks of the limbs."""
+    print("A steps", {k: len(v) for k, v in A_STEPS.items()})
+    print("B steps", {k: len(v) for k, v in B_STEPS.items()})
+    for body, feet, name in ((A, A_FEET, "a"), (B, B_FEET, "b")):
+        worst = 0.0
+        for side in "lr":
+            l1, l2 = body.leg_lengths(side)
+            for i, t in enumerate(TIMES):
+                d = vlen(vsub(feet[side][i][1], body.hip(t, side)))
+                worst = max(worst, d - (l1 + l2))
+        print(f"{name}: worst leg over-reach {worst * 100:.1f} cm")
+    for t in TIMES:
+        sa, sb = shoulder(A, t, "r"), shoulder(B, t, "r")
+        grip = grip_point(t)
+        if GRAB_IN <= t <= GRAB_OUT:
+            for label, s in (("A", sa), ("B", sb)):
+                need = vlen(vsub(grip, s))
+                if need > 0.47:
+                    print(f"  t={t}: {label}'s shoulder is {need * 100:.1f} cm from the grip")
+        if t >= SHOULDER_IN:
+            need = vlen(vsub(shoulder(A, t, "l"), sb))
+            if need > 0.47:
+                print(f"  t={t}: B's shoulder is {need * 100:.1f} cm from A's shoulder")
+
+
+def seed_camera(path="cam_base.usdc"):
+    """Seed the camera bone into a copy of A's asset (`camera_add`), looking
+    level along +Y from the graph's first eye position - the pose the camera
+    tracks below are written against."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = here
+    while root != os.path.dirname(root):
+        if os.path.isfile(os.path.join(root, "python", "agent_animation.py")):
+            break
+        root = os.path.dirname(root)
+    sys.path.insert(0, os.path.join(root, "python"))
+    os.chdir(root)
+    import agent_animation
+    client = agent_animation.connect()
+    report = client.call(
+        "camera_add", asset=ASSET_A, out=path, eye=CAM_SEED_EYE,
+        target=[CAM_SEED_EYE[0], CAM_SEED_EYE[1] + 1.0, CAM_SEED_EYE[2]],
+        start=START, end=END,
+    ).raise_for_status().data
+    print("seeded", report["skeleton"], "at", [round(v, 4) for v in report["eye"]])
+    return report
 
 
 if __name__ == "__main__":
-    arguments = [a for a in sys.argv[1:] if not a.startswith("-")]
+    graph = build()
+    out = sys.argv[1] if len(sys.argv) > 1 else "graph.json"
+    if "--seed" in sys.argv:
+        seed_camera(os.path.join(os.path.dirname(os.path.abspath(out)), CAM_BASE))
+    with open(out, "w") as f:
+        json.dump(graph, f)
+    print("wrote", out, len(graph["nodes"]), "nodes", len(TIMES), "times")
     if "--diagnose" in sys.argv:
         diagnose()
-    graph = build()
-    out = arguments[0] if arguments else "graph.json"
-    with open(out, "w", encoding="utf-8") as stream:
-        json.dump(graph, stream, indent=1)
-    print("wrote", out, len(graph["nodes"]), "nodes")

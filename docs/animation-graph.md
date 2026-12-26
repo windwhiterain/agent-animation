@@ -818,16 +818,58 @@ graph along what each node reads (`NodeConfig::time_reads`):
   first sampled time — `Input::first`, which is how a pin still holds the pose the whole
   composition holds it at rather than the pose at the asked time; a `mix` pulls the input time
   each of its cuts reads at the asked output time;
-- a read at a time the input is not sampled at is a spline read of the input's whole clip, so
-  that input is composed on its whole grid: a `freeze` at a time between samples, or a cut whose
-  stretch lands between samples, costs the whole clip of the clip it reads, and the answer stays
-  the one a composition of the whole clock gives.
+- a read at a time the input is not sampled at is a spline read, and a Catmull-Rom curve reads
+  one time out of four keys: the two it falls between and one more on each side. So a `freeze` at
+  a time between samples, or a cut whose stretch lands between samples, composes the input at
+  those keys and at nothing else. The value read at the time is the one a composition of the
+  whole clock gives, because those four keys are the keys that composition would have read;
+- a time the graph's clock does not sample is asked for the same way: the target is composed at
+  the keys around it and the answer is read out of them. A time before the first key or after the
+  last is held at it, so its one key is the whole answer.
 
 The demand needs a `step` on the graph's `times` — without one the sampled times are the clip's
-own keys. A graph without a step, or a time its clock does not sample, is answered by the whole
-composition as it always was. Each layer of the `--at` answer carries `solved`: how many sampled
-times it was solved at, which is one for a pointwise node and the length of the chain for a
-warm-started one. `Stack::layer_times` is the same record for a caller of the library.
+own keys, and a single time is answered by the whole composition as it always was. Each layer of
+the `--at` answer carries `solved`: how many sampled times it was solved at, which is one for a
+pointwise node and the length of the chain for a warm-started one. `Stack::layer_times` is the
+same record for a caller of the library.
+
+### The node cache
+
+An author edits a graph and runs it again and again, usually changing the last few nodes. The
+daemon therefore keeps a **node cache**: a node's answer, keyed by exactly what it was worked
+out from, so a composition reuses every node the edit did not touch (`Graph::Cache`,
+`compose_window_cached`, `compose_until_cached`, `compose_at_cached`).
+
+A node is a pure step — its answer is a function of its configuration, the flows its inputs hand
+it and the times it is applied at — so it is keyed by a hash over those:
+
+```text
+key(node)   = H( kind, the node's configuration without its id,
+                 the keys of its inputs, the times it is applied at,
+                 its clip's first sampled time, the graph's step )
+key(import) = H( its id, the asset path, the skeleton, the asset file's size and mtime,
+                 the sidecar's size and mtime )
+```
+
+- a step's key does not carry its id, so a node renamed is still a hit; an `import`'s does,
+  because the id is the name of the part it brings in;
+- a node's key carries its inputs' keys, so changing one node invalidates that node and
+  everything after it, and its siblings stay hits;
+- a rewritten asset, sidecar or `blendshape` `from` file is a new input (size and mtime are in
+  the key), so an asset produced by `units`, `camera_add` or a fetch composes again;
+- the times a node is applied at are in its key: a different `--from`/`--to`/`--step` window, or
+  a different time asked of `compose_at`, is composed again. Two runs over the same clock — a
+  whole `layers`, then a `render_still` at one time of it — share the `import` nodes and every
+  node the two give the same times;
+- the cache lives in the daemon's memory, is bounded by entries (64 by default; each entry holds
+  a whole animation, so it is counted in entries rather than bytes), and
+  `AGENT_ANIMATION_GRAPH_CACHE` sets the count (`0` turns it off).
+
+The answer a cached composition gives is the answer of a fresh one: `Stack::layer_cached(index)`
+says which layer was answered from an entry instead of applied, `Stack::cache_hits()` and
+`Stack::cache_misses()` count the nodes, and `layers`, `run_graph`, `paths`, `render_still` and
+`render_clip` report them (`cached` per layer, `cache: {hits, misses}` at the top). Each takes
+`cache: false` to compose from scratch.
 
 ### Rendering a graph
 

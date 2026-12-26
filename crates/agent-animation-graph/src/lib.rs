@@ -32,8 +32,8 @@
 mod anchor;
 mod animation;
 mod bake;
-mod config;
-mod controllers;
+mod cache;
+mod config;mod controllers;
 mod delta;
 mod describe;
 mod graph;
@@ -52,6 +52,7 @@ pub use agent_animation::{TimeCurve, TimeKey};
 pub use anchor::{Anchor, Axis, Pole};
 pub use animation::{Animation, CurveComponent, CurveOrigin, CurveSummary, Pose};
 pub use bake::{BakeReport, bake};
+pub use cache::{Cache, DEFAULT_CAPACITY, Entry};
 pub use config::{
     AnchorConfig, AxisConfig, BlendConfig, Ease, GraphConfig, IkComponentConfig,
     IkConstraintConfig, IkLimitConfig, IkParameterConfig, IkTargetConfig, MixClipConfig,

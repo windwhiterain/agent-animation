@@ -1,7 +1,7 @@
 //! `paths`: where a joint, a handle, or a bone as a layer left it is at every
 //! time.
 
-use agent_animation_graph::{Animation, Controllers, Rig, Times, Window, world_position};
+use agent_animation_graph::{Animation, Cache, Controllers, Rig, Times, Window, world_position};
 use glam::{Mat3, Vec3};
 use serde_json::Value;
 
@@ -25,15 +25,18 @@ const COLORS: [[u8; 3]; 8] = [
     [0xf0, 0x7d, 0xc0],
 ];
 
-pub fn paths(args: &Args) -> Result<Value, String> {
+pub fn paths(args: &Args, cache: &mut Cache) -> Result<Value, String> {
     let graph_value = args
         .get("graph")
         .ok_or("paths wants graph (the graph imports its asset)")?;
     let graph = load_graph(graph_value)?;
     let node = args.string("node");
-    let stack = match node.as_deref() {
-        Some(node) => graph.compose_until(&Window::all(), node),
-        None => graph.compose(),
+    let cached = args.cache_enabled();
+    let stack = match (node.as_deref(), cached) {
+        (Some(node), true) => graph.compose_until_cached(&Window::all(), node, cache),
+        (Some(node), false) => graph.compose_until(&Window::all(), node),
+        (None, true) => graph.compose_window_cached(&Window::all(), cache),
+        (None, false) => graph.compose(),
     }
     .map_err(|error| error.to_string())?;
 
@@ -112,6 +115,7 @@ pub fn paths(args: &Args) -> Result<Value, String> {
         "view": view,
         "first": first,
         "last": last,
+        "cache": {"hits": stack.cache_hits(), "misses": stack.cache_misses()},
         "out": args.get("out").and_then(Value::as_str),
         "paths": trajectories
             .iter()

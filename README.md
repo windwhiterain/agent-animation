@@ -146,7 +146,11 @@ patched and generated with ordinary list and dict operations and go straight int
 `check`, `node`, `ancestors`, `until`, `save`, `load`. `run_graph`, `layers` and `paths` take
 `node=<id>` to read the graph only as far as that node — the way one node's clip is baked and
 rendered on its own (`animation.render_node(graph, node, out)`) (see `docs/animation-graph.md`,
-"Building a graph in Python").
+"Building a graph in Python"). The daemon caches each node's answer by what it was worked out
+from (its configuration, the flows it reads, the times it is applied at, an asset's file stamp),
+so editing the tail of a graph composes only the tail; `layers` and `run_graph` report `cached`
+per layer and `cache: {hits, misses}`, and `cache=False` composes from scratch
+(`docs/animation-graph.md`, "The node cache").
 
 A multi-character graph imports two or more assets, `merge`s them, addresses each character's
 joints as `<import id>:<joint>` (for example `b:torso_joint_1`), and `run_graph(out=...)` writes

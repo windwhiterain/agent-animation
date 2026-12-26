@@ -1,7 +1,10 @@
 //! A DAG of nodes: flows travel along `input` edges, and each step's delta is
 //! applied to the flow that node reads.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hasher;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +12,7 @@ use agent_animation::{FaceAliases, MainAxes};
 use agent_usd::{CharacterScene, Stage};
 
 use crate::animation::{Animation, TIME_EPSILON};
+use crate::cache::{Cache, Entry};
 use crate::config::{NodeConfig, Times};
 use crate::controllers::Controllers;
 use crate::delta::Delta;
@@ -123,11 +127,41 @@ impl Plan {
     }
 }
 
+/// The sampled times a read at `time` needs from a curve keyed on `grid`.
+///
+/// A curve is read by Catmull-Rom: the segment a time falls in takes its two
+/// bracketing keys and the derivative at each of those is the slope to the key
+/// beyond it, so four keys answer a time between two samples — the two around
+/// it and one more on each side. A time on a sample is that sample alone, and
+/// a time before the first key or after the last is held at it.
+fn spline_window(grid: &[f64], time: f64) -> Vec<f64> {
+    if grid.is_empty() {
+        return Vec::new();
+    }
+    if let Some(sample) = grid
+        .iter()
+        .copied()
+        .find(|sample| (*sample - time).abs() <= TIME_EPSILON)
+    {
+        return vec![sample];
+    }
+    let upper = grid.partition_point(|sample| *sample <= time);
+    if upper == 0 {
+        return vec![grid[0]];
+    }
+    if upper == grid.len() {
+        return vec![grid[grid.len() - 1]];
+    }
+    let lower = upper - 1;
+    let first = lower.saturating_sub(1);
+    let last = (upper + 1).min(grid.len() - 1);
+    grid[first..=last].to_vec()
+}
+
 /// Add to what `input` must answer the times `asks` at which a consumer reads
-/// it: the sampled time itself when the input is sampled there, and the
-/// input's whole sampled grid when a read lands off it — an off-grid read is a
-/// spline read of the input's whole clip, and only the whole clip answers it
-/// the way a composition of the clock does.
+/// it: the sampled time itself when the input is sampled there, and the keys
+/// around it when a read lands between samples — a curve reads one time out of
+/// the keys around it (`spline_window`), never out of the whole clip.
 fn demand(
     clock: &Clock,
     needed: &mut HashMap<String, Vec<f64>>,
@@ -136,22 +170,8 @@ fn demand(
 ) -> Result<(), GraphError> {
     let grid = clock.grid_of(input);
     let mut add: Vec<f64> = Vec::new();
-    let mut whole = false;
     for &time in asks {
-        match grid
-            .iter()
-            .copied()
-            .find(|sample| (*sample - time).abs() <= TIME_EPSILON)
-        {
-            Some(sample) => add.push(sample),
-            None => {
-                whole = true;
-                break;
-            }
-        }
-    }
-    if whole {
-        add = grid.to_vec();
+        add.extend(spline_window(grid, time));
     }
     if add.is_empty() {
         return Ok(());
@@ -200,6 +220,9 @@ pub struct Graph {
     /// Indices into `nodes`, in an order where every node follows all of its
     /// inputs.
     order: Vec<usize>,
+    /// Per node, the hash of its configuration as written: what a node cache
+    /// keys the node by, together with the keys of its inputs.
+    config_keys: Vec<u64>,
 }
 
 /// The value that travels along an edge of the graph: one scene and one of
@@ -257,12 +280,26 @@ pub struct Stack {
     /// `(node id, asset, flow)` for every `import` node, in configuration
     /// order.
     imports: Vec<(String, String, Flow)>,
+    /// Parallel to `layers`: whether the layer was answered from the node
+    /// cache instead of applied. All `false` in a composition run without a
+    /// cache.
+    layer_cached: Vec<bool>,
+    /// How many nodes the node cache answered from an entry, and how many it
+    /// had to compose.
+    cache_hits: usize,
+    cache_misses: usize,
 }
 
 impl Graph {
     pub fn new(times: Times, nodes: Vec<NodeConfig>) -> Result<Self, GraphError> {
         let order = topological_order(&nodes)?;
-        Ok(Self { times, nodes, order })
+        let config_keys = nodes.iter().map(config_key).collect();
+        Ok(Self {
+            times,
+            nodes,
+            order,
+            config_keys,
+        })
     }
 
     /// The node configurations, in the order they are written in.
@@ -295,7 +332,30 @@ impl Graph {
         window: &Window,
         sources: HashMap<String, CharacterScene>,
     ) -> Result<Stack, GraphError> {
-        self.compose_window_impl(window, sources, None, None, &HashMap::new())
+        self.compose_window_impl(window, sources, None, None, &HashMap::new(), None, (0, 0))
+    }
+
+    /// [`Graph::compose_window`] over a node cache: every node whose
+    /// configuration, inputs and sampled times are the ones a cached answer
+    /// was worked out from is answered from the cache instead of applied, and
+    /// only the rest is composed. The stack is the one a composition with no
+    /// cache gives, and `Stack::layer_cached` / `Stack::cache_hits` say what
+    /// was reused.
+    pub fn compose_window_cached(
+        &self,
+        window: &Window,
+        cache: &mut Cache,
+    ) -> Result<Stack, GraphError> {
+        let base = (cache.hits(), cache.misses());
+        self.compose_window_impl(
+            window,
+            HashMap::new(),
+            None,
+            None,
+            &HashMap::new(),
+            Some(cache),
+            base,
+        )
     }
 
     /// Run the nodes `node` reads and answer the flow that node holds: every
@@ -318,7 +378,34 @@ impl Graph {
         node: &str,
         sources: HashMap<String, CharacterScene>,
     ) -> Result<Stack, GraphError> {
-        self.compose_window_impl(window, sources, Some(node), None, &HashMap::new())
+        self.compose_window_impl(
+            window,
+            sources,
+            Some(node),
+            None,
+            &HashMap::new(),
+            None,
+            (0, 0),
+        )
+    }
+
+    /// [`Graph::compose_until`] over a node cache.
+    pub fn compose_until_cached(
+        &self,
+        window: &Window,
+        node: &str,
+        cache: &mut Cache,
+    ) -> Result<Stack, GraphError> {
+        let base = (cache.hits(), cache.misses());
+        self.compose_window_impl(
+            window,
+            HashMap::new(),
+            Some(node),
+            None,
+            &HashMap::new(),
+            Some(cache),
+            base,
+        )
     }
 
     /// The times the graph's clock samples at under `window`: the window kept
@@ -351,9 +438,16 @@ impl Graph {
     ///   keeps, so a reference means the same pose it means in a composition
     ///   of the whole clock); a `mix` pulls the input time each of its cuts
     ///   reads at each demanded output time.
-    /// - A read at a time the input is not sampled at is a spline read of the
-    ///   input's whole clip, so that input is composed on its whole grid: the
-    ///   answer stays the one a composition of the whole clock gives.
+    /// - A read at a time the input is not sampled at is a spline read: a
+    ///   curve reads one time out of the keys around it (the two it falls
+    ///   between and one more on each side), so the input is composed at
+    ///   those keys and at nothing else. The answer at the time is still the
+    ///   one a composition of the whole clock gives, because those keys are
+    ///   the keys that composition would have read.
+    ///
+    /// A time the graph's clock does not sample is answered the same way: the
+    /// target is composed at the keys around it and the answer is read out of
+    /// them.
     ///
     /// The stack's `times` are the requested times, and `Stack::layer_times`
     /// says which sampled times each layer was applied at.
@@ -372,10 +466,40 @@ impl Graph {
         window: &Window,
         node: Option<&str>,
         times: &[f64],
+        sources: HashMap<String, CharacterScene>,
+    ) -> Result<Stack, GraphError> {
+        self.compose_at_impl(window, node, times, sources, None)
+    }
+
+    /// [`Graph::compose_at`] over a node cache: the nodes and sampled times
+    /// the demanded times read are cached one by one, so asking for one more
+    /// time of the same graph, or a time of a graph whose tail changed, opens
+    /// and solves only what is new.
+    pub fn compose_at_cached(
+        &self,
+        window: &Window,
+        node: Option<&str>,
+        times: &[f64],
+        cache: &mut Cache,
+    ) -> Result<Stack, GraphError> {
+        self.compose_at_impl(window, node, times, HashMap::new(), Some(cache))
+    }
+
+    fn compose_at_impl(
+        &self,
+        window: &Window,
+        node: Option<&str>,
+        times: &[f64],
         mut sources: HashMap<String, CharacterScene>,
+        mut cache: Option<&mut Cache>,
     ) -> Result<Stack, GraphError> {
         // The imports the answer reads are opened once: the clock reads their
-        // clip ranges, and the composition uses the same flows.
+        // clip ranges, and the composition uses the same flows. Opening them
+        // is cached too, so the count starts here, before the preopening.
+        let base = match &cache {
+            Some(cache) => (cache.hits(), cache.misses()),
+            None => (0, 0),
+        };
         let wanted = match node {
             Some(target) => Some(self.ancestors(target)?),
             None => None,
@@ -386,12 +510,20 @@ impl Graph {
                 if wanted.as_ref().is_some_and(|needed| !needed.contains(id)) {
                     continue;
                 }
+                let key = import_key(id, asset, skeleton.as_deref());
+                if let Some(hit) = cache.as_mut().and_then(|cache| cache.get(key)) {
+                    preopened.insert(id.clone(), hit.flow.clone());
+                    continue;
+                }
                 let flow = import_flow(id, asset, skeleton.as_deref(), &mut sources)?;
+                if let Some(cache) = cache.as_mut() {
+                    cache.put(key, Entry::new(flow.clone(), None));
+                }
                 preopened.insert(id.clone(), flow);
             }
         }
         let plan = self.plan(window, node, times, &preopened)?;
-        self.compose_window_impl(window, sources, node, Some(&plan), &preopened)
+        self.compose_window_impl(window, sources, node, Some(&plan), &preopened, cache, base)
     }
 
     /// What a full composition of the clock would do with time, worked out
@@ -475,7 +607,8 @@ impl Graph {
 
     /// Which sampled times of each node answering `requested` at `until` needs:
     /// the demanded times pulled back through the graph along the reads
-    /// (`NodeConfig::time_reads`) and the cuts each `mix` makes.
+    /// (`NodeConfig::time_reads`) and the cuts each `mix` makes; a time between
+    /// samples is pulled back as the keys around it (`spline_window`).
     fn plan(
         &self,
         window: &Window,
@@ -503,34 +636,22 @@ impl Graph {
             ));
         }
         let grid = clock.grid_of(&target);
-        let mut wanted: Vec<f64> = Vec::with_capacity(requested.len());
-        for &time in requested {
-            match grid
-                .iter()
-                .copied()
-                .find(|sample| (*sample - time).abs() <= TIME_EPSILON)
-            {
-                Some(sample) => wanted.push(sample),
-                None => {
-                    let said = match (grid.first(), grid.last()) {
-                        (Some(first), Some(last)) => format!(
-                            "{first}..{last} by {}",
-                            self.times.step.unwrap_or(0.0)
-                        ),
-                        _ => "no time".to_owned(),
-                    };
-                    return Err(GraphError::Config(format!(
-                        "the graph does not sample {time} at {target} (its clock runs {said})"
-                    )));
-                }
-            }
-        }
+        let mut wanted: Vec<f64> = requested.to_vec();
         wanted.sort_by(f64::total_cmp);
         wanted.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
+        // The target is answered at the samples around each asked time: the
+        // time itself when it is one, and the keys the curve reads it out of
+        // when it falls between two.
+        let mut samples: Vec<f64> = Vec::with_capacity(wanted.len());
+        for &time in &wanted {
+            samples.extend(spline_window(grid, time));
+        }
+        samples.sort_by(f64::total_cmp);
+        samples.dedup_by(|left, right| (*left - *right).abs() <= TIME_EPSILON);
 
         let mut needed: HashMap<String, Vec<f64>> = HashMap::new();
         let mut first: HashMap<String, f64> = HashMap::new();
-        needed.insert(target.clone(), wanted.clone());
+        needed.insert(target.clone(), samples);
         // Consumers first: every node is asked for its times before the nodes
         // it reads are, so a node's demand is whole when its own reads are
         // pulled back.
@@ -645,6 +766,19 @@ impl Graph {
         Ok(needed)
     }
 
+    /// The content key of a node's configuration: its JSON as written without
+    /// its `id`, and for a `blendshape` that reads channel tracks from a file,
+    /// that file too.
+    fn config_key(&self, index: usize) -> u64 {
+        let base = self.config_keys.get(index).copied().unwrap_or(0);
+        match self.nodes.get(index) {
+            Some(NodeConfig::Blendshape {
+                from: Some(path), ..
+            }) => stamp(Key::new("from").node(base), Path::new(path)).finish(),
+            _ => base,
+        }
+    }
+
     /// The times a node reading `flow` samples: the graph's own, kept by the
     /// window and cut down to the span the flow's clip covers where a `mix`
     /// cut it — a clip cut out to be solved is solved on its own span only.
@@ -688,6 +822,10 @@ impl Graph {
         until: Option<&str>,
         plan: Option<&Plan>,
         preopened: &HashMap<String, Flow>,
+        mut cache: Option<&mut Cache>,
+        // The cache counters when the command began, before any import it
+        // opened ahead of the loop.
+        base: (usize, usize),
     ) -> Result<Stack, GraphError> {
         let mut flows: HashMap<String, Flow> = HashMap::with_capacity(self.nodes.len());
         let mut layers = Vec::new();
@@ -698,6 +836,11 @@ impl Graph {
         let mut layer_rigs = Vec::new();
         let mut befores = Vec::new();
         let mut before_controllers = Vec::new();
+        // Every node's content key, as the loop walks the graph: a node's key
+        // is over its own configuration and the keys of the flows it reads.
+        let mut keys: HashMap<String, u64> = HashMap::with_capacity(self.nodes.len());
+        let mut layer_cached: Vec<bool> = Vec::new();
+        let (hits_before, misses_before) = base;
         // A composition asked to stop at one node reads only what that node
         // reads: every other node is left out, and the flow it answers is the
         // one it would have had in the whole graph. In a demand composition
@@ -727,9 +870,21 @@ impl Graph {
                     asset,
                     skeleton,
                 } => {
+                    let key = import_key(id, asset, skeleton.as_deref());
+                    keys.insert(id.clone(), key);
                     let flow = match preopened.get(id) {
                         Some(flow) => flow.clone(),
-                        None => import_flow(id, asset, skeleton.as_deref(), &mut sources)?,
+                        None => match cache.as_mut().and_then(|cache| cache.get(key)) {
+                            Some(hit) => hit.flow.clone(),
+                            None => {
+                                let flow =
+                                    import_flow(id, asset, skeleton.as_deref(), &mut sources)?;
+                                if let Some(cache) = cache.as_mut() {
+                                    cache.put(key, Entry::new(flow.clone(), None));
+                                }
+                                flow
+                            }
+                        },
                     };
                     flows.insert(id.clone(), flow);
                 }
@@ -746,7 +901,23 @@ impl Graph {
                     let second = flows.get(second_id).ok_or_else(|| {
                         GraphError::Config(format!("merge input {second_id} has no flow"))
                     })?;
-                    flows.insert(id.clone(), merge::merge(first, second));
+                    let key = Key::new("merge")
+                        .node(self.config_key(index))
+                        .node(keys.get(first_id).copied().unwrap_or(0))
+                        .node(keys.get(second_id).copied().unwrap_or(0))
+                        .finish();
+                    keys.insert(id.clone(), key);
+                    let merged = match cache.as_mut().and_then(|cache| cache.get(key)) {
+                        Some(hit) => hit.flow.clone(),
+                        None => {
+                            let flow = merge::merge(first, second);
+                            if let Some(cache) = cache.as_mut() {
+                                cache.put(key, Entry::new(flow.clone(), None));
+                            }
+                            flow
+                        }
+                    };
+                    flows.insert(id.clone(), merged);
                 }
                 NodeConfig::Mix { id, inputs, clips } => {
                     let mut sources = Vec::with_capacity(inputs.len());
@@ -773,8 +944,24 @@ impl Graph {
                         Some(plan) => plan.times(id).to_vec(),
                         None => clock.clone(),
                     };
-                    let mixed = crate::mix::mix(&base, inputs, clips, &sources, &clock, &wanted)
-                        .map_err(|error| error.at(id))?;
+                    let mut key = Key::new("mix").node(self.config_key(index));
+                    for input_id in inputs {
+                        key = key.node(keys.get(input_id).copied().unwrap_or(0));
+                    }
+                    let key = key.numbers(&clock).numbers(&wanted).finish();
+                    keys.insert(id.clone(), key);
+                    let mixed = match cache.as_mut().and_then(|cache| cache.get(key)) {
+                        Some(hit) => hit.flow.clone(),
+                        None => {
+                            let mixed =
+                                crate::mix::mix(&base, inputs, clips, &sources, &clock, &wanted)
+                                    .map_err(|error| error.at(id))?;
+                            if let Some(cache) = cache.as_mut() {
+                                cache.put(key, Entry::new(mixed.clone(), None));
+                            }
+                            mixed
+                        }
+                    };
                     flows.insert(id.clone(), mixed);
                 }
                 _ => {
@@ -784,12 +971,6 @@ impl Graph {
                     let input_flow = flows.get(input_id).cloned().ok_or_else(|| {
                         GraphError::Config(format!("input {input_id} has no flow"))
                     })?;
-                    // Invariant: a step is built and run against its input
-                    // flow's rig and animation, so joint indices mean the
-                    // flow's own joints even after a merge.
-                    let built = node
-                        .build(&input_flow.rig)
-                        .map_err(|error| error.at(node.id()))?;
                     let times = match plan {
                         Some(plan) => plan.times(node.id()).to_vec(),
                         None => self.sample_times(&input_flow, window)?,
@@ -801,50 +982,95 @@ impl Graph {
                         Some(plan) => plan.first(node.id()),
                         None => times.first().copied().unwrap_or(0.0),
                     };
-                    let started = Instant::now();
-                    let output = built
-                        .apply(Input {
-                            rig: &input_flow.rig,
-                            animation: &input_flow.animation,
-                            unplaced: &input_flow.unplaced,
-                            controllers: &input_flow.controllers,
-                            times: &times,
-                            first,
-                        })
-                        .map_err(|error| error.at(node.id()))?;
-                    durations.push(started.elapsed());
+                    let key = Key::new("step")
+                        .text(node.kind())
+                        .node(self.config_key(index))
+                        .node(keys.get(input_id).copied().unwrap_or(0))
+                        .numbers(&times)
+                        .number(first)
+                        .number(self.times.step.unwrap_or(0.0))
+                        .finish();
+                    keys.insert(node.id().to_owned(), key);
+                    let hit = cache.as_mut().and_then(|cache| cache.get(key));
+                    let cached = hit.is_some();
+                    let (layer, duration, flow) = match hit {
+                        Some(entry) => {
+                            let (layer, duration) = match &entry.layer {
+                                Some((layer, duration)) => (layer.clone(), *duration),
+                                None => (Layer::default(), Duration::ZERO),
+                            };
+                            (layer, duration, entry.flow.clone())
+                        }
+                        None => {
+                            // Invariant: a step is built and run against its
+                            // input flow's rig and animation, so joint indices
+                            // mean the flow's own joints even after a merge.
+                            let built = node
+                                .build(&input_flow.rig)
+                                .map_err(|error| error.at(node.id()))?;
+                            let started = Instant::now();
+                            let output = built
+                                .apply(Input {
+                                    rig: &input_flow.rig,
+                                    animation: &input_flow.animation,
+                                    unplaced: &input_flow.unplaced,
+                                    controllers: &input_flow.controllers,
+                                    times: &times,
+                                    first,
+                                })
+                                .map_err(|error| error.at(node.id()))?;
+                            let duration = started.elapsed();
+                            let mut animation = input_flow.animation.clone();
+                            animation.apply_operation(
+                                &output.delta,
+                                &times,
+                                self.times.step,
+                                true,
+                            );
+                            let mut unplaced = input_flow.unplaced.clone();
+                            unplaced.apply_operation(
+                                &output.delta,
+                                &times,
+                                self.times.step,
+                                false,
+                            );
+                            let mut controllers = input_flow.controllers.clone();
+                            controllers.extend(&output.controllers);
+                            let layer = Layer {
+                                delta: output.delta,
+                                controllers: output.controllers,
+                                residuals: output.residuals,
+                            };
+                            let flow = Flow {
+                                scene: input_flow.scene.clone(),
+                                skeleton: input_flow.skeleton,
+                                rig: input_flow.rig.clone(),
+                                animation,
+                                unplaced,
+                                controllers,
+                                parts: input_flow.parts.clone(),
+                                span: input_flow.span,
+                            };
+                            if let Some(cache) = cache.as_mut() {
+                                cache.put(
+                                    key,
+                                    Entry::new(flow.clone(), Some((layer.clone(), duration))),
+                                );
+                            }
+                            (layer, duration, flow)
+                        }
+                    };
+                    durations.push(duration);
                     layer_times.push(times.clone());
-
-                    let mut animation = input_flow.animation.clone();
-                    animation.apply_operation(&output.delta, &times, self.times.step, true);
-                    let mut unplaced = input_flow.unplaced.clone();
-                    unplaced.apply_operation(&output.delta, &times, self.times.step, false);
-                    let mut controllers = input_flow.controllers.clone();
-                    controllers.extend(&output.controllers);
+                    layer_cached.push(cached);
 
                     kinds.push(node.kind());
                     ids.push(node.id().to_owned());
                     layer_rigs.push(input_flow.rig.clone());
-                    befores.push(input_flow.animation);
-                    before_controllers.push(input_flow.controllers);
-                    layers.push(Layer {
-                        delta: output.delta,
-                        controllers: output.controllers,
-                        residuals: output.residuals,
-                    });
-                    flows.insert(
-                        node.id().to_owned(),
-                        Flow {
-                            scene: input_flow.scene,
-                            skeleton: input_flow.skeleton,
-                            rig: input_flow.rig,
-                            animation,
-                            unplaced,
-                            controllers,
-                            parts: input_flow.parts,
-                            span: input_flow.span,
-                        },
-                    );
+                    befores.push(input_flow.animation.clone());
+                    before_controllers.push(input_flow.controllers.clone());
+                    layers.push(layer);
+                    flows.insert(node.id().to_owned(), flow);
                 }
             }
         }
@@ -880,6 +1106,13 @@ impl Graph {
             }
         }
 
+        let (cache_hits, cache_misses) = match &cache {
+            Some(cache) => (
+                cache.hits() - hits_before,
+                cache.misses() - misses_before,
+            ),
+            None => (0, 0),
+        };
         Ok(Stack {
             layers,
             flow,
@@ -892,6 +1125,9 @@ impl Graph {
             befores,
             before_controllers,
             imports,
+            layer_cached,
+            cache_hits,
+            cache_misses,
         })
     }
 }
@@ -984,6 +1220,112 @@ impl Stack {
     pub fn imports(&self) -> &[(String, String, Flow)] {
         &self.imports
     }
+
+    /// Whether step layer `index` was answered from the node cache instead of
+    /// applied. Always `false` for a composition run without a cache.
+    pub fn layer_cached(&self, index: usize) -> bool {
+        self.layer_cached.get(index).copied().unwrap_or(false)
+    }
+
+    /// How many nodes this composition answered from the node cache.
+    pub fn cache_hits(&self) -> usize {
+        self.cache_hits
+    }
+
+    /// How many nodes this composition had to compose.
+    pub fn cache_misses(&self) -> usize {
+        self.cache_misses
+    }
+}
+
+/// A content key being built: what a node's answer is a function of. Written
+/// by hand rather than through `Hash` so the shape of the key is in one place.
+struct Key(DefaultHasher);
+
+impl Key {
+    fn new(tag: &str) -> Self {
+        Self(DefaultHasher::new()).text(tag)
+    }
+
+    /// A string, closed by a byte no UTF-8 string holds, so `"ab" + "c"` and
+    /// `"a" + "bc"` never share a key.
+    fn text(mut self, value: &str) -> Self {
+        self.0.write(value.as_bytes());
+        self.0.write_u8(0xff);
+        self
+    }
+
+    fn number(mut self, value: f64) -> Self {
+        self.0.write_u64(value.to_bits());
+        self
+    }
+
+    /// A list of times (or any numbers): its length, then each value, so two
+    /// different lists never share a key.
+    fn numbers(mut self, values: &[f64]) -> Self {
+        self.0.write_u64(values.len() as u64);
+        for &value in values {
+            self.0.write_u64(value.to_bits());
+        }
+        self
+    }
+
+    fn node(mut self, key: u64) -> Self {
+        self.0.write_u64(key);
+        self
+    }
+
+    fn finish(self) -> u64 {
+        self.0.finish()
+    }
+}
+
+/// The hash of a node's configuration: its JSON without the `id` — a step's
+/// answer does not depend on what it is called. An `import` does (its id names
+/// the part it brings in) and is keyed by [`import_key`] instead.
+fn config_key(node: &NodeConfig) -> u64 {
+    let mut value = serde_json::to_value(node).unwrap_or(serde_json::Value::Null);
+    if !matches!(node, NodeConfig::Import { .. }) {
+        if let serde_json::Value::Object(map) = &mut value {
+            map.remove("id");
+        }
+    }
+    Key::new("config")
+        .text(&serde_json::to_string(&value).unwrap_or_default())
+        .finish()
+}
+
+/// Add a file's own identity to a key: its path, size and modification time.
+/// A rewritten asset, sidecar or channel file is a different input, so every
+/// node that read it is composed again.
+fn stamp(key: Key, path: &Path) -> Key {
+    let key = key.text(&path.to_string_lossy());
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |duration| duration.as_secs_f64());
+            key.number(meta.len() as f64).number(modified)
+        }
+        Err(_) => key.number(-1.0).number(-1.0),
+    }
+}
+
+/// The key of an `import` node: its id (which names the part), the asset and
+/// skeleton it names, and the files it opens.
+fn import_key(id: &str, asset: &str, skeleton: Option<&str>) -> u64 {
+    let key = Key::new("import")
+        .text(id)
+        .text(asset)
+        .text(skeleton.unwrap_or(""));
+    let key = stamp(key, Path::new(asset));
+    let key = match MainAxes::beside(asset) {
+        Some(sidecar) => stamp(key, &sidecar),
+        None => key,
+    };
+    key.finish()
 }
 
 /// Build a flow from an imported (or in-memory overridden) scene.

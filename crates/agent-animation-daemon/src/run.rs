@@ -2,7 +2,7 @@
 //! imported asset's scene when an output path is given.
 
 use agent_animation::MainAxes;
-use agent_animation_graph::{Rig, bake, world_position};
+use agent_animation_graph::{Cache, Rig, bake, world_position};
 use agent_usd::{CharacterScene, Stage};
 use serde_json::Value;
 
@@ -10,16 +10,19 @@ use crate::args::Args;
 use crate::asset::load_graph;
 use crate::report::{self, json_extreme, json_residual};
 
-pub fn run_graph(args: &Args) -> Result<Value, String> {
+pub fn run_graph(args: &Args, cache: &mut Cache) -> Result<Value, String> {
     let graph_value = args.get("graph").ok_or("run_graph wants graph")?;
     let graph = load_graph(graph_value)?;
     let window = args.window()?;
     // `node` names the node whose clip to answer: only what that node reads is
     // composed, and with `out` it is that node's clip that is baked.
     let node = args.string("node");
-    let stack = match node.as_deref() {
-        Some(node) => graph.compose_until(&window, node),
-        None => graph.compose_window(&window),
+    let cached = args.cache_enabled();
+    let stack = match (node.as_deref(), cached) {
+        (Some(node), true) => graph.compose_until_cached(&window, node, cache),
+        (Some(node), false) => graph.compose_until(&window, node),
+        (None, true) => graph.compose_window_cached(&window, cache),
+        (None, false) => graph.compose_window(&window),
     }
     .map_err(|error| error.to_string())?;
     let times = stack.times();
@@ -52,6 +55,7 @@ pub fn run_graph(args: &Args) -> Result<Value, String> {
                     .layer_durations()
                     .get(summary.index)
                     .map_or(0.0, |duration| duration.as_secs_f64() * 1.0e3),
+                "cached": stack.layer_cached(summary.index),
                 "keys": layer.delta.key_count(),
                 "joints": layer.delta.joints().map(|(joint, _)| rig.name(joint)).collect::<Vec<_>>(),
                 "channels": layer.delta.channels().map(|(channel, _)| rig.channel_name(channel)).collect::<Vec<_>>(),
@@ -100,6 +104,7 @@ pub fn run_graph(args: &Args) -> Result<Value, String> {
         "layers": layers,
         "controllers": controllers,
         "bake": bake,
+        "cache": {"hits": stack.cache_hits(), "misses": stack.cache_misses()},
     }))
 }
 
