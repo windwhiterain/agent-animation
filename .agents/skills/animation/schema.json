@@ -23,7 +23,9 @@
         },
         "out": { "type": "string" },
         "size": { "type": "integer" },
-        "force": { "type": "boolean" }
+        "force": { "type": "boolean" },
+        "per_page": { "type": "integer" },
+        "columns": { "type": "integer" }
       },
       "harness_control": false
     },

@@ -234,6 +234,50 @@ def drop_unskinned_helpers():
             bpy.data.objects.remove(obj, do_unlink=True)
 
 
+def bind_weightless_vertices(armature):
+    """Bind stray vertices that no face uses and no bone weights to the root.
+
+    Some Rocketbox FBX files carry a few leftover points no face references and
+    no vertex group weights; the engine rejects a whole mesh whose influence
+    weights sum to zero on any point. Binding those points to the armature's
+    root bone keeps the mesh loadable and moves no drawn geometry. A drawn
+    vertex with no weight is a real defect, so that is refused.
+    """
+    if armature is None:
+        return
+    root = next((bone.name for bone in armature.data.bones if bone.parent is None), None)
+    if root is None:
+        return
+    fixed = 0
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        skinned = any(
+            modifier.type == "ARMATURE" and modifier.object == armature
+            for modifier in obj.modifiers
+        )
+        if obj.parent != armature and not skinned:
+            continue
+        used = set()
+        for polygon in obj.data.polygons:
+            used.update(polygon.vertices)
+        stray = [
+            vertex.index
+            for vertex in obj.data.vertices
+            if sum(group.weight for group in vertex.groups) <= 1e-6
+        ]
+        if not stray:
+            continue
+        drawn = [index for index in stray if index in used]
+        if drawn:
+            raise SystemExit(f"{obj.name}: {len(drawn)} drawn vertices have zero skin weight")
+        group = obj.vertex_groups.get(root) or obj.vertex_groups.new(name=root)
+        group.add(stray, 1.0, "REPLACE")
+        fixed += len(stray)
+    if fixed:
+        print(f"bound {fixed} weightless vertices to {root!r}")
+
+
 def keep_only_prefixed_meshes(prefixes):
     """Drop mesh objects whose names match none of `prefixes`."""
     if not prefixes:
@@ -391,6 +435,7 @@ def main():
     action = assign_action(armature, args.action)
     rotate_scene(armature, args.rotate_z)
     drop_unskinned_helpers()
+    bind_weightless_vertices(armature)
 
     for obj in bpy.data.objects:
         if obj.type == "ARMATURE":

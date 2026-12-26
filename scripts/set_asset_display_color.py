@@ -78,7 +78,8 @@ def _mesh_map(default, **meshes):
 # Linear-RGB colours keyed by the stage path relative to the repository root.
 # A value is either one (r, g, b) for every mesh or {"default": ..., "meshes":
 # {name: colour}} resolved per mesh. Keep this map the single source of truth:
-# fetch_open_assets.py consults it too.
+# fetch_open_assets.py consults it too. A Rocketbox avatar with no row of its
+# own falls back to `ROCKETBOX_DISPLAY_COLOR` (see `color_for`).
 DISPLAY_COLORS: dict[str, Any] = {
     "assets/khronos/Fox/Fox.walk.usdc": (0.701, 0.242, 0.022),
     "assets/khronos/CesiumMan/CesiumMan.usdc": (0.739, 0.805, 0.832),
@@ -160,14 +161,22 @@ def _relative_key(path: Path) -> str:
         return resolved.as_posix()
 
 
+# Every Microsoft Rocketbox avatar has the same fallback: its body/head colour
+# is the PNG pair under its `textures/`, and a mesh whose map cannot be read
+# shows this warm skin tone (the same value as Female_Adult_13's row above).
+ROCKETBOX_DISPLAY_COLOR = (0.580, 0.350, 0.250)
+
+
 def color_for(path: Path) -> Any:
     key = _relative_key(path)
-    if key not in DISPLAY_COLORS:
-        raise SystemExit(
-            f"no display colour is configured for {key}; "
-            "add it to DISPLAY_COLORS in scripts/set_asset_display_color.py"
-        )
-    return DISPLAY_COLORS[key]
+    if key in DISPLAY_COLORS:
+        return DISPLAY_COLORS[key]
+    if key.startswith("assets/rocketbox/") and key.endswith(".usdc"):
+        return ROCKETBOX_DISPLAY_COLOR
+    raise SystemExit(
+        f"no display colour is configured for {key}; "
+        "add it to DISPLAY_COLORS in scripts/set_asset_display_color.py"
+    )
 
 
 def _color_for_mesh(prim, spec: Any) -> tuple[float, float, float]:

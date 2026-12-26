@@ -56,15 +56,16 @@ License 1.0 with the required credit; KayKit/Quaternius are CC0.)
 | Fox (`khronos/Fox/`) | model CC0 1.0 (PixelMannen); rig & animation CC-BY 4.0 (tomkranis, @AsoboStudio, @scurest) | 24 joints, 1,728 pts | rest pose only (source clips: Walk, Run, Survey) | — |
 | CesiumMan (`khronos/CesiumMan/`) | CC-BY 4.0 © 2017 Cesium | 19 joints, 3,273 pts | rest pose only (source clip: `Anim_0` walk) | — |
 | RiggedFigure (`khronos/RiggedFigure/`) | CC-BY 4.0 © 2017 Cesium | 19 joints, 370 pts | rest pose only (source clip: `Anim_0` rotations) | — |
-| Rocketbox `Female_Adult_13` (`rocketbox/Female_Adult_13/`) | MIT © 2020 Microsoft | 80 joints (body + face bones), 4,734 pts, 3 `GeomSubset` materials (body, head, opacity) → 3 render meshes | rest pose only (source pose was held A-pose) | 175 blend shape channels in the source's own names (`AK_*`, `AA_VI_*`, `AU_*`, `HB_*`, `SR_*`); no sidecar |
+| Rocketbox, all 115 avatars (`rocketbox/<Name>/`) | MIT © 2020 Microsoft | each avatar is one mesh, 2,204–7,928 pts, on the shared `Bip01` skeleton: 80 joints on 111 avatars, 64 on `Police_Female_01`/`Police_Male_02`, 53 on `Female_Adult_16`; one `GeomSubset` material per map (body, head, opacity, and helmet/tools/pistol/equipment/… on the profession avatars) | rest pose only (A-pose source, motion stripped) | 175 blend shape channels each in the source's own names (`AK_*`, `AA_VI_*`, `AU_*`, `HB_*`, `SR_*`); no sidecar |
 | Quaternius `Superhero_Male` / `Superhero_Female` (`quaternius/`) | CC0 1.0 (Quaternius; free Standard zip, sha256-pinned) | 65 joints; 4 skinned meshes each (body, eyes, eyebrows, hair), 9,240 / 11,924 pts | rest pose only (no clips in source) | — |
 | KayKit `Knight` / `Mage` / `Rogue` / `Barbarian` (`kaykit/`) | CC0 1.0 (Kay Lousberg, commit `672074b`) | 41 joints; 7–8 skinned meshes each (body, head, arms, legs, hat/helmet, cape), 3,567–4,276 pts | rest pose only (source glbs carry 76 clips, stripped) | — |
 | VRM 1.0 `Seed-san` (`vrm/Seed-san/`) | **VRM Public License 1.0** © VirtualCast, Inc. — attribution required, *not* CC/MIT | 132 joints, 5 source meshes (head, hair, hair_tail, robo_arm, wear) split by `GeomSubset` materials into 21 render meshes, 34,059 pts | rest pose only (source has no clips) | 43 blend shape channels in the source's own names (`blink_L`, `eye_smile`, `face_happy`, `lip_a`, …); 32,095 sparse offsets; no sidecar |
 Each textured asset now carries its `UsdPreviewSurface` materials and a
 `textures/` folder beside the USD stage: Fox and CesiumMan have their glTF
 base-colour map, Quaternius its body/eye/hair maps, KayKit its 1024² gradient
-atlas, Seed-san its embedded VRM base-colour maps, and Rocketbox its three
-color TGAs converted to PNG. Each mesh also keeps one flat linear-RGB
+atlas, Seed-san its embedded VRM base-colour maps, and every Rocketbox avatar
+its `*_color*` TGAs (body, head, opacity and the prop maps the source has)
+converted to PNG. Each mesh also keeps one flat linear-RGB
 `primvars:displayColor` fallback, used when no texture or UV set can be read:
 Fox orange (0.701, 0.242, 0.022), CesiumMan light blue-grey (0.739, 0.805,
 0.832), RiggedFigure blue-grey (0.500, 0.560, 0.640), Rocketbox warm skin tone
@@ -101,7 +102,11 @@ Where the open assets themselves come from:
   `Assets/Avatars/Adults/Female_Adult_13/Textures/` (pinned and downloaded by
   `fetch_open_assets.py`, converted to PNG in the asset's `textures/` folder;
   normal/specular maps are still not read) and there is no motion in the
-  avatar FBX unless you pair it with an animation FBX.- **Quaternius Universal Base Characters** —
+  avatar FBX unless you pair it with an animation FBX. All 115 avatars are
+  committed under `assets/rocketbox/`; the other 114 are pinned in
+  `scripts/rocketbox_assets.py` (each `_facial.fbx` and every `*_color*.tga`).
+
+- **Quaternius Universal Base Characters** —
   <https://quaternius.com/packs/universalbasecharacters.html>, free Standard zip
   via <https://quaternius.itch.io/universal-base-characters> (CC0 1.0,
   sha256-pinned in `scripts/fetch_open_assets.py`). The Standard tier has the
@@ -242,7 +247,11 @@ assets; the same steps apply to any new source.
    the character to face +X with the rotation baked into armature/mesh data.
    Bone-parented rigid attachments (KayKit helmet/hat/cape) are converted to
    single-bone skinned meshes (weight 1) because the USD importer skips meshes
-   without joint influences.
+   without joint influences. Points no face uses and no bone weights (a few
+   Rocketbox `_facial.fbx` files leave some: `Construction_Male_07`,
+   `Construction_Male_08`, `Female_Adult_04`, `Female_Party_02`,
+   `Sports_Female_01`) are bound to the root `Bip01 Pelvis` bone; the importer
+   rejects a mesh whose influence weights sum to zero on any point.
    Verified output against this importer:   - `SkelRoot` / `Skeleton` with `bindTransforms` and `restTransforms`;
    - a `SkelAnimation` with joint tracks **and**, when the mesh has shape
      keys, `uniform token[] blendShapes` + `float[] blendShapeWeights` with a

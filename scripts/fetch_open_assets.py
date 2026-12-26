@@ -55,6 +55,8 @@ QUATERNIUS_PACK_SHA256 = (
     "fdbf1804c90dfc1ea03e992bff7da2dfd1a79318e13270a660180f9308455f40"
 )
 
+from rocketbox_assets import ROCKETBOX_ASSETS
+
 
 def github_raw(repo, commit, path):
     return f"https://raw.githubusercontent.com/{repo}/{commit}/{path}"
@@ -284,7 +286,7 @@ ASSETS = [
         "sparsify": True,
         "clips": [(None, "assets/vrm/Seed-san/Seed-san.usdc")],
     },
-]
+] + ROCKETBOX_ASSETS
 
 
 def sha256_of(path):
@@ -421,7 +423,7 @@ def blender_export(blender, source, destination, action, units, append=(), keep_
     for line in result.stdout.splitlines():
         if line.startswith(("armature ", "mesh ", "action ", "append", "drop",
                             "skinned ", "rotated ", "exported ", "remapped ",
-                            "converted ", "normalized ")):
+                            "converted ", "normalized ", "bound ")):
             print("  " + line)
 
 

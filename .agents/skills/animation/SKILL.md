@@ -23,7 +23,8 @@ the `animation-benchmark` skill, not here.
 List every `.usd` / `.usda` / `.usdc` / `.usdz` under `paths` (default
 `["assets"]`) as a list of dicts, each condensed from `describe`:
 
-- `asset`, `skeleton`, `joints`, `meshes`, `points`
+- `asset`, `skeleton`, `joints`, `meshes`, `points`, `meters_per_unit`
+  (`0.01` = centimetres, `1` = metres; the character's own unit)
 - `clips`: `path`, `joints`, `key_times`, `playback_range`, `channels`,
   `resting_channels`
 - `blend_shape_channels`, `blend_shape_targets`, `face_aliases`
@@ -31,13 +32,20 @@ List every `.usd` / `.usda` / `.usdc` / `.usdz` under `paths` (default
   skeleton's rest joint positions in stage units), `license`, `diagnostics`
 - `error` instead of the facts when the asset cannot be opened
 
-### `casting_sheet(paths=None, out="assets", size=360, force=False)`
+### `casting_sheet(paths=None, out="assets", size=360, force=False, per_page=0, columns=0)`
 
 Run `catalog(paths)`, render one thumbnail per asset with `render_still` (the
-middle of its first clip, framed on its rest bounds), and write`casting-sheet.png` plus `CASTING.md` under `out`. Thumbnails are cached in
+middle of its first clip, framed on its rest bounds), and write `CASTING.md`
+under `out`. With `per_page=0` it writes one `casting-sheet.png` (3 columns
+wide by default). With `per_page=N` it writes pages
+`<out>/casting/sheet-01.png` … holding N thumbnails each (`columns` wide,
+default 4) and `CASTING.md` names the page and cell holding each asset — use
+that for a large set, because one sheet of 100+ assets is thousands of pixels
+tall and unreadable as an image. Thumbnails are cached in
 `.agents/skills/animation/.cache/casting/` by asset size/mtime (a temporary
-directory when the checkout is read-only); `force=True` re-renders. Returns`{"sheet", "markdown", "assets"}`.
-
+directory when the checkout is read-only); `force=True` re-renders. Returns
+`{"sheet", "markdown", "assets"}` (or `"sheets"` as a list of page paths when
+paged).
 ### `thumbnail(asset, out, time=None, width=360, height=360, eye=None, target=None)`
 
 Render one frame of `asset` to a PNG. Without `time`, uses the middle of the
@@ -211,9 +219,10 @@ out="leg.mp4")` renders it straight from the composed animation (no USD written)
 
 ## Typical flow for a storyboard creator
 
-1. `casting_sheet()` — look at `assets/casting-sheet.png` and read
-   `assets/CASTING.md` (`assets/` holds the current collection).
-2. Filter `catalog()` in Python by the facts you need (e.g. an asset with
+1. `casting_sheet()` — read `assets/CASTING.md` (the catalogue of every
+   asset's facts) and look at the contact-sheet pages
+   `assets/casting/sheet-*.png` (or `assets/casting-sheet.png` for a small
+   set) with the multimodal skill.2. Filter `catalog()` in Python by the facts you need (e.g. an asset with
    `blend_shape_channels > 0`, or a clip whose `key_times` is long enough).
 3. `describe(asset)` and `measure(asset, ...)` on the shortlist.
 4. `thumbnail(asset, out, time=...)` or `clip_video(asset, out)` to look at it.

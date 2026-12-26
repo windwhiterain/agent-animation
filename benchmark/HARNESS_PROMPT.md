@@ -10,6 +10,27 @@ animation.
 
 - Character asset: {asset}
 
+## Character assets
+
+`assets/` holds 125 character stages. When the request leaves the choice open,
+pick from this catalogue:
+
+- `assets/CASTING.md` — one row per asset: joints, meshes, points, units, clip,
+  face channels, licence, and the contact-sheet page cell.
+- `assets/casting/sheet-01.png` … `sheet-11.png` — labelled contact sheets, 12
+  thumbnails each; open the page you need with the multimodal skill.
+- `animation.catalog()` returns the same facts as a Python list (filter by the
+  `asset` path name, `joints`, `blend_shape_channels`, `meters_per_unit`, …);
+  `animation.thumbnail(asset, out)` renders one candidate.
+
+The 115 `assets/rocketbox/<Name>/<Name>.usdc` avatars are named
+`<Role>_<Gender>_<NN>` (`Female_Adult_*`, `Male_Adult_*`, `Business_Male_*`,
+`Police_Female_*`, `*_Child_*`, …) and share the `Bip01` skeleton (80 joints on
+111 of them, 64 or 53 on three), so a graph written for one fits the others.
+Rocketbox stages (and Fox) are centimetres (`metersPerUnit = 0.01`); the other
+families are metres (`1`) — use `units` to convert a copy when two chosen
+characters differ in unit or rig.
+
 ## Where to write
 
 Write all answer files under:

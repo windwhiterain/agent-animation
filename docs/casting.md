@@ -29,6 +29,7 @@ and returns one dict per asset, condensed from `describe`:
 | `asset` | the asset path (relative to the repository root when under it) |
 | `skeleton`, `joints` | the skeleton the graph would use and its joint count |
 | `meshes`, `points` | skinned meshes and their total point count |
+| `meters_per_unit` | the stage's own unit: `0.01` = centimetres (Fox, Rocketbox), `1` = metres (the rest) |
 | `clips` | each clip's `path`, `joints`, `key_times` count, `playback_range`, `channels`, `resting_channels` |
 | `blend_shape_channels` | blend shape channels over all clips |
 | `blend_shape_targets` | blend shape targets over all meshes |
@@ -58,17 +59,38 @@ shortlist = [
 ```python
 from animation import casting_sheet
 
-casting_sheet()          # writes assets/CASTING.md and assets/casting-sheet.png
+casting_sheet()                              # one assets/casting-sheet.png
+casting_sheet(per_page=12, columns=4)        # assets/casting/sheet-01.png ...
 ```
 
-`casting_sheet(paths=None, out="assets", size=360, force=False)` runs
-`catalog(paths)`, renders one `size`×`size` frame per asset (the middle of its
-first clip, framed on its rest bounds at yaw 0.65 / pitch 0.25) with
-`render_still`, and writes `CASTING.md` and `casting-sheet.png` under `out`. The
-title and two fact lines sit under each picture. Thumbnails are cached in
-`.agents/skills/animation/.cache/casting/`, keyed by the asset's size, mtime
-and pixel size; `force=True` re-renders. `thumbnail(asset, out, time=...,
-width=..., height=..., eye=..., target=...)` renders a single frame to a PNG.
+`casting_sheet(paths=None, out="assets", size=360, force=False, per_page=0,
+columns=0)` runs `catalog(paths)`, renders one `size`×`size` frame per asset
+(the middle of its first clip, framed on its rest bounds at yaw 0.65 /
+pitch 0.25) with `render_still`, and writes `CASTING.md` under `out`.
+
+- `per_page=0` writes one `casting-sheet.png` (`columns` wide, default 3). That
+  is fine for a handful of assets; a sheet of the 125 committed assets is one
+  image ~1500×18000 pixels, far too tall for whatever resolution a model reads
+  an image at.
+- `per_page=N` writes pages `casting/sheet-01.png` … holding N thumbnails each
+  (`columns` wide, default 4) and `CASTING.md` names the page and cell (`3 #7`)
+  holding each asset. The pages are each ≈1480×1300 with 360 px thumbnails at
+  `size=360`, `per_page=12`, `columns=4` — labelled with asset name, joints /
+  meshes / points, face counts and clip. That is the form the committed assets
+  use: eleven pages under `assets/casting/`.
+
+The title and two fact lines sit under each picture in the sheet. Thumbnails
+are cached in `.agents/skills/animation/.cache/casting/`, keyed by the asset's
+size, mtime and pixel size; `force=True` re-renders. `thumbnail(asset, out,
+time=..., width=..., height=..., eye=..., target=...)` renders a single frame
+to a PNG.
+
+Filter `CASTING.md` / `catalog()` first and open only the page that holds your
+shortlist. The asset names are the source's own and are already descriptive
+for Rocketbox (`Female_Adult_*`, `Male_Adult_*`, `Business_Male_*`,
+`Police_Female_*`, `*_Child_*`); the families are `rocketbox/` (115 avatars,
+one 80-joint `Bip01` skeleton on 111 of them), `quaternius/`, `kaykit/`,
+`khronos/` and `vrm/`.
 
 The sheet is how the look is shortlisted — the Khronos samples, the Rocketbox
 and Seed-san face avatars, the Quaternius and KayKit humanoids are
@@ -77,9 +99,12 @@ distinguishable at a glance — while `CASTING.md` / the PNG carry the numbers
 
 ## 3. From shortlist to shot
 
-1. **Survey**: `casting_sheet()` / `catalog()` and the sheet; shortlist by the
-   facts: joints/points, clip ranges, face channel count, the licence file, and
-   the thumbnail.
+1. **Survey**: `catalog()` / `CASTING.md` for the facts, then the contact-sheet
+   page that holds the shortlist (`assets/casting/sheet-NN.png`, open it with
+   the multimodal skill) or `thumbnail(asset, out)` for one candidate. Shortlist
+   by the facts: joints/points, units (`meters_per_unit`), clip ranges, face
+   channel count, the licence file, and the picture. Filtering is ordinary
+   Python, e.g. `[e for e in catalog() if "Female" in e["asset"] and e["joints"] == 80]`.
 2. **Inspect the shortlist**:
    - `describe(asset, skeleton=None)` → the full `describe` data: every joint,
      its rest world position and rest basis, bone length and stick, clip key
